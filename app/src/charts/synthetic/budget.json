@@ -1,0 +1,91 @@
+{
+ "budget_id": "0c9a77e2-1f6b-4a0d-8e31-55aa66bb77cc",
+ "view": "month",
+ "period": "2026-12",
+ "start": "2026-12-01",
+ "end": "2026-12-31",
+ "paced": true,
+ "groups": [
+  {
+   "kind": "expense",
+   "label": "Spending",
+   "bars": [
+    {
+     "category": "expenses.food",
+     "name": "Food",
+     "kind": "expense",
+     "period": "monthly",
+     "budget": "900.0000",
+     "actual": "612.4800",
+     "variance": "287.5200",
+     "scheduled_remaining": null,
+     "expected_to_date": "377.4200",
+     "state": "projected_over"
+    },
+    {
+     "category": "expenses.housing",
+     "name": "Housing",
+     "kind": "expense",
+     "period": "monthly",
+     "budget": "1650.0000",
+     "actual": "1650.0000",
+     "variance": "0.0000",
+     "scheduled_remaining": null,
+     "expected_to_date": null,
+     "state": "on_track"
+    },
+    {
+     "category": "expenses.transport",
+     "name": "Transport",
+     "kind": "expense",
+     "period": "monthly",
+     "budget": "250.0000",
+     "actual": "301.1200",
+     "variance": "-51.1200",
+     "scheduled_remaining": null,
+     "expected_to_date": "104.8400",
+     "state": "over"
+    },
+    {
+     "category": "expenses.utilities",
+     "name": "Utilities",
+     "kind": "expense",
+     "period": "monthly",
+     "budget": "300.0000",
+     "actual": "186.4000",
+     "variance": "113.6000",
+     "scheduled_remaining": "95.0000",
+     "expected_to_date": null,
+     "state": "on_track"
+    }
+   ]
+  },
+  {
+   "kind": "income",
+   "label": "Income",
+   "bars": [
+    {
+     "category": "income.salary",
+     "name": "Salary",
+     "kind": "income",
+     "period": "monthly",
+     "budget": "4900.0000",
+     "actual": "4900.0000",
+     "variance": "0.0000",
+     "scheduled_remaining": "4900.0000",
+     "expected_to_date": null,
+     "state": "on_track"
+    }
+   ]
+  }
+ ],
+ "counts": {
+  "bars": 4,
+  "over": 1,
+  "projected_over": 1
+ },
+ "legend": {
+  "scheduled": true,
+  "paced": true
+ }
+}

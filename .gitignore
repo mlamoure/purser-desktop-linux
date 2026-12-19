@@ -1,0 +1,6 @@
+/target
+/STATUS.md
+/tests/desktop/server/state/
+/tests/desktop/out/
+/tests/desktop/cache/
+__pycache__/

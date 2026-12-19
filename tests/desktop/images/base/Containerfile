@@ -1,0 +1,29 @@
+# Shared layer of every headless desktop image: graphics (Mesa, incl. software Vulkan), fonts,
+# the accessibility stack (AT-SPI, Orca, speech-dispatcher), portals, a Secret Service keyring
+# (gnome-keyring: the app keeps its sign-in there), and the checkers' Python.
+FROM docker.io/library/archlinux:latest
+RUN pacman -Syu --noconfirm --needed \
+      mesa vulkan-swrast vulkan-intel vulkan-icd-loader vulkan-tools mesa-utils \
+      libxkbcommon libxkbcommon-x11 wayland fontconfig freetype2 \
+      ttf-dejavu noto-fonts ttf-jetbrains-mono cantarell-fonts \
+      dbus at-spi2-core orca python-atspi python-gobject speech-dispatcher \
+      xdg-desktop-portal xdg-desktop-portal-gtk gsettings-desktop-schemas dconf \
+      xdg-utils desktop-file-utils grim wtype jq python-pillow python-requests \
+      procps-ng psmisc which flatpak gnome-keyring libsecret glib2 ca-certificates \
+ && pacman -Scc --noconfirm
+RUN useradd -m -u 1000 -s /bin/bash tester \
+ && install -d -o tester -g tester /home/tester/.local /home/tester/.local/share \
+      /home/tester/.local/share/flatpak /home/tester/.local/state
+COPY --chmod=755 suite-browser /usr/local/bin/suite-browser
+COPY suite-browser.desktop /usr/share/applications/suite-browser.desktop
+# The app as the desktop's purser:// handler, as its package installs it (packaging, #13): a
+# link opened with `gio open` starts it with the link (%u).
+COPY purser-suite-app.desktop /usr/share/applications/purser-suite-app.desktop
+COPY speechd-capture.conf /etc/speech-dispatcher/modules/capture.conf
+COPY --chmod=755 speechd-capture /usr/local/bin/speechd-capture
+RUN printf '[Default Applications]\nx-scheme-handler/http=suite-browser.desktop\nx-scheme-handler/https=suite-browser.desktop\nx-scheme-handler/purser=purser-suite-app.desktop\n' > /usr/share/applications/mimeapps.list \
+ && sed -i 's/^#\? *AddModule "espeak-ng".*//' /etc/speech-dispatcher/speechd.conf \
+ && printf '\nAddModule "capture" "sd_generic" "capture.conf"\nDefaultModule capture\n' >> /etc/speech-dispatcher/speechd.conf \
+ && update-desktop-database /usr/share/applications
+USER tester
+WORKDIR /home/tester

@@ -1,0 +1,60 @@
+[package]
+name = "purser-desktop"
+version.workspace = true
+description = "Purser for Linux: a native desktop window onto your own Purser server and your personal agent"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+# App id, CalVer, the server-version window and the logs text (packaging, issue #13).
+purser-release = { path = "../release" }
+# Pinned exactly (DESIGN.md §2); bump only in their own pull request with the suite green.
+# gpui-component 0.13.0 is built on `gpui-pre` (a crates.io snapshot of Zed's GPUI), so the app
+# uses the same snapshot under the name `gpui`.
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", default-features = false, features = ["font-kit", "wayland", "x11"] }
+# `decimal`: the plot scales place exact `rust_decimal` amounts (charts never use floats for money).
+gpui-component = { version = "=0.13.0", features = ["decimal"] }
+gpui-kit-assets = "=0.13.0"
+# Desktop services: OpenURI (sign-in) and Settings (colour scheme, accent); the same ashpd as GPUI.
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "open_uri", "settings"] }
+# HTTPS only, with a verifier that trusts exactly the pinned Purser CA, or the system's roots
+# (DESIGN.md §3). The crypto provider is aws-lc-rs (DESIGN.md §2): rustls's default, with post-quantum key
+# exchange; it builds with a C compiler alone.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+# The refresh token lives in the Secret Service (GNOME Keyring, KWallet) or, in the Flatpak, the
+# Secret portal. 0.6 shares GPUI's ashpd 0.13 and zbus 5; `async-std` keeps zbus on async-io (its
+# `tokio` feature would switch zbus to Tokio for GPUI's portal calls too).
+oo7 = { version = "=0.6.0", default-features = false, features = ["async-std", "native_crypto"] }
+# The `/live` socket (DESIGN.md §4): WebSocket framing over our own TLS stream, so it uses the
+# same verifier as every HTTP read (the pinned CA, or system trust's roots).
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+tokio-rustls = { version = "0.26", default-features = false }
+async-channel = "2"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.9"
+url = { version = "2", features = ["serde"] }
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"
+# The desktop's own time zone (TZ, /etc/localtime; the Flatpak runtime exposes the host's) for
+# timestamps shown as the web shows them: Sync now's next request (L30). No tz database crate.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Money arithmetic (group subtotals) on decimal strings; never f32/f64.
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# GPUI's test app context: the in-process keyboard, pointer and palette walkthroughs.
+gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
+rcgen = "0.14"
+# The in-process stand-in servers (the live driver's, the connect and token tests').
+tokio = { version = "1", features = ["io-util"] }

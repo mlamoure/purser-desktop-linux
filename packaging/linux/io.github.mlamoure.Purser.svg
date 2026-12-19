@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Placeholder app icon until the real one is designed: a rounded tile with a "P". -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="#1f6f4a"/>
+  <path d="M46 96V32h26c13 0 22 8 22 20s-9 20-22 20H58v24z M58 61h13c6 0 10-3.5 10-9s-4-9-10-9H58z"
+        fill="#ffffff" fill-rule="evenodd"/>
+</svg>

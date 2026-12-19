@@ -1,0 +1,4 @@
+#!/bin/sh
+# speech-dispatcher's generic output module calls this with each utterance: append it to the
+# speech log the checks read, instead of synthesising audio.
+printf '%s\t%s\n' "$(date +%s.%N)" "$1" >> "${SUITE_SPEECH_LOG:-/evidence/speech.log}"

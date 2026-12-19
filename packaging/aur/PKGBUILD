@@ -1,0 +1,48 @@
+# Maintainer: mlamoure
+# Purser for Linux, built from the release's source (DESIGN.md §12). pkgver is the workspace
+# version in Cargo.toml: change it only with packaging/set-version.py, which also updates
+# .SRCINFO. After any other change here, run packaging/aur/test.sh --update-srcinfo.
+pkgname=purser-desktop
+pkgver=2026.12.6
+pkgrel=1
+pkgdesc="Purser for Linux: your financial picture, with your own AI agent to ask about it"
+arch=('x86_64' 'aarch64')
+url="https://github.com/mlamoure/purser-desktop-linux"
+license=('PolyForm-Noncommercial-1.0.0')
+depends=('glibc' 'fontconfig' 'freetype2' 'libxkbcommon' 'libxkbcommon-x11'
+         'libxcb' 'wayland' 'vulkan-icd-loader' 'xdg-desktop-portal' 'hicolor-icon-theme')
+makedepends=('cargo' 'pkgconf')
+optdepends=('org.freedesktop.secrets: stay signed in (GNOME Keyring, KeePassXC or another Secret Service)'
+            'vulkan-driver: GPU rendering (Mesa or the vendor driver)')
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# Filled in from the published release tarball at release time (updpkgsums).
+sha256sums=('SKIP')
+_srcdir="purser-desktop-linux-$pkgver"
+
+prepare() {
+  cd "$_srcdir"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
+build() {
+  cd "$_srcdir"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  . packaging/app.env
+  cargo build --frozen --release -p "$PURSER_CRATE"
+}
+
+check() {
+  cd "$_srcdir"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo test --frozen -p purser-release --test version --test logs
+}
+
+package() {
+  cd "$_srcdir"
+  . packaging/app.env
+  packaging/linux/install.sh "target/release/$PURSER_BIN" "$pkgdir" /usr
+  # Arch keeps a package's licence under its package name.
+  mv "$pkgdir/usr/share/licenses/$PURSER_APP_ID" "$pkgdir/usr/share/licenses/$pkgname"
+}

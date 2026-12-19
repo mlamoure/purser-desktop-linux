@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["app", "release"]
+
+[workspace.package]
+# CalVer: the server release this build supports (DESIGN.md §12). Change it only with
+# packaging/set-version.py, which keeps the packages in step.
+version = "2026.12.6"
+edition = "2024"
+license-file = "LICENSE"
+publish = false
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+debug = "line-tables-only"

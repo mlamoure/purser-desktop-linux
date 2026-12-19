@@ -1,0 +1,9 @@
+# Builds the app against Arch's libraries, so the binary runs in every desktop image (all Arch).
+FROM docker.io/library/archlinux:latest
+RUN pacman -Syu --noconfirm --needed base-devel pkgconf clang mold \
+      libxkbcommon libxkbcommon-x11 wayland libxcb fontconfig freetype2 vulkan-icd-loader \
+      alsa-lib openssl git \
+ && pacman -Scc --noconfirm
+# The toolchain comes from the host's rustup, mounted at /rustup and /cargo by the suite.
+ENV RUSTUP_HOME=/rustup CARGO_HOME=/cargo PATH=/cargo/bin:/usr/bin
+WORKDIR /src

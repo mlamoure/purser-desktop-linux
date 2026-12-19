@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.mlamoure.Purser</id>
+  <name>Purser</name>
+  <summary>Your financial picture, with your own AI agent to ask about it</summary>
+  <developer id="io.github.mlamoure">
+    <name>mlamoure</name>
+  </developer>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>PolyForm-Noncommercial-1.0.0</project_license>
+  <description>
+    <p>
+      Purser for Linux is a native desktop app for Purser, the privately hosted finance back-end
+      designed for your personal AI agent. It shows your accounts, bills and balances from your
+      own Purser server, and lets you ask your agent about any of it, or have it change something,
+      from any screen.
+    </p>
+    <ul>
+      <li>Keyboard first, with full mouse support</li>
+      <li>Follows your desktop's theme: Omarchy, GNOME, KDE Plasma and others</li>
+      <li>Talks only to your own Purser server, over HTTPS; no telemetry, no crash reports</li>
+    </ul>
+    <p>It needs a Purser server of the same release.</p>
+  </description>
+  <launchable type="desktop-id">io.github.mlamoure.Purser.desktop</launchable>
+  <url type="homepage">https://github.com/mlamoure/purser-desktop-linux</url>
+  <url type="bugtracker">https://github.com/mlamoure/purser-desktop-linux/issues</url>
+  <provides>
+    <binary>purser-desktop</binary>
+  </provides>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <categories>
+    <category>Office</category>
+    <category>Finance</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="2026.12.6" date="2026-12-19">
+      <description>
+        <p>Supports Purser 2026.12.6.</p>
+      </description>
+    </release>
+    <release version="2026.12.5" date="2026-12-13">
+      <description>
+        <p>Private pilot build.</p>
+      </description>
+    </release>
+  </releases>
+</component>

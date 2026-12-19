@@ -1,0 +1,9 @@
+# Stand-in for what purser #1330 (OAuth grants) and #1332 (Purser's own CA) will provide, in
+# front of the real Purser container: an HTTPS endpoint on a certificate from a throwaway CA.
+FROM docker.io/library/python:3.13-alpine
+# psql: the Needs attention check's late bill is aged in the suite's own database (stub.py).
+RUN apk add --no-cache openssl postgresql17-client
+COPY stub.py gen-certs.sh /stub/
+RUN chmod +x /stub/gen-certs.sh
+USER 1000
+ENTRYPOINT ["/bin/sh", "-c", "/stub/gen-certs.sh /state && exec python3 -u /stub/stub.py"]

@@ -1,0 +1,10 @@
+# Omarchy-style: Hyprland with Omarchy's theme files (~/.local/state/omarchy/current/theme).
+# Hyprland has no headless backend; it runs nested in headless Mutter, the lightest headless
+# compositor here that offers the xdg_wm_base version (6+) Hyprland's nested backend needs.
+# The suite passes the base image tag for this content (suite.py image_tags).
+ARG BASE=purser-suite/base
+FROM ${BASE}
+USER root
+RUN pacman -Syu --noconfirm --needed hyprland xdg-desktop-portal-hyprland mutter \
+ && pacman -Scc --noconfirm
+USER tester
