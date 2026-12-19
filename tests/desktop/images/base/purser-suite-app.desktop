@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Purser (suite)
+Exec=/app/purser-desktop %u
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/purser;

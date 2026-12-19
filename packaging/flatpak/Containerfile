@@ -1,0 +1,6 @@
+# Where the Flatpak is built: flatpak-builder, plus cargo only to vendor the crates before the
+# offline build. The runtimes and the build state live in a volume (packaging/flatpak/build.sh).
+FROM docker.io/library/archlinux:latest
+RUN pacman -Syu --noconfirm --needed flatpak flatpak-builder rust git appstream \
+      desktop-file-utils ca-certificates \
+ && pacman -Scc --noconfirm

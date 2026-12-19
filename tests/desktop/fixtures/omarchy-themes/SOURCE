@@ -1,0 +1,3 @@
+colors.toml of two Omarchy themes, copied unchanged from https://github.com/basecamp/omarchy
+(themes/<name>/colors.toml at commit 02e7623), MIT licence (LICENSE here). The suite installs them the way
+omarchy-theme-set does to test live theme switching.

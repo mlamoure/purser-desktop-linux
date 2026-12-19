@@ -1,0 +1,512 @@
+{
+ "account_id": "8d3e6a40-77b1-4f0e-b0c2-1a2b3c4d5e6f",
+ "currency": "USD",
+ "owed": true,
+ "today": "2026-12-13",
+ "history": "1m",
+ "forecast": 14,
+ "method": "postings",
+ "first_activity": "2025-06-11",
+ "ranges": [
+  "1m",
+  "3m",
+  "6m",
+  "ytd",
+  "1y",
+  "all"
+ ],
+ "credit_limit": "4500.0000",
+ "points": [
+  {
+   "date": "2026-11-13",
+   "value": "2084.6900",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-14",
+   "value": "2088.2900",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-15",
+   "value": "2118.0500",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-16",
+   "value": "2202.6400",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-17",
+   "value": "2208.8900",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-18",
+   "value": "2269.9200",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-19",
+   "value": "2351.0600",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-20",
+   "value": "2430.8800",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-21",
+   "value": "2478.8700",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-22",
+   "value": "2548.8100",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-23",
+   "value": "2596.7600",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-24",
+   "value": "2685.6000",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-25",
+   "value": "2764.8400",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-26",
+   "value": "2814.0100",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-27",
+   "value": "2815.0500",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-28",
+   "value": "2846.0300",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-29",
+   "value": "2912.8300",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-11-30",
+   "value": "2934.4700",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-12-01",
+   "value": "3000.8600",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-12-02",
+   "value": "3076.2100",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-12-03",
+   "value": "3116.0400",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-12-04",
+   "value": "3174.5000",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-12-05",
+   "value": "3247.7400",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-12-06",
+   "value": "3282.9700",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-12-07",
+   "value": "3316.9700",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-12-08",
+   "value": "3404.6500",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-12-09",
+   "value": "3449.4000",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-12-10",
+   "value": "3472.2300",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-12-11",
+   "value": "3539.5400",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-12-12",
+   "value": "3585.2200",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-12-13",
+   "value": "3585.2200",
+   "forecast": false,
+   "low": null,
+   "high": null,
+   "scheduled": null,
+   "events": null
+  },
+  {
+   "date": "2026-12-13",
+   "value": "3585.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 0,
+   "events": []
+  },
+  {
+   "date": "2026-12-14",
+   "value": "3585.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 0,
+   "events": []
+  },
+  {
+   "date": "2026-12-15",
+   "value": "3585.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 0,
+   "events": []
+  },
+  {
+   "date": "2026-12-16",
+   "value": "3585.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 0,
+   "events": []
+  },
+  {
+   "date": "2026-12-17",
+   "value": "3585.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 0,
+   "events": []
+  },
+  {
+   "date": "2026-12-18",
+   "value": "3585.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 0,
+   "events": []
+  },
+  {
+   "date": "2026-12-19",
+   "value": "4985.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 1,
+   "events": [
+    {
+     "label": "Northwind Travel booking",
+     "amount": "-1400.00",
+     "transaction_id": null,
+     "projected": true,
+     "overdue": false,
+     "basis": "fixed",
+     "certainty": null,
+     "range": null,
+     "payee": "Northwind Travel",
+     "schedule_id": "0b7d2e61-5a4c-4f0e-8d3b-000000000001",
+     "occurrence_date": "2026-12-19"
+    }
+   ]
+  },
+  {
+   "date": "2026-12-20",
+   "value": "4985.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 0,
+   "events": []
+  },
+  {
+   "date": "2026-12-21",
+   "value": "4985.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 0,
+   "events": []
+  },
+  {
+   "date": "2026-12-22",
+   "value": "4985.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 0,
+   "events": []
+  },
+  {
+   "date": "2026-12-23",
+   "value": "4985.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 0,
+   "events": []
+  },
+  {
+   "date": "2026-12-24",
+   "value": "4985.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 0,
+   "events": []
+  },
+  {
+   "date": "2026-12-25",
+   "value": "4985.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 0,
+   "events": []
+  },
+  {
+   "date": "2026-12-26",
+   "value": "4985.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 0,
+   "events": []
+  },
+  {
+   "date": "2026-12-27",
+   "value": "4985.2200",
+   "forecast": true,
+   "low": null,
+   "high": null,
+   "scheduled": 0,
+   "events": []
+  }
+ ],
+ "markers": [
+  {
+   "kind": "most_owed",
+   "date": "2026-12-19",
+   "value": "4985.2200",
+   "index": 37,
+   "forecast": true,
+   "count": null
+  },
+  {
+   "kind": "today",
+   "date": "2026-12-13",
+   "value": "3585.2200",
+   "index": 30,
+   "forecast": false,
+   "count": null
+  },
+  {
+   "kind": "scheduled",
+   "date": "2026-12-19",
+   "value": "4985.2200",
+   "index": 37,
+   "forecast": true,
+   "count": 1
+  }
+ ],
+ "alerts": [
+  {
+   "kind": "over_limit",
+   "date": "2026-12-19",
+   "value": "4985.2200",
+   "threshold": null,
+   "opening": false
+  }
+ ],
+ "tiles": {
+  "change": "1500.5300",
+  "change_pct": "71.98",
+  "opening": {
+   "date": "2026-11-13",
+   "value": "2084.6900"
+  },
+  "current": "3585.2200",
+  "lowest": {
+   "date": "2026-12-19",
+   "value": "4985.2200",
+   "forecast": true,
+   "below_minimum": null,
+   "over_limit": "485.2200"
+  },
+  "at_end": {
+   "date": "2026-12-27",
+   "value": "4985.2200"
+  }
+ },
+ "footnote": {
+  "scheduled_count": 1,
+  "flat": false,
+  "banded": false,
+  "suggestions_open": 0,
+  "matches_pending": 0,
+  "could_dip": null
+ }
+}

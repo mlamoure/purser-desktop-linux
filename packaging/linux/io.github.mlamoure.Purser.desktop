@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Purser
+GenericName=Personal finance
+Comment=Your financial picture, and your own AI agent to ask about it
+Exec=purser-desktop %u
+Icon=io.github.mlamoure.Purser
+Terminal=false
+Categories=Office;Finance;
+Keywords=finance;money;budget;accounts;bank;agent;
+MimeType=x-scheme-handler/purser;
+StartupNotify=false
+StartupWMClass=io.github.mlamoure.Purser

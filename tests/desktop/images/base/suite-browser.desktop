@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Suite Browser
+Exec=suite-browser %u
+MimeType=x-scheme-handler/http;x-scheme-handler/https;
+NoDisplay=true

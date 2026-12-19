@@ -1,0 +1,79 @@
+{
+ "start": "2026-12-01",
+ "end": "2026-12-13",
+ "previous_start": "2026-11-01",
+ "previous_end": "2026-11-13",
+ "total": "3007.6800",
+ "group_count": 8,
+ "bars": [
+  {
+   "key": "expenses.housing",
+   "name": "Housing",
+   "has_children": false,
+   "total": "1650.0000",
+   "share_pct": 55,
+   "transaction_count": 1,
+   "previous": "1650.0000",
+   "change": "0.0000"
+  },
+  {
+   "key": "expenses.food",
+   "name": "Food",
+   "has_children": true,
+   "total": "612.4800",
+   "share_pct": 20,
+   "transaction_count": 23,
+   "previous": "566.1800",
+   "change": "46.3000"
+  },
+  {
+   "key": "expenses.transport",
+   "name": "Transport",
+   "has_children": true,
+   "total": "301.1200",
+   "share_pct": 10,
+   "transaction_count": 9,
+   "previous": "355.9000",
+   "change": "-54.7800"
+  },
+  {
+   "key": "expenses.utilities",
+   "name": "Utilities",
+   "has_children": true,
+   "total": "186.4000",
+   "share_pct": 6,
+   "transaction_count": 3,
+   "previous": "171.0500",
+   "change": "15.3500"
+  },
+  {
+   "key": "expenses.shopping",
+   "name": "Shopping",
+   "has_children": true,
+   "total": "144.7500",
+   "share_pct": 5,
+   "transaction_count": 6,
+   "previous": "88.1000",
+   "change": "56.6500"
+  }
+ ],
+ "everything_else": {
+  "total": "112.9300",
+  "share_pct": 4
+ },
+ "tiles": {
+  "spending": "3007.6800",
+  "income": "4900.0000",
+  "left_over": "1892.3200",
+  "left_over_pct": 39,
+  "previous": {
+   "spending": "3211.4000",
+   "income": "4900.0000",
+   "left_over": "1688.6000",
+   "spending_change": "-203.7200",
+   "income_change": "0.0000",
+   "left_over_change": "203.7200"
+  }
+ },
+ "balance_adjustments": null
+}

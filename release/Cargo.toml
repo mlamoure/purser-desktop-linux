@@ -1,0 +1,10 @@
+[package]
+name = "purser-release"
+version.workspace = true
+description = "Purser for Linux: what the app knows about itself as a shipped package (app id, CalVer, the server-version window, its logs)"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+# No dependencies on purpose: the app, the packaging tests and CI all build this crate quickly.
+[dependencies]

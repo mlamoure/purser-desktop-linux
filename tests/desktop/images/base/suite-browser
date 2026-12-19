@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""The suite's scripted browser: the default http(s) handler inside the desktop containers.
+
+The OpenURI portal hands it the sign-in URL exactly as it would hand it to Firefox. It then does
+what a person does: follows Purser's authorize redirect, signs in on Purser's page (with the
+password, or with "Sign in with SSO" through the stand-in identity provider, as
+$XDG_RUNTIME_DIR/suite-signin-method says), allows the device on the consent page, and follows the
+redirect to the app's loopback listener. It trusts the suite's CAs, as a browser would. Every
+step is a JSON line in the browser log. All credentials are synthetic.
+"""
+import html.parser, json, os, sys, time, urllib.parse
+import requests
+
+LOG = os.environ.get("SUITE_BROWSER_LOG", "/evidence/browser.log")
+CA = os.environ.get("SUITE_CA", "/suite/browser-trust.pem")
+EMAIL = os.environ.get("SUITE_USER", "suite.admin@example.com")
+PASSWORD = os.environ.get("SUITE_PASSWORD", "suite-only-password-0001")
+IDP_PASSWORD = os.environ.get("SUITE_IDP_PASSWORD", "suite-idp-password-0001")
+
+
+def log(step, **kw):
+    with open(LOG, "a") as fh:
+        fh.write(json.dumps({"t": round(time.time(), 3), "step": step, **kw}) + "\n")
+
+
+def method():
+    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "suite-signin-method")
+    try:
+        return open(path).read().strip() or "password"
+    except FileNotFoundError:
+        return "password"
+
+
+class Page(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.forms, self.links, self.text = {}, {}, []
+        self._form = None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "form":
+            self._form = a.get("id") or str(len(self.forms))
+            self.forms[self._form] = {"action": a.get("action"), "fields": {}}
+        if tag == "input" and a.get("name") and self._form:
+            self.forms[self._form]["fields"][a["name"]] = a.get("value", "")
+        if tag == "a" and a.get("id"):
+            self.links[a["id"]] = a.get("href")
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self._form = None
+
+    def handle_data(self, data):
+        self.text.append(data)
+
+
+def parse(text):
+    p = Page()
+    p.feed(text)
+    return p
+
+
+def main():
+    url = sys.argv[1]
+    how = method()
+    log("opened", url=url, method=how)
+    s = requests.Session()
+    s.verify = CA
+    page = s.get(url, timeout=10)  # /oauth/authorize -> /authorize (the sign-in page)
+    log("sign_in_page", status=page.status_code, path=urllib.parse.urlsplit(page.url).path)
+    p = parse(page.text)
+    if how == "oidc":
+        idp = s.get(urllib.parse.urljoin(page.url, p.links["sso"]), timeout=10)
+        log("idp_page", status=idp.status_code)
+        form = parse(idp.text).forms["idp"]
+        fields = dict(form["fields"], username=EMAIL, password=IDP_PASSWORD)
+        consent = s.post(urllib.parse.urljoin(idp.url, form["action"]), data=fields, timeout=10)
+    else:
+        form = p.forms["password"]
+        fields = dict(form["fields"], email=EMAIL, password=PASSWORD)
+        consent = s.post(urllib.parse.urljoin(page.url, form["action"]), data=fields, timeout=10)
+    c = parse(consent.text)
+    line = " ".join(t.strip() for t in c.text if "will act as you" in t)
+    log("consent_page", status=consent.status_code, line=line)
+    form = c.forms["consent-form"]
+    resp = s.post(urllib.parse.urljoin(consent.url, form["action"]), data={"allow": "true"},
+                  allow_redirects=False, timeout=10)
+    loc = resp.headers.get("Location", "")
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(loc).query))
+    log("submitted", status=resp.status_code, redirect_host=urllib.parse.urlsplit(loc).netloc,
+        has_code="code" in q, has_iss="iss" in q)
+    if not loc.startswith("http://127.0.0.1:"):
+        log("error", reason="no loopback redirect")
+        return 1
+    done = requests.get(loc, timeout=10)  # the app's loopback listener, plain HTTP on 127.0.0.1
+    log("redirect_delivered", status=done.status_code, page=done.text[:120])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

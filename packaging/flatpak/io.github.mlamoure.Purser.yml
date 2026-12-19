@@ -1,0 +1,71 @@
+# Purser for Linux as a Flatpak (DESIGN.md §12). Built by packaging/flatpak/build.sh, which
+# vendors the crates first, so the build itself is offline.
+#
+# Permissions: exactly what the app needs and nothing broader (DESIGN.md §14 L25):
+# a display (Wayland, X11 as a fallback) and the GPU for its Vulkan renderer; the network, to
+# reach the person's own Purser server and to receive the sign-in redirect on a loopback port;
+# the Secret Service for the refresh token; Omarchy's theme state, and the person's fontconfig
+# settings and Plasma's kdeglobals (the UI font), read-only, for the appearance (DESIGN.md §7);
+# and org.a11y.Bus, whose IsEnabled status AccessKit reads before it publishes
+# the app to screen readers (without it the app is invisible to Orca inside the sandbox). Portals
+# (OpenURI, Settings, FileChooser) need no permission.
+id: io.github.mlamoure.Purser
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+command: purser-desktop
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  - --share=network
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.a11y.Bus
+  - --filesystem=~/.local/state/omarchy:ro
+  - --filesystem=xdg-config/fontconfig:ro
+  - --filesystem=xdg-config/kdeglobals:ro
+modules:
+  # Rust for the build only (cleaned out of the app). The pinned GPUI needs a newer Rust than the
+  # Freedesktop rust-stable extension ships (1.98 for 26.08), so the official toolchain is pinned
+  # here. Move back to the extension once it carries this version or later (DESIGN.md §12).
+  - name: rust
+    buildsystem: simple
+    # Stripping would break the toolchain (libLLVM) before the next module uses it.
+    build-options:
+      strip: false
+      no-debuginfo: true
+    cleanup:
+      - '*'
+    build-commands:
+      - ./install.sh --prefix=/app/rust --disable-ldconfig
+        --components="rustc,cargo,rust-std-${FLATPAK_ARCH}-unknown-linux-gnu"
+    sources:
+      - type: archive
+        only-arches: [x86_64]
+        url: https://static.rust-lang.org/dist/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+        sha256: cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea
+      - type: archive
+        only-arches: [aarch64]
+        url: https://static.rust-lang.org/dist/rust-1.100.1-aarch64-unknown-linux-gnu.tar.xz
+        sha256: 480fe52727ce7372f0b2597c24e462bb3f25d1dc534a05c3e003cf7254e69153
+
+  - name: purser
+    buildsystem: simple
+    build-options:
+      append-path: /app/rust/bin
+      env:
+        CARGO_HOME: /run/build/purser/cargo-home
+        CARGO_NET_OFFLINE: 'true'
+        CARGO_TARGET_DIR: /run/build/purser/target
+    build-commands:
+      - . packaging/app.env && cargo build --release --locked --offline -p "$PURSER_CRATE"
+      - . packaging/app.env && packaging/linux/install.sh "$CARGO_TARGET_DIR/release/$PURSER_BIN" "" /app
+    sources:
+      # The source tree as build.sh prepared it: the repository's files, `vendor/` and the
+      # `.cargo/config.toml` that points cargo at it.
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - .flatpak-builder
