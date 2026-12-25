@@ -48,19 +48,23 @@ def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
-# v2026.12.5 is the first release with the Agent Purser UI integration routes (issue #8).
-PURSER_IMAGE = "ghcr.io/mlamoure/purser:v2026.12.5"
+# The release this app ships with: its register check and references need a server that sorts,
+# totals a selection and keeps favorites (#125).
+# SUITE_PURSER_IMAGE runs another server image (review captures of an unreleased server, §11).
+PURSER_IMAGE = os.environ.get("SUITE_PURSER_IMAGE", "ghcr.io/mlamoure/purser:v2026.12.8")
+# SUITE_SEED_PROFILE=review seeds a household-sized ledger instead (server/seed.py --profile).
+SEED_PROFILE = os.environ.get("SUITE_SEED_PROFILE", "")
 # Older images whose cached seed the current image can start from: Purser migrates its database
 # when it starts, so a seed made with an earlier release is upgraded instead of importing the
 # 50,000 rows again (minutes on a busy machine), then cached under the current image.
-SEED_FROM_IMAGES = ["ghcr.io/mlamoure/purser:v2026.12.4"]
+SEED_FROM_IMAGES = [] if (SEED_PROFILE or "SUITE_PURSER_IMAGE" in os.environ) else ["ghcr.io/mlamoure/purser:v2026.12.5"]
 POSTGRES_IMAGE = "docker.io/library/postgres:17"
 DESKTOPS = ["hyprland", "kde", "gnome", "sway"]
 IMAGES = ["builder", "base", *DESKTOPS]
 APP_ID = "io.github.mlamoure.Purser"
 APP_VERSION = next(line.split('"')[1] for line in (ROOT / "Cargo.toml").read_text().splitlines()
                    if line.startswith("version = "))
-FLATPAK_VOLUME = "purser-suite-flatpak"  # the tester's Flatpak installation: runtimes stay cached
+FLATPAK_VOLUME = f"{INSTANCE}-flatpak"  # the tester's Flatpak installation: runtimes stay cached
 STUB_HOST = "purser.suite.test"
 PUBLIC_HOST = "purser-public.suite.test"  # the stub's port with a "publicly trusted" certificate
 DESKTOP_HOSTNAME = "suite-desktop"  # the app's default device name, the same every run
@@ -150,6 +154,7 @@ def build_app(profile: str) -> Path:
 def seed_key(image: str = PURSER_IMAGE) -> str:
     h = hashlib.sha256((SUITE / "server" / "seed.py").read_bytes())
     h.update(image.encode())
+    h.update(SEED_PROFILE.encode())
     return h.hexdigest()[:16]
 
 
@@ -224,7 +229,7 @@ def server_up(run: Path) -> str:
             shutil.copy(cached_key, target["key"])
             log(f"cached the migrated seed as {target['dump'].name}")
     else:
-        log("seeding Purser with synthetic data (50,000-row account; about two minutes)")
+        log("seeding Purser with synthetic data (the 50,000-row account takes about two minutes)")
         code = None
         for _ in range(120):
             for line in out_text("logs", PURSER).splitlines() + \
@@ -237,7 +242,8 @@ def server_up(run: Path) -> str:
         if not code:
             raise SystemExit("Purser printed no setup code")
         subprocess.run([sys.executable, str(SUITE / "server" / "seed.py"), "--url", f"http://127.0.0.1:{port}",
-                        "--setup-code", code, "--out", str(state)], check=True)
+                        "--setup-code", code, "--out", str(state),
+                        *(["--profile", SEED_PROFILE] if SEED_PROFILE else [])], check=True)
         sql = docker("exec", DB, "pg_dump", "-U", "purser", "-d", "purser", capture=True).stdout
         dump.write_bytes(gzip.compress(sql))
         roles.write_bytes(docker("exec", DB, "pg_dumpall", "-U", "purser", "--roles-only",
@@ -320,6 +326,18 @@ COMMIT;
                input=sql.encode(), capture=True, check=False)
     if p.returncode != 0:
         log(f"could not reset the agent integration: {p.stderr.decode(errors='replace')[-400:]}")
+
+
+def device_role(on: bool) -> None:
+    """Whether the person's live sign-ins may use their role (server decision 420). The stub signs
+    the app in through Purser's password sign-in, whose grant is a browser's and always may, so no
+    check meets a device that may not. Off makes those grants what a native sign-in from before
+    the question left behind, and the real server then refuses every administrator's route on
+    them. A new sign-in is a browser's again, as signing in again and choosing Allow would be."""
+    client = "purser-web" if on else "purser-linux"
+    docker("exec", "-i", DB, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "purser", "-d", "purser",
+           input=f"UPDATE oauth_grants SET client_id = '{client}', role_access = false "
+                 "WHERE revoked_at IS NULL;".encode())
 
 
 def server_down() -> None:
@@ -510,10 +528,10 @@ GATE = [
 # Screenshots that are deterministic enough to approve (no failure shots, no software render).
 # The Confirm and identity-changed shots show this run's fresh CA fingerprints, and the revoked
 # shot is taken just after a restart (GNOME Shell's top bar is still settling): evidence, not
-# references.
+# references; so is the sign-in in a window too short for it (`-offscreen-connect`).
 REFERENCE_SHOTS = ("-chrome.png", "-signed-in.png", "-theme-", "-scale-1.5.png", "-palette.png", "-keys.png",
-                   "-connect.png", "-connect-http-refused.png", "-accounts.png", "-charts-",
-                   "-sidebar-groups.png")
+                   "-connect.png", "-connect-http-refused.png", "-accounts.png",
+                   "-charts-account.png", "-charts-overview.png", "-sidebar-groups.png")
 
 
 def approve(run: Path) -> None:
@@ -525,7 +543,8 @@ def approve(run: Path) -> None:
         dst = SUITE / "references" / desk
         dst.mkdir(parents=True, exist_ok=True)
         for shot in sorted(src.glob("*.png")):
-            if any(k in shot.name for k in REFERENCE_SHOTS) and not shot.name.endswith("-diff.png"):
+            if any(k in shot.name for k in REFERENCE_SHOTS) and "-offscreen-" not in shot.name \
+                    and not shot.name.endswith("-diff.png"):
                 shutil.copy(shot, dst / shot.name)
                 log(f"approved {desk}/{shot.name}")
 

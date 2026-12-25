@@ -3,7 +3,7 @@
 //! walkthroughs (`attention_page.rs`) and the desktop suite repeat the essentials through the
 //! window and the accessibility tree.
 
-use purser_desktop::attention::model::{ActId, Card, CardKind, Effect, Model, Sort};
+use purser_desktop::attention::model::{ActId, Card, CardKind, Effect, Model, Sort, Then};
 use purser_desktop::attention::synthetic::Fake;
 use purser_desktop::nav::Route;
 use serde_json::{Value, json};
@@ -53,7 +53,9 @@ impl Run {
                     let a = self.fake.send(method, &path, body.as_ref());
                     queue.extend(self.m.call_done(then, Ok(a)));
                 }
-                Effect::Navigate(r) => self.navigated.push(r),
+                Effect::Navigate(r) | Effect::FeedSettings(r) | Effect::OpenRow(r, _) => {
+                    self.navigated.push(r)
+                }
                 Effect::FocusPanel | Effect::FocusList => {}
             }
         }
@@ -391,7 +393,8 @@ fn payment_variations_confirm_offers_undo_and_bulk() {
             "No thanks",
             "Within 5%",
             "Any amount",
-            "No thanks"
+            "No thanks",
+            "Details"
         ]
     );
     r.press(key, "Within 5%");
@@ -413,7 +416,7 @@ fn payment_variations_confirm_offers_undo_and_bulk() {
     assert_eq!(r.last_call().2, Some(json!({"amount": "-16.49"})));
     r.press(key, "Undo");
     assert_eq!(r.last_call().1, "/suggestions/syn-match-1/undo");
-    assert_eq!(r.labels(key), ["Confirm match", "Not this one"]);
+    assert_eq!(r.labels(key), ["Confirm match", "Not this one", "Details"]);
 
     // Not this one, then pick the right row.
     r.press(key, "Not this one");
@@ -445,14 +448,25 @@ fn payment_variations_confirm_offers_undo_and_bulk() {
         r.card("s:syn-match-2").status.as_deref(),
         Some("Confirmed.")
     );
-    assert_eq!(r.labels("s:syn-match-3"), ["Confirm match", "Not this one"]);
+    assert_eq!(
+        r.labels("s:syn-match-3"),
+        ["Confirm match", "Not this one", "Details"]
+    );
 }
 
 #[test]
 fn a_possible_transfer_is_linked_with_its_rule() {
     let mut r = Run::new();
     let key = "s:syn-pair-1";
-    assert_eq!(r.labels(key), ["Link as transfer…", "Snooze 30d", "Reject"]);
+    assert_eq!(
+        r.labels(key),
+        [
+            "Link as transfer…",
+            "Snooze 30d",
+            "Reject",
+            "Inspect both transactions"
+        ]
+    );
     r.press(key, "Link as transfer…");
     let p = r.m.open_panel_view().unwrap();
     assert_eq!(p.checks[0].label, "Link these automatically from now on");
@@ -483,7 +497,10 @@ fn a_possible_transfer_is_linked_with_its_rule() {
 
     let mut r = Run::new();
     r.press(key, "Reject");
-    assert_eq!(r.labels(key), ["Not a transfer", "Cancel"]);
+    assert_eq!(
+        r.labels(key),
+        ["Not a transfer", "Cancel", "Inspect both transactions"]
+    );
     r.press(key, "Not a transfer");
     assert_eq!(
         r.last_call().2,
@@ -498,10 +515,11 @@ fn recommendations_decide_and_dismiss_all() {
     assert_eq!(
         r.labels(key),
         [
-            "Evidence",
             "Create scheduled transaction",
+            "Edit first",
             "Snooze 30d",
-            "Reject"
+            "Reject",
+            "Evidence"
         ]
     );
     r.press(key, "Evidence");
@@ -571,7 +589,18 @@ fn other_uncategorized_snooze_and_undo() {
         r.last_call().2,
         Some(json!({"kind": "uncategorized_other", "decision": "restore"}))
     );
-    assert_eq!(r.labels("o:other"), ["Snooze 30d", "Don't show this again"]);
+    assert_eq!(
+        r.labels("o:other"),
+        ["Show them", "Snooze 30d", "Don't show this again"]
+    );
+    // Show them lists the rows on Transactions, searched as the summary says.
+    r.press("o:other", "Show them");
+    assert_eq!(
+        r.navigated.last(),
+        Some(&Route::Transactions {
+            query: "q=uncategorized".into()
+        })
+    );
 }
 
 #[test]
@@ -631,9 +660,9 @@ fn done_for_you_sign_change_and_the_problems_without_actions() {
         r.last_call().2,
         Some(json!({"decision": "accept", "reject_scope": "exact"}))
     );
-    // Bank logins and closed-account rules are fixed in Purser's settings: said, not linked (L9).
+    // Both cards lead to their native settings.
     let login = r.card("l:syn-conn-syn-login");
-    assert!(login.actions.is_empty());
+    assert_eq!(login.actions[0].label, "Repair in Connections");
     assert_eq!(
         login.lines.last().unwrap().text,
         "Repair it in Purser's Connections settings"
@@ -643,9 +672,20 @@ fn done_for_you_sign_change_and_the_problems_without_actions() {
             .title
             .contains("Old Travel Fund, which is closed")
     );
-    // A review account opens its register in the app.
+    r.press("l:syn-conn-syn-login", "Repair in Connections");
+    assert!(matches!(r.navigated.last(),Some(Route::Settings{section}) if section=="connections"));
+    r.press("c:syn-rule-1", "Rules");
+    assert!(matches!(r.navigated.last(),Some(Route::Settings{section}) if section=="rules"));
+    // A review account opens its register with Needs review on (the web's
+    // `/accounts/<id>?needs_review=true`).
     r.press("r:uncategorized:syn-checking", "Open in register");
-    assert!(matches!(r.navigated.last(), Some(Route::Account { id, .. }) if id == "syn-checking"));
+    assert_eq!(
+        r.navigated.last(),
+        Some(&Route::AccountReview {
+            id: "syn-checking".into(),
+            name: "Everyday Checking".into(),
+        })
+    );
 }
 
 #[test]
@@ -696,19 +736,18 @@ fn a_failed_write_says_why_on_its_card() {
     );
 }
 
-#[test]
-fn competing_matches_choose_distinct_bank_rows_and_undo_together() {
+/// Two match cards whose entries could each take the other's bank transaction: one card, by key.
+fn competing(r: &mut Run) -> &'static str {
     use purser_desktop::attention::model::ReadKey;
 
-    let mut r = Run::new();
     let first = json!({
-        "label": "Northwind", "note": "Travel reimbursement", "account_name": "Everyday Checking",
+        "expected_id": "expected-1", "label": "Northwind", "note": "Travel reimbursement", "account_name": "Everyday Checking",
         "expected_date": "2026-12-20", "expected_amount": "810.00", "amount_estimated": true,
         "posted_date": "2026-12-17", "posted_amount": "2398.00", "posted_description": "PAYROLL",
         "reason": "ambiguous"
     });
     let second = json!({
-        "label": "Northwind", "note": "Paycheck", "account_name": "Everyday Checking",
+        "expected_id": "expected-2", "label": "Northwind", "note": "Paycheck", "account_name": "Everyday Checking",
         "expected_date": "2026-12-21", "expected_amount": "2400.00", "amount_estimated": true,
         "posted_date": "2026-12-18", "posted_amount": "840.00", "posted_description": "PAYMENTS",
         "reason": "ambiguous"
@@ -728,7 +767,13 @@ fn competing_matches_choose_distinct_bank_rows_and_undo_together() {
             "draft": second
         })),
     );
-    let key = "s:first";
+    "s:first"
+}
+
+#[test]
+fn competing_matches_choose_distinct_bank_rows_and_undo_together() {
+    let mut r = Run::new();
+    let key = competing(&mut r);
     assert!(!r.has("s:second"));
     assert!(r.card(key).title.contains("Travel reimbursement"));
     assert!(r.card(key).title.contains("Paycheck"));
@@ -801,4 +846,326 @@ fn competing_matches_choose_distinct_bank_rows_and_undo_together() {
     r.m.act(key, &ActId::ReviewPairIndividually);
     assert!(r.has("s:second"));
     assert!(r.labels(key).contains(&"Not this one".into()));
+}
+
+#[test]
+fn inspect_links_preserve_source_order_and_do_not_decide() {
+    let mut r = Run::new();
+    for (key, label, ids) in [
+        (
+            "s:syn-pair-1",
+            "Inspect both transactions",
+            ["syn-out-1", "syn-in-1"],
+        ),
+        ("s:syn-match-1", "Details", ["syn-exp-1", "syn-post-1"]),
+    ] {
+        r.press(key, label);
+        assert_eq!(
+            r.navigated.last(),
+            Some(&Route::Selection {
+                ids: ids.into_iter().map(String::from).collect(),
+                note: String::new()
+            })
+        );
+        assert!(r.has(key));
+    }
+    assert!(
+        r.labels("s:syn-trade-1")
+            .contains(&"Edit & accept".to_string())
+    );
+}
+
+/// N3: a draft names accounts and categories by their ledger paths; the cards show names.
+#[test]
+fn cards_name_accounts_and_categories_not_ledger_paths() {
+    let r = Run::new();
+    assert_eq!(r.m.account_name("assets.checking"), "Everyday Checking");
+    assert_eq!(r.m.target_name("[assets.savings]"), "To Rainy Day Savings");
+    assert_eq!(r.m.target_name("expenses.dining.coffee"), "Dining › Coffee");
+    // A path no list knows still reads as words.
+    assert_eq!(r.m.target_name("expenses.pet_care"), "Pet care");
+    let pair = r.card("s:syn-pair-1");
+    let table = pair.table.expect("the transfer's rows");
+    assert_eq!(table.rows[0][1], "Everyday Checking");
+    assert_eq!(table.rows[1][1], "Rainy Day Savings");
+    let schedule = r.card("s:syn-sched-sugg-1");
+    assert!(
+        schedule
+            .lines
+            .iter()
+            .any(|l| l.text.contains("on Northwind Rewards Card;")),
+        "{:?}",
+        schedule.lines
+    );
+    let rule = r.card("s:syn-trade-1");
+    assert!(
+        rule.lines
+            .iter()
+            .any(|l| l.text.starts_with("On Contoso Brokerage:"))
+    );
+    for c in r.m.cards() {
+        let words = format!("{} {:?} {:?}", c.title, c.lines, c.table);
+        assert!(
+            !words.contains("assets.") && !words.contains("liabilities."),
+            "{}: {words}",
+            c.key
+        );
+    }
+}
+
+/// A match card says what Confirm match makes of the bank transaction, from the proposal's read.
+/// Confirming one whose text the schedule did not take offers that text (purser#1622); accepting
+/// adds it to the schedule.
+#[test]
+fn a_confirmed_match_offers_its_bank_text() {
+    use purser_desktop::attention::model::ReadKey;
+
+    let mut r = Run::new();
+    assert!(
+        r.card("s:syn-match-1").lines.iter().any(|l| l.text
+            == "Confirm match: pays the scheduled Streaming plan, category Subscriptions."),
+        "{:?}",
+        r.card("s:syn-match-1").lines
+    );
+    // A schedule that took the text is offered nothing.
+    r.press("s:syn-match-1", "Confirm match");
+    assert!(r.card("s:syn-match-1").offers.is_empty());
+
+    r.m.read_done(
+        &ReadKey::Kind("match".into()),
+        Ok(json!([{"id": "payee-1", "kind": "match", "draft": {
+            "expected_id": "e1", "posted_id": "p1", "account": "assets.checking",
+            "label": "Music plan", "expected_date": "2026-12-20", "expected_amount": "-11.99",
+            "posted_date": "2026-12-20", "posted_amount": "-11.99", "variance": "0",
+            "posted_description": "FABRIKAM *MUSIC 4029", "reason": "payee",
+            "schedule_id": "sched-9"}}])),
+    );
+    assert_eq!(
+        r.labels("s:payee-1"),
+        ["Confirm match", "Not this one", "Details"],
+        "nothing is offered before the match"
+    );
+    let e = r.m.call_done(
+        Then::Decide {
+            id: "payee-1".into(),
+            kind: "match".into(),
+            decision: "accept",
+        },
+        Ok((
+            200,
+            json!({"match": {"id": "m1", "state": "confirmed", "bank_text": {
+                "schedule_id": "sched-9", "accepted": false, "offer": "FABRIKAM *MUSIC 4029"}}}),
+        )),
+    );
+    drop(e);
+    let card = r.card("s:payee-1");
+    assert_eq!(card.offers.len(), 1);
+    assert_eq!(card.offers[0].offer.text, "FABRIKAM *MUSIC 4029");
+    assert!(!card.offers[0].named, "the schedule's own card names it");
+    // What the person left in the field is what is sent.
+    let e = r.m.also_match(&card.offers[0].key, "FABRIKAM *MUSIC");
+    r.exec(e);
+    assert_eq!(
+        r.last_call(),
+        (
+            "PATCH".into(),
+            "/schedules/sched-9".into(),
+            Some(json!({"add_payee_match_text": "FABRIKAM *MUSIC"}))
+        )
+    );
+}
+
+/// Picking the right transaction by hand offers its text too, and Find payment on a late bill,
+/// under the list's heading; a server that sends no `bank_text` offers nothing.
+#[test]
+fn a_match_by_hand_offers_its_bank_text() {
+    let mut r = Run::new();
+    r.press("s:syn-match-1", "Not this one");
+    r.press("s:syn-match-1", "Pick the right one");
+    let e = r.m.panel_act(&ActId::PanelPick);
+    r.exec(e);
+    let host = "s:syn-match-1";
+    // A refusal stays by the field in the server's words.
+    let key = r.card(host).offers[0].key.clone();
+    r.m.also_match(&key, "--");
+    let refused = Then::AlsoMatch {
+        key: key.clone(),
+        text: "--".into(),
+    };
+    r.m.call_done(
+        refused,
+        Ok((
+            422,
+            json!({"detail": "a bank text needs letters or digits"}),
+        )),
+    );
+    let offer = r.card(host).offers[0].clone();
+    assert!(!offer.busy);
+    assert_eq!(
+        offer.error.as_deref(),
+        Some("a bank text needs letters or digits")
+    );
+    // Typing after it clears it for good: the next read of the page does not bring it back.
+    r.m.offer_edited(&key);
+    assert_eq!(r.card(host).offers[0].error, None);
+    let e = r.m.also_match(&key, "EXAMPLE STRM");
+    r.exec(e);
+    let card = r.card(host);
+    assert!(card.offers.is_empty());
+    assert!(
+        card.lines
+            .iter()
+            .any(|l| l.text == "Streaming plan now also matches the bank text EXAMPLE STRM."),
+        "{:?}",
+        card.lines
+    );
+
+    let link = |id: &str, answer: Value| {
+        (
+            Then::Bill {
+                id: id.into(),
+                entry: false,
+                kind: "link",
+                name: "Rent".into(),
+                recurring: true,
+                extra: String::new(),
+            },
+            Ok((200, answer)),
+        )
+    };
+    let (then, answer) = link("b-old", json!({"status": "matched"}));
+    r.m.call_done(then, answer);
+    assert!(r.card("h:late_bills").offers.is_empty());
+    let (then, answer) = link(
+        "b-new",
+        json!({"status": "matched", "bank_text": {
+            "schedule_id": "sched-3", "accepted": false, "offer": "NORTHWIND PROPERTY"}}),
+    );
+    r.m.call_done(then, answer);
+    let offer = r.card("h:late_bills").offers[0].clone();
+    assert_eq!(offer.offer.text, "NORTHWIND PROPERTY");
+    // Several may stand under the heading, so each names its schedule.
+    assert!(offer.named);
+    assert_eq!(
+        offer.offer.label_with_name(),
+        "Also match this bank text for Rent next time"
+    );
+    let e = r.m.also_match(&offer.key, "NORTHWIND PROPERTY");
+    r.exec(e);
+    assert_eq!(r.last_call().1, "/schedules/sched-3");
+    assert!(
+        r.heading_lines("late_bills")
+            .contains(&"Rent now also matches the bank text NORTHWIND PROPERTY.".to_string())
+    );
+}
+
+/// Two competing matches of one schedule, confirmed together: each has its own offer, and adding
+/// one text leaves the other's.
+#[test]
+fn two_matches_of_one_schedule_each_offer_their_text() {
+    let mut r = Run::new();
+    let key = competing(&mut r);
+    r.m.act(key, &ActId::SelectPair(false));
+    let effects = r.m.act(key, &ActId::ConfirmPair);
+    let [Effect::Call { then, .. }] = effects.as_slice() else {
+        panic!("expected one grouped confirmation");
+    };
+    let made = |id: &str, expected: &str, offer: &str| {
+        json!({"id": id, "expected_id": expected, "bank_text": {
+            "schedule_id": "sched-1", "accepted": false, "offer": offer}})
+    };
+    r.m.call_done(
+        then.clone(),
+        Ok((
+            200,
+            json!([
+                made("m1", "expected-1", "EXAMPLE ONE"),
+                made("m2", "expected-2", "EXAMPLE TWO")
+            ]),
+        )),
+    );
+    let offers = r.card(key).offers;
+    let texts: Vec<&str> = offers.iter().map(|o| o.offer.text.as_str()).collect();
+    assert_eq!(texts, ["EXAMPLE ONE", "EXAMPLE TWO"]);
+    assert!(offers.iter().all(|o| o.named), "the card is about two");
+    let e = r.m.also_match(&offers[1].key, "EXAMPLE TWO");
+    r.exec(e);
+    let card = r.card(key);
+    assert_eq!(card.offers.len(), 1);
+    assert_eq!(card.offers[0].offer.text, "EXAMPLE ONE");
+}
+
+/// With what the row is recorded as (purser#1573), the card shows the lines, the difference
+/// placed, or the one category; before the proposal's read there is nothing to show.
+#[test]
+fn a_match_card_shows_the_row_as_it_will_be_recorded() {
+    use purser_desktop::attention::model::ReadKey;
+
+    let mut r = Run::new();
+    let posted = r.card("s:syn-match-1").table.unwrap().rows[1][3].clone();
+    let proposal = |recorded: Value| {
+        let mut p = json!([{"id": "m", "expected_id": "syn-exp-1", "posted_id": "syn-post-1",
+            "schedule_name": "Streaming plan", "recorded_category": null, "recorded_lines": [],
+            "asks_first": false}]);
+        for (k, v) in recorded.as_object().unwrap() {
+            p[0][k] = v.clone();
+        }
+        p
+    };
+    r.m.read_done(
+        &ReadKey::Proposed,
+        Ok(proposal(
+            json!({"recorded_category": "expenses.dining.coffee"}),
+        )),
+    );
+    let card = r.card("s:syn-match-1");
+    assert!(card.recorded.is_none());
+    assert!(
+        card.lines
+            .iter()
+            .any(|l| l.text == "Recorded as Dining › Coffee"),
+        "{:?}",
+        card.lines
+    );
+    r.m.read_done(
+        &ReadKey::Proposed,
+        Ok(proposal(json!({"recorded_lines": [
+            {"target": "expenses.dining", "amount": "-10.00"},
+            {"target": "expenses.dining.coffee", "amount": "-1.00", "difference": "-1.00",
+             "scheduled_amount": null}]}))),
+    );
+    let card = r.card("s:syn-match-1");
+    let recorded = card.recorded.expect("the lines");
+    let lines = recorded.lines.unwrap();
+    assert_eq!(lines.groups[0].lines.len(), 2);
+    assert!(lines.groups[0].lines[1].changed.is_some());
+    assert_eq!(
+        purser_desktop::attention::words::money(Some(&lines.total)),
+        posted,
+        "the total is the bank row's"
+    );
+    assert!(
+        recorded
+            .recorded_words
+            .contains("Coffee minus $1.00 (added line)"),
+        "{}",
+        recorded.recorded_words
+    );
+    assert!(
+        !card.lines.iter().any(|l| l.text.contains("Confirm match:")),
+        "no sentence beside the lines"
+    );
+}
+
+/// A late bill opens its own row in its account's register (the web's `billPath`).
+#[test]
+fn a_late_bill_opens_its_row() {
+    let r = Run::new();
+    let bill = r.card("b:syn-bill-electric");
+    assert!(bill.compact);
+    assert_eq!(bill.open_row.as_deref(), Some("syn-bill-electric"));
+    assert!(matches!(
+        bill.open_effect(),
+        Some(Effect::OpenRow(Route::Account { .. }, row)) if row == "syn-bill-electric"
+    ));
 }

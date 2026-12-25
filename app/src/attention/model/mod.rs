@@ -9,7 +9,9 @@
 
 use super::wire::*;
 use super::words::{self, money, plural};
+use crate::bills::api::BankTextOffer;
 use crate::nav::Route;
+use crate::register::recorded::Recorded;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -18,6 +20,7 @@ mod competing;
 use competing::{Competitor, ConfirmedPair};
 mod panels;
 pub mod preview;
+mod prices;
 
 /// How many suggestion cards a kind reads at a time ("Show 10 more of 14").
 pub const PAGE: u32 = 10;
@@ -27,6 +30,10 @@ pub const PAGE: u32 = 10;
 pub enum ReadKey {
     Summary,
     Accounts,
+    /// The categories, so a draft's category path reads as its name.
+    Categories,
+    /// The proposed matches, for a match card's preview of what Confirm match does.
+    Proposed,
     Bills,
     Review,
     RulesConfirmed,
@@ -34,6 +41,7 @@ pub enum ReadKey {
     Logins,
     Rules,
     Merges,
+    Portfolio,
     Kind(String),
     // Panel reads (REST only, never live).
     Expected(String),
@@ -49,7 +57,9 @@ impl ReadKey {
     pub fn live(&self) -> bool {
         !matches!(
             self,
-            ReadKey::Expected(_)
+            ReadKey::Categories
+                | ReadKey::Proposed
+                | ReadKey::Expected(_)
                 | ReadKey::Candidates(_)
                 | ReadKey::Competitor(_)
                 | ReadKey::Evidence(_)
@@ -78,6 +88,9 @@ pub enum Effect {
         then: Then,
     },
     Navigate(Route),
+    /// Open the row `id` of the account page `route` (a late bill's name, Enter on it).
+    OpenRow(Route, String),
+    FeedSettings(Route),
     /// Move the focus to the open panel (it opened) or back to the list (it closed).
     FocusPanel,
     FocusList,
@@ -86,6 +99,10 @@ pub enum Effect {
 /// What a write's answer is for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Then {
+    RecordPrice {
+        key: String,
+        symbol: String,
+    },
     Bill {
         id: String,
         entry: bool,
@@ -108,6 +125,11 @@ pub enum Then {
     Pair {
         id: String,
         undo: bool,
+    },
+    /// `text` was added to the schedule of the offer `key`.
+    AlsoMatch {
+        key: OfferKey,
+        text: String,
     },
     AmountMatch {
         id: String,
@@ -231,6 +253,8 @@ pub enum Style {
     Outline,
     Ghost,
     Danger,
+    /// Goes somewhere (Show them, Open in register, Details): drawn as a link.
+    Link,
 }
 
 /// One button.
@@ -275,6 +299,10 @@ impl Act {
 /// Every action a card or a panel offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActId {
+    EditSuggestion,
+    Selection(Vec<String>),
+    RecordPrice(String),
+    SavePrice,
     Retry,
     DismissAllAsk,
     ConfirmBulk,
@@ -292,6 +320,7 @@ pub enum ActId {
     EditSchedule,
     EditEntry,
     OpenRegister,
+    FeedSettings(String, String),
     Decide(&'static str, &'static str),
     RejectAsk,
     RejectCancel,
@@ -315,6 +344,9 @@ pub enum ActId {
     DismissNotice(String),
     /// Open the Needs attention page on one type (the Overview's See all, Review N, See it).
     OpenType(String),
+    /// Go to a page: Show them (the rows on Transactions), Open in register (an account's
+    /// rows that need review).
+    Go(Route),
     // ---- panels
     PanelCancel,
     PanelRetry,
@@ -373,13 +405,22 @@ pub struct Card {
     pub badges: Vec<(String, Tone)>,
     pub lines: Vec<Line>,
     pub table: Option<Table>,
+    /// The lines Confirm match records the bank row with (purser#1573, L119).
+    pub recorded: Option<Recorded>,
     pub actions: Vec<Act>,
+    /// The bank texts its match offers the schedule (purser#1622).
+    pub offers: Vec<OfferView>,
     pub status: Option<String>,
     pub error: Option<String>,
     pub panel: Option<PanelView>,
     pub anchor: AnchorOf,
     /// What Enter opens in the app, if anything.
     pub open: Option<Route>,
+    /// The row `open` shows selected and in view (a late bill's occurrence in its register).
+    pub open_row: Option<String>,
+    /// Drawn as one compact row of facts with its buttons at the end (a late bill, an
+    /// account to review), rather than a card.
+    pub compact: bool,
 }
 
 impl Card {
@@ -396,13 +437,26 @@ impl Card {
             badges: Vec::new(),
             lines: Vec::new(),
             table: None,
+            recorded: None,
             actions: Vec::new(),
+            offers: Vec::new(),
             status: None,
             error: None,
             panel: None,
             anchor: AnchorOf::Item,
             open: None,
+            open_row: None,
+            compact: false,
         }
+    }
+
+    /// What opening the card does (Enter, its name): its row in the register, or its page.
+    pub fn open_effect(self) -> Option<Effect> {
+        let route = self.open?;
+        Some(match self.open_row {
+            Some(row) => Effect::OpenRow(route, row),
+            None => Effect::Navigate(route),
+        })
     }
 
     /// What a screen reader hears for the card, and what "Ask about" names.
@@ -490,6 +544,12 @@ pub enum BillPanel {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Panel {
+    Price {
+        key: String,
+        symbol: String,
+        date: String,
+        close: String,
+    },
     Bill {
         id: String,
         entry: bool,
@@ -545,6 +605,7 @@ impl Panel {
     pub fn card_key(&self) -> String {
         match self {
             Panel::Bill { id, entry, .. } => format!("{}:{id}", if *entry { "e" } else { "b" }),
+            Panel::Price { key, .. } => key.clone(),
             Panel::DismissAll { type_key, .. } => format!("h:{type_key}"),
             Panel::Link { id, .. } | Panel::Pick { id, .. } | Panel::Evidence { id, .. } => {
                 format!("s:{id}")
@@ -577,6 +638,39 @@ pub enum Outcome {
     },
 }
 
+/// Which offer: where it is shown, its schedule and the occurrence that was matched.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OfferKey {
+    /// A card's key, or the id of the notice above the list.
+    pub host: String,
+    pub schedule: String,
+    /// "" when the match's answer does not say it.
+    pub expected: String,
+}
+
+/// A bank text a match by hand offers its schedule, and where it is shown.
+#[derive(Clone, Debug)]
+struct HeldOffer {
+    key: OfferKey,
+    offer: BankTextOffer,
+    busy: bool,
+    error: Option<String>,
+    /// The text that was added.
+    added: Option<String>,
+}
+
+/// "Also match this bank text next time" as a card shows it: the text in a field, with Add
+/// ([`Model::also_match`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OfferView {
+    pub key: OfferKey,
+    pub offer: BankTextOffer,
+    /// It stands outside its schedule's own card, so its label names the schedule.
+    pub named: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
 /// The page's state.
 pub struct Model {
     pub account: String,
@@ -584,12 +678,15 @@ pub struct Model {
     pub selected: Option<String>,
     pub summary: Load<Summary>,
     pub accounts: Load<Vec<AccountRef>>,
+    pub categories: Load<Vec<CategoryRef>>,
+    pub proposed: Load<Vec<ProposedMatch>>,
     pub bills: Load<Vec<Bill>>,
     pub review: Load<ReviewSummary>,
     pub confirmed: Load<Vec<RuleConfirmed>>,
     pub attached: Load<Vec<Attached>>,
     pub logins: Load<Vec<Connection>>,
     pub rules: Load<Vec<Rule>>,
+    portfolio: Load<prices::Portfolio>,
     pub merges: Load<Vec<SplitEntries>>,
     /// Suggestion cards per kind, and how many the kind reads.
     pub kinds: BTreeMap<String, (Load<Vec<Suggestion>>, u32)>,
@@ -609,6 +706,8 @@ pub struct Model {
     pub panel: Option<Panel>,
     /// What the list's actions did, above the list, per type: (type, id, text).
     pub notices: Vec<(String, String, String)>,
+    /// The bank texts the matches made here offer (purser#1622).
+    bank_texts: Vec<HeldOffer>,
     /// A card's last error, by card key.
     pub errors: HashMap<String, String>,
     /// Card keys with a write in flight.
@@ -635,6 +734,7 @@ pub fn body_of(t: &AttentionType) -> &'static str {
         "reconciliation_adjustments" => "reconciliation_adjustments",
         "bank_connections" => "bank_connections",
         "rules_to_closed_accounts" => "rules_to_closed_accounts",
+        "stale_prices" => "stale_prices",
         "split_entries" => "split_entries",
         "uncategorized_other" => "uncategorized_other",
         _ if t
@@ -659,6 +759,15 @@ pub const CARD_KINDS: [&str; 7] = [
     "split_backing",
 ];
 
+/// An answer the page could not read, as a sentence (the web's words for it); the decoder's
+/// own text goes to the log.
+fn unreadable(e: &serde_json::Error) -> String {
+    log::warn!("attention answer did not read: {e}");
+    "Purser could not read the server's answer. Try again; if it keeps happening, copy the \
+     logs for a bug report."
+        .into()
+}
+
 fn q(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
     pairs
         .iter()
@@ -674,12 +783,15 @@ impl Model {
             selected: None,
             summary: Load::Idle,
             accounts: Load::Idle,
+            categories: Load::Idle,
+            proposed: Load::Idle,
             bills: Load::Idle,
             review: Load::Idle,
             confirmed: Load::Idle,
             attached: Load::Idle,
             logins: Load::Idle,
             rules: Load::Idle,
+            portfolio: Load::Idle,
             merges: Load::Idle,
             kinds: BTreeMap::new(),
             kept_types: Vec::new(),
@@ -694,6 +806,7 @@ impl Model {
             rejecting: HashSet::new(),
             panel: None,
             notices: Vec::new(),
+            bank_texts: Vec::new(),
             errors: HashMap::new(),
             busy: HashSet::new(),
             dismissed: HashMap::new(),
@@ -717,6 +830,8 @@ impl Model {
                 "/accounts".into(),
                 q(&[("include_hidden", "true"), ("include_closed", "true")]),
             ),
+            ReadKey::Categories => ("/categories".into(), Vec::new()),
+            ReadKey::Proposed => ("/matching/proposed".into(), Vec::new()),
             ReadKey::Bills => (
                 "/matching/unmatched".into(),
                 q(&[("direction", "expected")]),
@@ -726,6 +841,7 @@ impl Model {
             ReadKey::Attached => ("/suggestions/attached-automatically".into(), account),
             ReadKey::Logins => ("/connections/inventory".into(), Vec::new()),
             ReadKey::Rules => ("/rules".into(), Vec::new()),
+            ReadKey::Portfolio => ("/holdings/portfolio".into(), vec![]),
             ReadKey::Merges => ("/merges".into(), account),
             ReadKey::Kind(kind) => {
                 let limit = self
@@ -831,12 +947,17 @@ impl Model {
                 "auto_confirmed" => vec![ReadKey::RulesConfirmed, ReadKey::Attached],
                 "bank_connections" => vec![ReadKey::Logins],
                 "rules_to_closed_accounts" => vec![ReadKey::Rules],
+                "stale_prices" => vec![ReadKey::Portfolio],
                 "split_entries" => vec![ReadKey::Merges],
-                "suggestions" => self
-                    .kinds_of(t)
-                    .into_iter()
-                    .map(|k| ReadKey::Kind(k.kind.clone()))
-                    .collect(),
+                "suggestions" => {
+                    let kinds = self.kinds_of(t);
+                    let preview = kinds.iter().any(|k| k.kind == "match");
+                    kinds
+                        .into_iter()
+                        .map(|k| ReadKey::Kind(k.kind.clone()))
+                        .chain(preview.then_some(ReadKey::Proposed))
+                        .collect()
+                }
                 _ => Vec::new(),
             };
             for k in more {
@@ -848,11 +969,17 @@ impl Model {
         out
     }
 
-    /// Start: read the summary and the accounts.
+    /// Start: read the summary, the accounts and the categories (a draft names accounts and
+    /// categories by their ledger paths; the cards show their names).
     pub fn start(&mut self) -> Vec<Effect> {
         self.summary = Load::Loading;
         self.accounts = Load::Loading;
-        vec![self.get(ReadKey::Summary), self.get(ReadKey::Accounts)]
+        self.categories = Load::Loading;
+        vec![
+            self.get(ReadKey::Summary),
+            self.get(ReadKey::Accounts),
+            self.get(ReadKey::Categories),
+        ]
     }
 
     /// The reads the shown types need that are not loaded or loading yet.
@@ -866,7 +993,9 @@ impl Model {
                 ReadKey::Attached => matches!(self.attached, Load::Idle),
                 ReadKey::Logins => matches!(self.logins, Load::Idle),
                 ReadKey::Rules => matches!(self.rules, Load::Idle),
+                ReadKey::Portfolio => matches!(self.portfolio, Load::Idle),
                 ReadKey::Merges => matches!(self.merges, Load::Idle),
+                ReadKey::Proposed => matches!(self.proposed, Load::Idle),
                 ReadKey::Kind(k) => self
                     .kinds
                     .get(k)
@@ -885,12 +1014,15 @@ impl Model {
         match key {
             ReadKey::Summary => self.summary = Load::Loading,
             ReadKey::Accounts => self.accounts = Load::Loading,
+            ReadKey::Categories => self.categories = Load::Loading,
+            ReadKey::Proposed => self.proposed = Load::Loading,
             ReadKey::Bills => self.bills = Load::Loading,
             ReadKey::Review => self.review = Load::Loading,
             ReadKey::RulesConfirmed => self.confirmed = Load::Loading,
             ReadKey::Attached => self.attached = Load::Loading,
             ReadKey::Logins => self.logins = Load::Loading,
             ReadKey::Rules => self.rules = Load::Loading,
+            ReadKey::Portfolio => self.portfolio = Load::Loading,
             ReadKey::Merges => self.merges = Load::Loading,
             ReadKey::Kind(k) => {
                 let e = self.kinds.entry(k.clone()).or_insert((Load::Idle, PAGE));
@@ -927,7 +1059,9 @@ impl Model {
             ReadKey::Attached => self.attached.ready().is_some(),
             ReadKey::Logins => self.logins.ready().is_some(),
             ReadKey::Rules => self.rules.ready().is_some(),
+            ReadKey::Portfolio => self.portfolio.ready().is_some(),
             ReadKey::Merges => self.merges.ready().is_some(),
+            ReadKey::Proposed => self.proposed.ready().is_some(),
             ReadKey::Kind(k) => self.kinds.get(k).is_some_and(|(l, _)| l.ready().is_some()),
             _ => return None,
         })
@@ -946,7 +1080,7 @@ impl Model {
                     };
                     match serde_json::from_value(v) {
                         Ok(t) => Load::Ready(t),
-                        Err(e) => Load::Failed(format!("the answer did not read: {e}")),
+                        Err(e) => Load::Failed(unreadable(&e)),
                     }
                 }
                 Err(e) => Load::Failed(e),
@@ -962,7 +1096,7 @@ impl Model {
                 let summary = match result {
                     Ok(v) => match serde_json::from_value::<Summary>(v) {
                         Ok(s) => Load::Ready(s),
-                        Err(e) => Load::Failed(format!("the answer did not read: {e}")),
+                        Err(e) => Load::Failed(unreadable(&e)),
                     },
                     Err(e) => Load::Failed(e),
                 };
@@ -1003,6 +1137,18 @@ impl Model {
                 }
                 Vec::new()
             }
+            ReadKey::Categories => {
+                if !keep(self.categories.ready().is_some(), &result) {
+                    self.categories = parse(result);
+                }
+                Vec::new()
+            }
+            ReadKey::Proposed => {
+                if !keep(self.proposed.ready().is_some(), &result) {
+                    self.proposed = parse(result);
+                }
+                Vec::new()
+            }
             ReadKey::Bills => {
                 if !keep(self.bills.ready().is_some(), &result) {
                     self.bills = parse(result);
@@ -1036,6 +1182,12 @@ impl Model {
             ReadKey::Rules => {
                 if !keep(self.rules.ready().is_some(), &result) {
                     self.rules = parse(result);
+                }
+                Vec::new()
+            }
+            ReadKey::Portfolio => {
+                if !keep(self.portfolio.ready().is_some(), &result) {
+                    self.portfolio = parse(result);
                 }
                 Vec::new()
             }
@@ -1139,8 +1291,7 @@ impl Model {
             return Vec::new();
         }
         let parsed = match result {
-            Ok(v) => serde_json::from_value::<Expected>(v)
-                .map_err(|e| format!("the answer did not read: {e}")),
+            Ok(v) => serde_json::from_value::<Expected>(v).map_err(|e| unreadable(&e)),
             Err(e) => Err(e),
         };
         match parsed {
@@ -1205,8 +1356,54 @@ impl Model {
 
     fn notice(&mut self, type_key: &str, id: &str, text: String) {
         self.notices.retain(|(_, i, _)| i != id);
+        self.bank_texts.retain(|h| h.key.host != id);
         self.notices
             .push((type_key.to_string(), id.to_string(), text));
+    }
+
+    /// Keep the bank text a match's answer offers the schedule called `name`, to show under
+    /// `host`.
+    fn keep_offer(&mut self, host: &str, name: &str, answer: &Value) {
+        if let Some(offer) = BankTextOffer::of(answer, name) {
+            let key = OfferKey {
+                host: host.to_string(),
+                schedule: offer.schedule_id.clone(),
+                expected: offer.expected_id.clone(),
+            };
+            self.bank_texts.retain(|h| h.key != key);
+            self.bank_texts.push(HeldOffer {
+                key,
+                offer,
+                busy: false,
+                error: None,
+                added: None,
+            });
+        }
+    }
+
+    /// The bank texts offered under `host`: each in its field, or what was added. `named`: `c`
+    /// is not one schedule's own card.
+    fn offer_bank_text(&self, host: &str, named: bool, c: &mut Card) {
+        for h in self.bank_texts.iter().filter(|h| h.key.host == host) {
+            match &h.added {
+                Some(text) => c.lines.push(muted(h.offer.added(text))),
+                None => c.offers.push(OfferView {
+                    key: h.key.clone(),
+                    offer: h.offer.clone(),
+                    named,
+                    busy: h.busy,
+                    error: h.error.clone(),
+                }),
+            }
+        }
+    }
+
+    /// What a match suggestion's schedule is called; "" once its card is gone.
+    fn match_name(&self, id: &str) -> String {
+        self.find_suggestion(id)
+            .and_then(|s| s.draft_str("label"))
+            .unwrap_or_default()
+            .to_string()
     }
 
     pub fn find_suggestion(&self, id: &str) -> Option<&Suggestion> {
@@ -1448,6 +1645,7 @@ impl Model {
                         text: text.clone(),
                         tone: Tone::Success,
                     });
+                    self.offer_bank_text(id, true, &mut h);
                 }
             }
             out.push(h);
@@ -1552,17 +1750,18 @@ impl Model {
                                 &a.name,
                             );
                             c.lines.push(muted(words::review_count(key, n)));
+                            // The account's rows that need review (the web's
+                            // `/accounts/<id>?needs_review=true`): Transactions, filtered.
+                            let rows = review_route(&a.account_id, &a.name);
                             c.actions.push(
-                                act(ActId::OpenRegister, "Open in register", Style::Outline)
+                                act(ActId::Go(rows.clone()), "Open in register", Style::Link)
                                     .named(format!("Open in register: {}", a.name)),
                             );
                             c.anchor = AnchorOf::Account {
                                 id: a.account_id.clone(),
                             };
-                            c.open = Some(Route::Account {
-                                id: a.account_id.clone(),
-                                name: a.name.clone(),
-                            });
+                            c.open = Some(rows);
+                            c.compact = true;
                             c
                         })
                     })
@@ -1577,8 +1776,10 @@ impl Model {
                     return Vec::new();
                 }
                 let mut c = Card::new("o:other".into(), &t.key, CardKind::Item, &t.title);
+                c.compact = true;
                 if self.account.is_empty() {
-                    c.lines.push(line(format!(
+                    // The count and span are the row's own words (the heading names the type).
+                    c.title = format!(
                         "{} {}, {} to {}",
                         other.count,
                         if other.count == 1 {
@@ -1596,9 +1797,24 @@ impl Model {
                             .as_deref()
                             .map(words::date)
                             .unwrap_or_default(),
-                    )));
+                    );
                 }
+                // Show them: the rows on Transactions, searched as the summary says (narrowed to
+                // the chosen account).
+                let mut query = url::form_urlencoded::Serializer::new(String::new());
+                query.append_pair("q", &other.q);
+                if !self.account.is_empty() {
+                    query.append_pair("account", &self.account);
+                }
+                let rows = Route::Transactions {
+                    query: query.finish(),
+                };
+                c.open = Some(rows.clone());
                 let busy = self.busy.contains(&c.key);
+                c.actions.push(
+                    act(ActId::Go(rows), "Show them", Style::Link)
+                        .named(format!("Show them: {}", t.title)),
+                );
                 match &self.other_done {
                     Some(d) => {
                         c.status = Some(match &d.until {
@@ -1643,13 +1859,18 @@ impl Model {
                             CardKind::Item,
                             words::closed_target_message(&r.predicate, &r.action),
                         );
-                        c.lines.push(muted(
-                            "Change the rule or reopen the account in Purser's settings.",
-                        ));
+                        c.lines
+                            .push(muted("Change the rule or reopen the account."));
+                        c.open = Some(Route::Settings {
+                            section: "rules".into(),
+                        });
+                        c.actions
+                            .push(act(ActId::OpenRegister, "Rules", Style::Outline));
                         c
                     })
                     .collect()
             }
+            "stale_prices" => self.price_cards(t),
             "split_entries" => {
                 if let Some(m) = self.message(t, &self.merges, "the split entries") {
                     return vec![m];
@@ -1665,6 +1886,7 @@ impl Model {
         let key = format!("{}:{}", if entry { "e" } else { "b" }, b.transaction_id);
         let name = words::bill_name(b, entry);
         let mut c = Card::new(key.clone(), &t.key, CardKind::Item, &name);
+        c.compact = true;
         c.lines.push(muted(format!(
             "{} · {}",
             b.account_name.clone().unwrap_or_default(),
@@ -1691,16 +1913,20 @@ impl Model {
         let _ = open_panel;
         c.actions
             .push(act(first.0, first.1, Style::Outline).named(format!("{}: {name}", first.1)));
+        // The name, Enter and Edit entry open the row itself in its account's register.
+        if let Some(id) = &b.account_id {
+            c.open = Some(Route::Account {
+                id: id.clone(),
+                name: b.account_name.clone().unwrap_or_default(),
+            });
+            c.open_row = Some(b.transaction_id.clone());
+        }
         if entry {
-            if let Some(id) = &b.account_id {
+            if b.account_id.is_some() {
                 c.actions.push(
                     act(ActId::EditEntry, "Edit entry", Style::Outline)
                         .named(format!("Edit entry: {name}")),
                 );
-                c.open = Some(Route::Account {
-                    id: id.clone(),
-                    name: b.account_name.clone().unwrap_or_default(),
-                });
             }
         } else {
             c.actions.push(
@@ -1713,26 +1939,23 @@ impl Model {
             } else {
                 words::CANCEL
             };
+            // The web's More menu as buttons of the same kind, each with its number (L33).
             c.actions
-                .push(act(ActId::BillSkip, skip, Style::Ghost).named(format!("{skip}: {name}")));
+                .push(act(ActId::BillSkip, skip, Style::Outline).named(format!("{skip}: {name}")));
             if words::is_recurring(b) {
                 c.actions.push(
-                    act(ActId::EditSchedule, "Edit schedule", Style::Ghost)
+                    act(ActId::EditSchedule, "Edit schedule", Style::Outline)
                         .named(format!("Edit schedule: {name}")),
                 );
             }
             c.actions.push(
-                act(ActId::BillRemind, words::REMIND, Style::Ghost)
+                act(ActId::BillRemind, words::REMIND, Style::Outline)
                     .named(format!("{}: {name}", words::REMIND))
                     .enabled(!busy),
             );
-            c.open = match &b.account_id {
-                Some(id) => Some(Route::Account {
-                    id: id.clone(),
-                    name: b.account_name.clone().unwrap_or_default(),
-                }),
-                None => Some(Route::BillsAndIncome),
-            };
+            if c.open.is_none() {
+                c.open = Some(Route::BillsAndIncome);
+            }
         }
         c.anchor = AnchorOf::Transaction {
             id: b.transaction_id.clone(),
@@ -1752,6 +1975,7 @@ impl Model {
         for r in self.confirmed.ready().into_iter().flatten() {
             let key = format!("d:{}", r.match_id);
             let mut c = Card::new(key.clone(), &t.key, CardKind::Item, &r.label);
+            c.compact = true;
             let (diff, _) = words::match_difference(
                 &r.expected_amount,
                 &r.posted_amount,
@@ -1774,6 +1998,7 @@ impl Model {
         for r in self.attached.ready().into_iter().flatten() {
             let key = format!("d:{}", r.suggestion_id);
             let mut c = Card::new(key.clone(), &t.key, CardKind::Item, &r.label);
+            c.compact = true;
             c.lines.push(muted(format!(
                 "{} · {} on {} · attached to the split of {}",
                 r.account_name,
@@ -1807,6 +2032,14 @@ impl Model {
                 );
                 c.lines.push(muted(msg));
                 c.lines.push(line("Sign in again at SimpleFIN Bridge"));
+                c.open = Some(Route::Settings {
+                    section: "connections".into(),
+                });
+                c.actions.push(act(
+                    ActId::OpenRegister,
+                    "Repair in Connections",
+                    Style::Outline,
+                ));
                 out.push(c);
             }
             for (j, login) in conn.logins.iter().enumerate() {
@@ -1827,11 +2060,18 @@ impl Model {
                     c.lines.push(muted(m));
                 }
                 c.lines.push(line(match action.as_str() {
-                    // Connections are Purser's settings, not in this app (L9): said, not linked.
                     "repair" => "Repair it in Purser's Connections settings",
                     "simplefin_bridge" => "Sign in again at SimpleFIN Bridge",
                     _ => "Plaid no longer has this link: link it again in Connections",
                 }));
+                c.open = Some(Route::Settings {
+                    section: "connections".into(),
+                });
+                c.actions.push(act(
+                    ActId::OpenRegister,
+                    "Repair in Connections",
+                    Style::Outline,
+                ));
                 out.push(c);
             }
         }
@@ -2050,18 +2290,104 @@ impl Model {
         }
         let account = suggestion.draft_str("account").unwrap_or_default();
         let id = suggestion.draft_str("account_id").unwrap_or(account);
-        self.accounts
+        match self
+            .accounts
             .ready()
             .and_then(|accounts| accounts.iter().find(|a| a.id == id))
-            .map(|a| a.name.as_str())
-            .unwrap_or(account)
-            .into()
+        {
+            Some(a) => a.name.clone(),
+            None => self.account_name(account),
+        }
+    }
+
+    /// What Confirm match makes of the bank row, as the register's Recommended match shows it
+    /// (purser#1573): the lines it is recorded with, or its one category in a line. The card's
+    /// table already has the two amounts. From the proposal's read; nothing until it has
+    /// answered. A server that does not send what is recorded gets the sentence of purser#1486:
+    /// "Confirm match: pays the scheduled PowerCo, category Utilities."
+    fn preview_match(&self, s: &Suggestion, c: &mut Card) {
+        let ids = (s.draft_str("expected_id"), s.draft_str("posted_id"));
+        let Some(p) = self.proposed.ready().and_then(|all| {
+            all.iter()
+                .find(|p| ids == (Some(&p.expected_id), Some(&p.posted_id)))
+        }) else {
+            return;
+        };
+        let amount = s.draft_str("posted_amount").unwrap_or("0");
+        let names = self.names();
+        if let Some(r) = Recorded::of(p, amount, &|path| names.name(path), "USD") {
+            if r.lines.is_some() {
+                c.recorded = Some(r);
+            } else if let Some(category) = &p.recorded_category {
+                c.lines
+                    .push(line(format!("Recorded as {}", self.target_name(category))));
+            }
+            return;
+        }
+        let label = s.draft_str("label").unwrap_or(&s.headline);
+        let mut parts = vec![match &p.schedule_name {
+            Some(name) => format!("pays the scheduled {name}"),
+            None => format!("matches {label}"),
+        }];
+        if let Some(category) = p.expected_category.as_deref().filter(|c| !c.is_empty()) {
+            parts.push(format!("category {}", self.target_name(category)));
+        } else if !p.expected_lines.is_empty() {
+            let lines: Vec<String> = p
+                .expected_lines
+                .iter()
+                .map(|l| format!("{} {}", self.target_name(&l.target), money(Some(&l.amount))))
+                .collect();
+            parts.push(format!("split into {}", lines.join(", ")));
+        }
+        c.lines
+            .push(line(format!("Confirm match: {}.", parts.join(", "))));
+    }
+
+    /// Ledger paths to names, from the accounts and categories the page read: a draft names
+    /// both by path, and the cards show names (§17.4 "Values").
+    fn names(&self) -> crate::kit::values::Names {
+        let accounts = self.accounts.ready().into_iter().flatten();
+        let categories = self.categories.ready().into_iter().flatten();
+        crate::kit::values::Names::new(
+            accounts
+                .filter(|a| !a.path.is_empty())
+                .map(|a| (a.path.clone(), a.name.clone()))
+                .chain(categories.map(|c| (c.path.clone(), c.name.clone()))),
+        )
+    }
+
+    /// An account a draft names by its path (or its id), as its name.
+    pub fn account_name(&self, path: &str) -> String {
+        if let Some(a) = self
+            .accounts
+            .ready()
+            .into_iter()
+            .flatten()
+            .find(|a| a.id == path)
+        {
+            return a.name.clone();
+        }
+        self.names().name(path)
+    }
+
+    /// A line's target as words: a category with its parents ("Dining › Coffee"), or an
+    /// account in brackets as "To Savings".
+    pub fn target_name(&self, target: &str) -> String {
+        match target.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+            Some(account) => format!("To {}", self.account_name(account)),
+            None => self.names().with_parents(target),
+        }
     }
 
     fn suggestion_card(&self, t: &AttentionType, s: &Suggestion) -> Card {
         let key = format!("s:{}", s.id);
         let busy = self.busy.contains(&key);
-        let mut c = Card::new(key.clone(), &t.key, CardKind::Item, &s.headline);
+        let mut c = Card::new(
+            key.clone(),
+            &t.key,
+            CardKind::Item,
+            words::headline(&s.headline),
+        );
         c.anchor = AnchorOf::Item;
         let rejecting = self.rejecting.contains(&s.id);
         let outcome = self.outcomes.get(&s.id);
@@ -2144,15 +2470,16 @@ impl Model {
                         .badges
                         .push(("Amount and payee match".into(), Tone::Success)),
                     Some("ambiguous") => c.badges.push(("Competing match".into(), Tone::Warning)),
-                    Some("price_changed") => {
-                        c.badges.push(("Amount changed".into(), Tone::Warning))
-                    }
-                    Some("payee") => c.badges.push(("Check payee".into(), Tone::Warning)),
+                    Some("price_changed") => c.badges.push(("Price changed".into(), Tone::Warning)),
+                    Some("payee") => c.badges.push(("Check bank text".into(), Tone::Warning)),
                     _ if large => c.badges.push(("Amount differs".into(), Tone::Warning)),
                     _ => {}
                 }
                 if let Some(r) = s.draft_str("reason").and_then(words::match_reason) {
                     c.lines.push(muted(r));
+                }
+                if outcome.is_none() {
+                    self.preview_match(s, &mut c);
                 }
                 match outcome {
                     None => {
@@ -2229,11 +2556,12 @@ impl Model {
                     }
                     Some(Outcome::RuleCreated { .. }) => {}
                 }
+                self.offer_bank_text(&key, false, &mut c);
             }
             "transfer_pair" => {
                 header(&mut c);
-                let from = s.draft_str("from_account").unwrap_or_default();
-                let to = s.draft_str("to_account").unwrap_or_default();
+                let from = self.account_name(s.draft_str("from_account").unwrap_or_default());
+                let to = self.account_name(s.draft_str("to_account").unwrap_or_default());
                 let amount = s.draft_str("amount").unwrap_or("0");
                 let negated = words::dec(amount)
                     .map(|d| words::dec_string(-d))
@@ -2251,7 +2579,7 @@ impl Model {
                     rows: vec![
                         vec![
                             "Leaves".into(),
-                            from.into(),
+                            from,
                             words::comparison_date(outgoing_date, incoming_date),
                             s.draft_str("outgoing_description")
                                 .unwrap_or_default()
@@ -2260,7 +2588,7 @@ impl Model {
                         ],
                         vec![
                             "Arrives".into(),
-                            to.into(),
+                            to,
                             words::comparison_date(incoming_date, outgoing_date),
                             s.draft_str("incoming_description")
                                 .unwrap_or_default()
@@ -2322,8 +2650,8 @@ impl Model {
                 c.lines.push(muted(format!(
                     "The split of {} on {}{payee} has a split entry on {} of {}, waiting for its bank row.",
                     words::date(s.draft_str("split_date").unwrap_or_default()),
-                    s.draft_str("split_account").unwrap_or_default(),
-                    s.draft_str("account").unwrap_or_default(),
+                    self.account_name(s.draft_str("split_account").unwrap_or_default()),
+                    self.account_name(s.draft_str("account").unwrap_or_default()),
                     money(Some(&negated))
                 )));
                 let rows = s
@@ -2334,7 +2662,10 @@ impl Model {
                     .unwrap_or_default();
                 c.table = Some(Table {
                     headers: vec![
-                        format!("Bank row on {}", s.draft_str("account").unwrap_or_default()),
+                        format!(
+                            "Bank row on {}",
+                            self.account_name(s.draft_str("account").unwrap_or_default())
+                        ),
                         "Status".into(),
                         "Amount".into(),
                     ],
@@ -2345,25 +2676,24 @@ impl Model {
                                 words::date(
                                     r.get("date").and_then(Value::as_str).unwrap_or_default(),
                                 ),
-                                r.get("status")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .into(),
+                                crate::kit::values::humanize(
+                                    r.get("status").and_then(Value::as_str).unwrap_or_default(),
+                                ),
                                 money(r.get("amount").and_then(Value::as_str)),
                             ]
                         })
                         .collect(),
                 });
                 c.lines.push(muted(if rows.len() > 1 {
-                    "These rows arrived together and add up to the entry exactly. Matching them settles it: the money counts once."
+                    "These rows arrived together and add up to the entry exactly. Match them and the money counts once."
                 } else {
-                    "Its amount is exactly the entry's. Matching it settles the entry: the money counts once instead of twice."
+                    "Its amount is exactly the entry's. Match it and the money counts once instead of twice."
                 }));
                 let linking = matches!(&self.panel, Some(Panel::Link { id, .. }) if id == &s.id);
                 if !linking {
                     c.actions.push(
                         act(ActId::LinkOpen, "Match to the split entry…", Style::Primary)
-                            .hint("The row settles the split entry and becomes its record on that account, without changing the split"),
+                            .hint("The row becomes the split entry's record on that account, without changing the split"),
                     );
                 }
                 c.actions.push(snooze());
@@ -2377,7 +2707,7 @@ impl Model {
                 let mut facts = format!(
                     "{} on {} · {}",
                     money(s.draft_str("amount")),
-                    s.draft_str("account").unwrap_or_default(),
+                    self.account_name(s.draft_str("account").unwrap_or_default()),
                     words::date(s.draft_str("date").unwrap_or_default())
                 );
                 if let Some(p) = s.draft_str("payee") {
@@ -2411,11 +2741,7 @@ impl Model {
                             let target =
                                 l.get("target").and_then(Value::as_str).unwrap_or_default();
                             let account = target.starts_with('[') && target.ends_with(']');
-                            let name = if account {
-                                format!("To {}", &target[1..target.len() - 1])
-                            } else {
-                                target.to_string()
-                            };
+                            let name = self.target_name(target);
                             let memo = l
                                 .get("memo")
                                 .and_then(Value::as_str)
@@ -2486,7 +2812,7 @@ impl Model {
                     };
                     c.lines.push(line(format!(
                         "On {}: {field} {mode} \"{}\" · {direction} → Securities trade",
-                        s.draft_str("account").unwrap_or_default(),
+                        self.account_name(s.draft_str("account").unwrap_or_default()),
                         s.draft_str("match_text").unwrap_or_default()
                     )));
                     if let Some(n) = s
@@ -2593,6 +2919,13 @@ impl Model {
                     "Acknowledge",
                     Style::Primary,
                 ));
+                if let Some(id) = s.draft_str("account_id") {
+                    c.actions.push(act(
+                        ActId::FeedSettings(id.into(), self.match_account(s)),
+                        "Feed settings",
+                        Style::Outline,
+                    ));
+                }
             }
             _ => {
                 // schedule (and a kind this page draws as one).
@@ -2605,7 +2938,7 @@ impl Model {
                 c.lines.push(muted(format!(
                     "Creates an active scheduled transaction on {}; no payment is sent. First \
                      date: {}. Amount: {}{}{earlier}. Pause or edit it from Bills & income.",
-                    s.draft_str("account").unwrap_or_default(),
+                    self.account_name(s.draft_str("account").unwrap_or_default()),
                     words::date(first),
                     if estimated { "about " } else { "" },
                     money(amount)
@@ -2628,6 +2961,31 @@ impl Model {
                 }
             }
         }
+        if !rejecting && outcome.is_none() {
+            let edit = match s.kind.as_str() {
+                "schedule" => Some("Edit first"),
+                "trade_rule" => Some("Edit & accept"),
+                "split" => Some("Edit…"),
+                _ => None,
+            };
+            if let Some(label) = edit {
+                c.actions
+                    .push(act(ActId::EditSuggestion, label, Style::Outline));
+            }
+        }
+        let ids = selection_ids(s);
+        if !ids.is_empty() {
+            c.actions
+                .push(act(ActId::Selection(ids), selection_label(s), Style::Link));
+        }
+        // The web's order, which the number keys follow: the card's decision, Edit, the rest,
+        // then Evidence and the links.
+        c.actions.sort_by_key(|a| match (&a.id, a.style) {
+            (_, Style::Primary) => 0,
+            (ActId::EditSuggestion, _) => 1,
+            (ActId::Evidence, _) | (_, Style::Link) => 3,
+            _ => 2,
+        });
         for a in &mut c.actions {
             if busy {
                 a.enabled = false;
@@ -2727,5 +3085,70 @@ fn earlier_charges(s: &Suggestion) -> String {
         }
     } else {
         format!(", earlier {} to {}", money(Some(low)), money(Some(high)))
+    }
+}
+
+/// Where an account's "Open in register" goes: its register with Needs review on (the web's
+/// `/accounts/<id>?needs_review=true`).
+fn review_route(account_id: &str, name: &str) -> Route {
+    Route::AccountReview {
+        id: account_id.to_string(),
+        name: name.to_string(),
+    }
+}
+
+/// The link to the rows a suggestion is about, in the web's words for its kind.
+fn selection_label(s: &Suggestion) -> String {
+    match s.kind.as_str() {
+        "match" => "Details".into(),
+        "transfer_pair" => "Inspect both transactions".into(),
+        "split" => "Inspect the transaction".into(),
+        "split_backing" => {
+            let several = s.draft["rows"].as_array().is_some_and(|r| r.len() > 1);
+            format!(
+                "Inspect the split and {}",
+                if several { "the rows" } else { "the row" }
+            )
+        }
+        _ => "Inspect transactions".into(),
+    }
+}
+
+fn selection_ids(s: &Suggestion) -> Vec<String> {
+    let fields: &[&str] = match s.kind.as_str() {
+        "match" => &["expected_id", "posted_id"],
+        "transfer_pair" => &["outgoing_id", "incoming_id"],
+        "split" => &["transaction_id"],
+        "split_backing" => &["split_transaction_id"],
+        _ => return vec![],
+    };
+    let mut ids: Vec<_> = fields
+        .iter()
+        .filter_map(|k| s.draft_str(k))
+        .map(String::from)
+        .collect();
+    if s.kind == "split_backing" {
+        ids.extend(
+            s.draft["rows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["id"].as_str())
+                .map(String::from),
+        );
+    }
+    ids
+}
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    #[test]
+    fn split_backing_opens_the_split_then_its_bank_rows() {
+        let s = Suggestion {
+            kind: "split_backing".into(),
+            draft: json!({"split_transaction_id":"s","rows":[{"id":"a"},{"id":"b"}]}),
+            ..Default::default()
+        };
+        assert_eq!(selection_ids(&s), ["s", "a", "b"]);
     }
 }

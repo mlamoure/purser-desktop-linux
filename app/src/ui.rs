@@ -1,49 +1,53 @@
 //! Small shared widgets, so focus rings, accessible names and key caps look and behave the same
 //! everywhere. Buttons are `gpui-component` buttons (focusable, Enter and Space, an accessible
-//! name); use [`button`] so every one gets a name.
+//! name); use [`button`] so every one gets a name. The kinds of button, the link, tabs, the
+//! segmented control, chips and pills are `kit::controls`.
 
 use crate::appearance::{hsla, tokens};
-use crate::commands::{self, CommandId};
+use crate::commands::CommandId;
+use crate::kit::controls::{self, Kind};
 use gpui::{AccessibleAction, App, Div, ParentElement as _, Role, SharedString, Styled as _, div};
 use gpui::{InteractiveElement, Stateful, StatefulInteractiveElement as _, Window};
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::button::Button;
 use gpui_component::checkbox::Checkbox;
-use gpui_component::{Sizable as _, Size};
 use std::rc::Rc;
 
-/// A quiet button with a visible label that is also its accessible name.
+/// A button with a visible label that is also its accessible name: a bordered standard button
+/// (DESIGN.md §17.4, `kit::controls`), or a quiet one when its label is a glyph ("×", "⋯", "?").
+/// Choose the kind with `kit::controls::button` where the default is wrong.
 pub fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Button {
-    let id: SharedString = id.into();
     let label: SharedString = label.into();
-    Button::new(gpui::ElementId::Name(id.clone()))
-        .label(label.clone())
-        .accessibility_id(id)
-        .accessibility_label(label)
-        .ghost()
-        .with_size(Size::Small)
+    let kind = default_kind(&label);
+    controls::button(id, label, kind)
+}
+
+/// A toolbar or row button: no border, a fill on hover (`kit::controls::Kind::Quiet`).
+pub fn quiet_button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Button {
+    controls::button(id, label, Kind::Quiet)
 }
 
 /// A button for a command: its label is the command's name, its accessible name adds the key
 /// ("Ask, a"), so a screen reader hears the key and a mouse user sees the hint in the tooltip.
+/// Bordered, as [`button`].
 pub fn command_button(id: impl Into<SharedString>, label: &str, command: CommandId) -> Button {
-    let spec = commands::spec(command);
-    let keys = commands::display_keys(spec.keys);
-    let id: SharedString = id.into();
-    let name: SharedString = if keys.is_empty() {
-        label.to_string().into()
+    controls::command(id, label, command, default_kind(label))
+}
+
+/// [`command_button`] for a toolbar: quiet.
+pub fn quiet_command_button(
+    id: impl Into<SharedString>,
+    label: &str,
+    command: CommandId,
+) -> Button {
+    controls::command(id, label, command, Kind::Quiet)
+}
+
+/// A label of one or two symbols ("×", "⋯", "?") is a glyph button, quiet; words are bordered.
+fn default_kind(label: &str) -> Kind {
+    if label.chars().count() <= 2 && !label.chars().any(char::is_alphanumeric) {
+        Kind::Quiet
     } else {
-        format!("{label}, {keys}").into()
-    };
-    let b = Button::new(gpui::ElementId::Name(id.clone()))
-        .label(label.to_string())
-        .accessibility_id(id)
-        .accessibility_label(name)
-        .ghost()
-        .with_size(Size::Small);
-    if keys.is_empty() {
-        b
-    } else {
-        b.tooltip(format!("{label} ({keys})"))
+        Kind::Standard
     }
 }
 
@@ -245,6 +249,47 @@ pub fn hinted(
                     )
                     .with_priority(2),
                 ),
+            )
+        })
+}
+
+/// A desktop-themed group for related controls and readings. Leave scrolling
+/// to the page so a long report cannot squeeze successive groups together.
+pub fn surface(cx: &App) -> Div {
+    let t = tokens(cx);
+    div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .min_w_0()
+        .gap_2()
+        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(hsla(t.border))
+        .bg(hsla(t.raised))
+}
+
+/// Keep the value prominent while the unit, period or caveat travels with it.
+pub fn metric(label: &str, value: impl Into<String>, detail: impl Into<String>, cx: &App) -> Div {
+    use gpui::prelude::FluentBuilder as _;
+    let detail = detail.into();
+    surface(cx)
+        .flex_1()
+        .min_w(gpui::rems(11.))
+        .child(section_label(label.to_owned(), cx))
+        .child(
+            div()
+                .text_xl()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(value.into()),
+        )
+        .when(!detail.is_empty(), |d| {
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color(hsla(tokens(cx).text_secondary))
+                    .child(detail),
             )
         })
 }

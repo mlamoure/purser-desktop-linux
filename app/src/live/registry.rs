@@ -26,6 +26,8 @@ pub struct Sub {
     pub via: Via,
     /// The last body seen over REST (polling compares bodies, not ETags).
     pub polled: Option<(u16, Vec<u8>)>,
+    /// Not read for now: the page that shows it is kept for Back or Forward, out of sight.
+    pub paused: bool,
 }
 
 /// What a frame means for the views.
@@ -93,22 +95,33 @@ impl Registry {
                         Via::Socket
                     },
                     polled: None,
+                    paused: false,
                 },
             );
+        } else if let Some(sub) = self.subs.get_mut(id) {
+            sub.paused = false;
         }
         self.frame_for(id)
     }
 
+    /// Stop reading `id` but keep what the app holds of it: subscribing to the same read again
+    /// asks with its last ETag, as after a reconnect.
+    pub fn pause(&mut self, id: &str) -> Option<String> {
+        let sub = self.subs.get_mut(id)?;
+        let reading = !std::mem::replace(&mut sub.paused, true);
+        (reading && sub.via == Via::Socket).then(|| ClientFrame::Unsubscribe { id }.to_json())
+    }
+
     pub fn unsubscribe(&mut self, id: &str) -> Option<String> {
         let sub = self.subs.remove(id)?;
-        (sub.via == Via::Socket).then(|| ClientFrame::Unsubscribe { id }.to_json())
+        (sub.via == Via::Socket && !sub.paused).then(|| ClientFrame::Unsubscribe { id }.to_json())
     }
 
     /// The `subscribe` frame for `id`, with its last ETag; a frame over the server's limit moves
-    /// the read to REST.
+    /// the read to REST. None while it is paused.
     fn frame_for(&mut self, id: &str) -> Option<String> {
         let sub = self.subs.get_mut(id)?;
-        if sub.via != Via::Socket {
+        if sub.via != Via::Socket || sub.paused {
             return None;
         }
         let frame = ClientFrame::Subscribe {
@@ -135,7 +148,7 @@ impl Registry {
     pub fn to_poll(&self, socket_open: bool) -> Vec<(String, String, Query)> {
         self.subs
             .iter()
-            .filter(|(_, s)| !socket_open || s.via != Via::Socket)
+            .filter(|(_, s)| !s.paused && (!socket_open || s.via != Via::Socket))
             .map(|(id, s)| (id.clone(), s.path.clone(), s.query.clone()))
             .collect()
     }

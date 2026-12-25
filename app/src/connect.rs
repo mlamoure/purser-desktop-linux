@@ -75,6 +75,32 @@ pub const LINK_HELP: &str = "In Purser on the web, open Settings → Agents & AP
 device, then open the link on this computer or paste it here. A server with a publicly trusted \
 certificate can also be reached by its https:// address.";
 
+/// The first screen's second paragraph: a new server has no administrator yet, so no one can
+/// open Settings there; the command prints the link (review finding C1).
+pub const NEW_SERVER_HELP: &str = "Setting up a new Purser? Run purser admin connect-link on the \
+machine Purser runs on: it prints the link for this computer.";
+
+/// A `purser://connect` link found on the clipboard, offered on the first screen.
+pub fn clipboard_link(text: &str) -> Option<String> {
+    let text = text.trim();
+    (text.starts_with("purser://connect") && ConnectLink::parse(text).is_ok())
+        .then(|| text.to_string())
+}
+
+pub fn clipboard_words(link: &str) -> String {
+    match ConnectLink::parse(link) {
+        Ok(l) => format!(
+            "A connection link for {} is on the clipboard.",
+            l.host_line()
+        ),
+        Err(_) => "A connection link is on the clipboard.".into(),
+    }
+}
+
+/// While the browser sign-in is pending.
+pub const WAITING_HELP: &str = "No browser window? Open it again, or copy the sign-in link into \
+the browser you use.";
+
 pub const LINK_LABEL: &str = "Connection link or server address";
 
 pub fn confirm_heading(link: &ConnectLink) -> String {
@@ -148,4 +174,21 @@ pub fn keyring_missing(why: &str) -> String {
          quits. Install or unlock a Secret Service keyring (GNOME Keyring, KWallet) to stay \
          signed in."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_connect_link_on_the_clipboard_is_offered() {
+        let link = "purser://connect?url=https%3A%2F%2Fpurser.example.com%3A8443&fp=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            clipboard_link(&format!("  {link}\n")).as_deref(),
+            Some(link)
+        );
+        assert!(clipboard_link("https://purser.example.com").is_none());
+        assert!(clipboard_link("purser://connect?nothing").is_none());
+        assert!(NEW_SERVER_HELP.contains("purser admin connect-link"));
+    }
 }

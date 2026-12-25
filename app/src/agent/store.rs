@@ -2,7 +2,7 @@
 //! queue (summary), the settings, the thread list, the open thread, the change requests being
 //! followed (working strip, Request done), and the transaction pins.
 //!
-//! Every read is watched through [`crate::reads`], so it stays current by the live socket (#5)
+//! Except for the static suggestion catalog, each ongoing read is watched through [`crate::reads`], so it stays current by the live socket (#5)
 //! or by 30-second polling, and every write is the person's own REST call followed by a refresh of
 //! the reads it affects. The store never talks to the agent; only to the person's server.
 
@@ -74,6 +74,8 @@ pub struct AgentStore {
     fake: Option<FakeServer>,
     /// The synthetic demo plays the agent itself, a moment after each request.
     scripted: bool,
+    pub questions: Option<api::StartingQuestions>,
+    loading_questions: bool,
     pub summary: Option<Summary>,
     pub summary_error: Option<String>,
     pub config: Option<AgentUiConfig>,
@@ -86,6 +88,13 @@ pub struct AgentStore {
     pub changes: Option<Changes>,
     /// Transaction id → the thread its pin opens.
     pub pins: HashMap<String, String>,
+    /// Holding pins by `account|symbol` (`*|symbol` across accounts), as the web's
+    /// `holdingPinKey`.
+    pub holding_pins: HashMap<String, String>,
+    /// Transaction id → its reference told apart ("Spotify · -$11.99 · Dec 24, 2026"), read
+    /// once per row an answer names (R2).
+    pub ref_labels: HashMap<String, String>,
+    asked_refs: HashSet<String>,
     seen_sent: HashSet<String>,
     tracked: Vec<Tracked>,
     watches: Vec<Watch>,
@@ -95,6 +104,12 @@ pub struct AgentStore {
 }
 
 impl EventEmitter<StoreEvent> for AgentStore {}
+
+/// A watched read's body as `T`, or why there is none, in words.
+fn decoded<T: serde::de::DeserializeOwned>(what: &str, body: Body) -> Result<T, String> {
+    let body = body.map_err(|e| e.to_string())?;
+    api::decode(what, body).map_err(|e| e.to_string())
+}
 
 impl AgentStore {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
@@ -107,6 +122,8 @@ impl AgentStore {
             backend: None,
             fake: None,
             scripted: false,
+            questions: None,
+            loading_questions: false,
             summary: None,
             summary_error: None,
             config: None,
@@ -118,6 +135,9 @@ impl AgentStore {
             thread_error: None,
             changes: None,
             pins: HashMap::new(),
+            holding_pins: HashMap::new(),
+            ref_labels: HashMap::new(),
+            asked_refs: HashSet::new(),
             seen_sent: HashSet::new(),
             tracked: Vec::new(),
             watches: Vec::new(),
@@ -205,6 +225,8 @@ impl AgentStore {
 
     fn start(&mut self, backend: SharedBackend, cx: &mut Context<Self>) {
         self.backend = Some(backend.clone());
+        self.questions = None;
+        self.loading_questions = false;
         // Signed in, the reads ride the live client (#5); the in-memory fake server polls.
         if self.fake.is_some() {
             reads::reset_polling(backend, cx);
@@ -222,6 +244,8 @@ impl AgentStore {
             return;
         }
         self.backend = None;
+        self.questions = None;
+        self.loading_questions = false;
         self.fake = None;
         self.grant = None;
         self.watches.clear();
@@ -234,6 +258,7 @@ impl AgentStore {
         self.thread = None;
         self.changes = None;
         self.pins.clear();
+        self.holding_pins.clear();
         cx.notify();
     }
 
@@ -288,9 +313,7 @@ impl AgentStore {
     // ---- reads ----------------------------------------------------------------------------------------
 
     fn on_summary(&mut self, body: Body, cx: &mut Context<Self>) {
-        match body
-            .and_then(|b| api::decode::<Summary>(routes::SUMMARY, b).map_err(|e| e.to_string()))
-        {
+        match decoded::<Summary>(routes::SUMMARY, body) {
             Ok(s) => {
                 if self.summary.as_ref() != Some(&s) {
                     report::event(
@@ -312,18 +335,14 @@ impl AgentStore {
     }
 
     fn on_config(&mut self, body: Body, cx: &mut Context<Self>) {
-        if let Ok(c) = body.and_then(|b| {
-            api::decode::<AgentUiConfig>(routes::CONFIG, b).map_err(|e| e.to_string())
-        }) {
+        if let Ok(c) = decoded::<AgentUiConfig>(routes::CONFIG, body) {
             self.config = Some(c);
             cx.notify();
         }
     }
 
     fn on_threads(&mut self, body: Body, cx: &mut Context<Self>) {
-        match body.and_then(|b| {
-            api::decode::<Vec<ThreadItem>>("/agent-requests", b).map_err(|e| e.to_string())
-        }) {
+        match decoded::<Vec<ThreadItem>>("/agent-requests", body) {
             Ok(first) => {
                 // Keep older pages already loaded, after the fresh first page.
                 let more = first.len() == api::THREAD_PAGE;
@@ -348,21 +367,55 @@ impl AgentStore {
     }
 
     fn on_pins(&mut self, body: Body, cx: &mut Context<Self>) {
-        let Ok(items) = body.and_then(|b| {
-            api::decode::<Vec<ThreadItem>>("/agent-requests?for_pins", b).map_err(|e| e.to_string())
-        }) else {
+        let Ok(items) = decoded::<Vec<ThreadItem>>("/agent-requests?for_pins", body) else {
             return;
         };
         let mut pins = HashMap::new();
+        let mut holdings = HashMap::new();
         for item in items {
             for tx in &item.transaction_ids {
                 pins.entry(tx.clone()).or_insert_with(|| item.id.clone());
             }
+            for h in &item.holdings {
+                let key = format!("{}|{}", h.account_id.as_deref().unwrap_or("*"), h.symbol);
+                holdings.entry(key).or_insert_with(|| item.id.clone());
+            }
         }
-        if pins != self.pins {
+        if pins != self.pins || holdings != self.holding_pins {
             self.pins = pins;
+            self.holding_pins = holdings;
             cx.notify();
         }
+    }
+
+    /// The static catalog is optional. Fetch once per session on first compose,
+    /// retry on the next open after a failed read, and never block free-form asks.
+    pub fn load_questions(&mut self, cx: &mut Context<Self>) {
+        if self.questions.is_some() || self.loading_questions {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.loading_questions = true;
+        let fut = backend.get(routes::QUESTIONS);
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let result = fut
+                .await
+                .and_then(|body| api::decode(routes::QUESTIONS, body));
+            this.update(cx, |s, cx| {
+                if s.backend
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &backend))
+                {
+                    s.loading_questions = false;
+                    s.questions = result.ok();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Load the next page of threads ("Show older threads").
@@ -419,9 +472,7 @@ impl AgentStore {
             let id = id.clone();
             self.cb(cx, move |s, b, cx| {
                 if s.open.as_deref() == Some(id.as_str())
-                    && let Ok(c) = b.and_then(|b| {
-                        api::decode::<Changes>("changes", b).map_err(|e| e.to_string())
-                    })
+                    && let Ok(c) = decoded::<Changes>("changes", b)
                 {
                     s.changes = Some(c);
                     cx.notify();
@@ -442,7 +493,7 @@ impl AgentStore {
         if self.open.as_deref() != Some(id) {
             return;
         }
-        match body.and_then(|b| api::decode::<Thread>("thread", b).map_err(|e| e.to_string())) {
+        match decoded::<Thread>("thread", body) {
             Ok(t) => {
                 // Opening an answer clears its "new answer" badge, for everyone.
                 if let Some(answer) = t.answer_to_see()
@@ -461,12 +512,76 @@ impl AgentStore {
                         }),
                     );
                 }
+                self.label_refs(&t, cx);
                 self.thread = Some(t);
                 self.thread_error = None;
             }
             Err(e) => self.thread_error = Some(e),
         }
         cx.notify();
+    }
+
+    /// Read each transaction an answer names, so its chip says which row it is: the server
+    /// names a transaction reference by its payee alone, and three charges of one payee would
+    /// read alike.
+    fn label_refs(&mut self, t: &Thread, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        for r in t.entries.iter().flat_map(|e| e.refs.iter()) {
+            if r.kind != "transaction" || !self.asked_refs.insert(r.id.clone()) {
+                continue;
+            }
+            let fut = backend.get(&routes::transaction(&r.id));
+            let (id, payee) = (r.id.clone(), r.label.clone());
+            cx.spawn(async move |this, cx: &mut AsyncApp| {
+                let Ok(v) = fut.await else { return };
+                this.update(cx, |s, cx| {
+                    if let Some(words) = super::words::transaction_words(&payee, &v) {
+                        s.ref_labels.insert(id, words);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// A reference's words: a transaction told apart from its payee's others, any other with
+    /// its values written as the app writes them.
+    pub fn ref_words(&self, r: &api::ResolvedRef) -> String {
+        match self
+            .ref_labels
+            .get(&r.id)
+            .filter(|_| r.kind == "transaction")
+        {
+            Some(words) => words.clone(),
+            None => super::words::label_words(&r.label),
+        }
+    }
+
+    /// The holding a lot belongs to (`GET /lots/{id}`, then its position): where a lot
+    /// reference opens, as the web's `targetPath` finds it.
+    pub fn lot_position(
+        &self,
+        lot_id: &str,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(Option<String>, &mut App) + 'static,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let fut = backend.get(&format!("/lots/{lot_id}"));
+        cx.spawn(async move |_, cx: &mut AsyncApp| {
+            let position = fut.await.ok().and_then(|v| {
+                v.get("position_id")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            });
+            cx.update(|cx| done(position, cx));
+        })
+        .detach();
     }
 
     fn mark_seen(&mut self, id: &str, answer_id: &str, cx: &mut Context<Self>) {
@@ -537,6 +652,61 @@ impl AgentStore {
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let r = fut.await;
             this.update(cx, |s, cx| done(s, r, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Hide the agent tools for everyone (the connect steps' Not now → Hide agent tools, an
+    /// admin's `PUT /config`); Settings turns them back on.
+    pub fn hide_tools(
+        &mut self,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(Result<(), String>, &mut App) + 'static,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let fut = backend.put(
+            "/config",
+            Some(serde_json::json!({"agent_ui_enabled": false})),
+        );
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let r = fut.await;
+            this.update(cx, |s, cx| {
+                match r {
+                    Ok(_) => {
+                        report::event(cx, "agent_tools_hidden", serde_json::json!({}));
+                        reads::refresh(routes::CONFIG, cx);
+                        reads::refresh(routes::SUMMARY, cx);
+                        done(Ok(()), cx);
+                    }
+                    // An administrator's write: a device without the role is told what to do.
+                    Err(e) => {
+                        let e = reads::net_error(e);
+                        done(Err(crate::kit::notice::error_sentence(&e).0), cx)
+                    }
+                }
+                let _ = s;
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Whether the signed-in person is an administrator (`GET /auth/me`): the connect steps
+    /// offer "Create a token…" and "Not now" to an administrator only, as the web does.
+    pub fn read_admin(
+        &self,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(Option<bool>, &mut App) + 'static,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let fut = backend.get("/auth/me");
+        cx.spawn(async move |_, cx: &mut AsyncApp| {
+            let admin = fut.await.ok().map(|me| me["user"]["role"] == "admin");
+            cx.update(|cx| done(admin, cx));
         })
         .detach();
     }
@@ -692,9 +862,7 @@ impl AgentStore {
         let on_thread = {
             let id = id.to_string();
             self.cb(cx, move |s, b, cx| {
-                if let Ok(t) =
-                    b.and_then(|b| api::decode::<Thread>("thread", b).map_err(|e| e.to_string()))
-                {
+                if let Ok(t) = decoded::<Thread>("thread", b) {
                     s.on_tracked(&id, Some(t), None, cx);
                 }
             })
@@ -702,9 +870,7 @@ impl AgentStore {
         let on_changes = {
             let id = id.to_string();
             self.cb(cx, move |s, b, cx| {
-                if let Ok(c) =
-                    b.and_then(|b| api::decode::<Changes>("changes", b).map_err(|e| e.to_string()))
-                {
+                if let Ok(c) = decoded::<Changes>("changes", b) {
                     s.on_tracked(&id, None, Some(c), cx);
                 }
             })

@@ -290,6 +290,13 @@ async fn answer(
                                     "balance": "10.00", "currency": "USD"}]),
             )
         }
+        // An administrator's route, on a device whose sign-in may not use the role (the server's
+        // decision 420).
+        (_, "/config") => (
+            "403 Forbidden",
+            serde_json::json!({"detail": {"code": "browser_sign_in_required",
+                "message": "Use Purser's web app in a browser to approve this action."}}),
+        ),
         _ => ("404 Not Found", serde_json::json!({"detail": "Not Found"})),
     }
 }

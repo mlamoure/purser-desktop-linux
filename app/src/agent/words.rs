@@ -215,6 +215,88 @@ pub fn field_name(field: &str) -> String {
     }
 }
 
+/// Whether `s` is a day as the server writes one (`2026-12-24`).
+fn is_day(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+/// Whether `s` is an amount as the server writes one (`-11.99`, `2400.0000`): a decimal with
+/// its cents, so a year or a count is never read as money.
+fn is_amount(s: &str) -> bool {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    match digits.split_once('.') {
+        Some((int, frac)) => {
+            !int.is_empty()
+                && frac.len() >= 2
+                && int.bytes().all(|c| c.is_ascii_digit())
+                && frac.bytes().all(|c| c.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// An anchor's or a reference's label with its values written as the app writes them
+/// (§17.4 "Values"): "Spotify · -11.99 · 2026-12-24" reads "Spotify · -$11.99 · Dec 24,
+/// 2026", "EXCO lot of 2025-03-01" reads "EXCO lot of Mar 1, 2025". Other words stay.
+pub fn label_words(label: &str) -> String {
+    use crate::kit::values;
+    label
+        .split(" · ")
+        .map(|part| {
+            if is_day(part) {
+                values::date(part)
+            } else if is_amount(part) {
+                values::money(Some(part), "USD")
+            } else if let Some((symbol, day)) = part.split_once(" lot of ")
+                && is_day(day)
+            {
+                format!("{symbol} lot of {}", values::date(day))
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// A transaction reference told apart from the others of the same payee (R2): "Spotify ·
+/// -$11.99 · Dec 24, 2026", from the row's own read (`TransactionOut`).
+pub fn transaction_words(payee: &str, v: &serde_json::Value) -> Option<String> {
+    use crate::kit::values;
+    let amount = v.get("amount")?.as_str()?;
+    let date = v.get("date")?.as_str()?;
+    let currency = v.get("currency").and_then(|c| c.as_str()).unwrap_or("USD");
+    // The row's own payee (or bank text) where it has one; else the reference's words.
+    let payee = ["payee", "description"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(|p| p.as_str()).filter(|p| !p.is_empty()))
+        .unwrap_or(payee);
+    Some(format!(
+        "{payee} · {} · {}",
+        values::money(Some(amount), currency),
+        values::date(date)
+    ))
+}
+
+/// An audit value of `field` as text: a day in words, an amount as money (§17.4), else
+/// [`value_words`].
+pub fn field_value_words(field: &str, v: Option<&serde_json::Value>) -> String {
+    use crate::kit::values;
+    match v.and_then(|v| v.as_str()) {
+        Some(s) if is_day(s) => values::date(s),
+        Some(s) if is_amount(s) && (field.contains("amount") || field.contains("balance")) => {
+            values::money(Some(s), "USD")
+        }
+        _ => value_words(v),
+    }
+}
+
 /// An audit value as text: "—" for nothing, "Yes"/"No", lists and objects flattened.
 pub fn value_words(v: Option<&serde_json::Value>) -> String {
     use serde_json::Value;
@@ -255,4 +337,39 @@ pub fn undo_hint(tool: &str) -> String {
 /// The first line of a message (the working strip quotes it).
 pub fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or("")
+}
+
+#[cfg(test)]
+mod value_tests {
+    use super::*;
+
+    #[test]
+    fn labels_write_their_values_as_the_app_does() {
+        assert_eq!(
+            label_words("Spotify · -11.99 · 2026-12-24"),
+            "Spotify · -$11.99 · Dec 24, 2026"
+        );
+        assert_eq!(
+            label_words("Transaction · Spotify · −$11.99 · Dec 24, 2026"),
+            "Transaction · Spotify · −$11.99 · Dec 24, 2026"
+        );
+        assert_eq!(
+            label_words("EXCO lot of 2025-03-01"),
+            "EXCO lot of Mar 1, 2025"
+        );
+        assert_eq!(
+            label_words("Budget line · Groceries · 2026"),
+            "Budget line · Groceries · 2026"
+        );
+        let tx = serde_json::json!({"amount": "-11.9900", "date": "2026-11-24"});
+        assert_eq!(
+            transaction_words("Spotify", &tx).as_deref(),
+            Some("Spotify · -$11.99 · Nov 24, 2026")
+        );
+        let v = serde_json::json!("2026-12-01");
+        assert_eq!(field_value_words("date", Some(&v)), "Dec 1, 2026");
+        let v = serde_json::json!("-42.1000");
+        assert_eq!(field_value_words("amount", Some(&v)), "-$42.10");
+        assert_eq!(field_value_words("quantity", Some(&v)), "-42.1000");
+    }
 }

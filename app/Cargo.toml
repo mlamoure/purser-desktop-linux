@@ -16,6 +16,9 @@ gpui = { package = "gpui-pre", version = "=0.3.16" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", default-features = false, features = ["font-kit", "wayland", "x11"] }
 # `decimal`: the plot scales place exact `rust_decimal` amounts (charts never use floats for money).
 gpui-component = { version = "=0.13.0", features = ["decimal"] }
+# The unstyled layer `gpui-component` stands on: the kit's tab row draws its own look on its tabs
+# (keys, roles, focus). Always the version `gpui-component` uses.
+gpui-base = "=0.13.0"
 gpui-kit-assets = "=0.13.0"
 # Desktop services: OpenURI (sign-in) and Settings (colour scheme, accent); the same ashpd as GPUI.
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "open_uri", "settings"] }
@@ -49,8 +52,13 @@ anyhow = "1"
 # The desktop's own time zone (TZ, /etc/localtime; the Flatpak runtime exposes the host's) for
 # timestamps shown as the web shows them: Sync now's next request (L30). No tz database crate.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-# Money arithmetic (group subtotals) on decimal strings; never f32/f64.
+# Money arithmetic (group subtotals) on decimal strings; never f32/f64 (CLAUDE.md).
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
+# Calendar days for the date field's calendar (`gpui-component`'s `time::calendar`, issue #81).
+jiff = "1"
+# Connect a device's QR code, drawn in the app from the link (no image crate, no network; the
+# web bundles its encoder the same way).
+qrcode = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 # GPUI's test app context: the in-process keyboard, pointer and palette walkthroughs.

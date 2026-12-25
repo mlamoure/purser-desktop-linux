@@ -41,6 +41,29 @@ impl YScale {
         }
     }
 
+    /// [`YScale::new`] with headroom, as the web's line charts: 8% of the values' span above
+    /// the highest and below the lowest (a flat series a tenth of its value, at least 1), so
+    /// the line and the value axis' high and low lines keep off the plot's edges. Also gives
+    /// the lowest and highest value (the axis labels them). Geometry only.
+    pub fn padded(
+        values: impl IntoIterator<Item = Decimal>,
+        frame: Frame,
+    ) -> (Self, Decimal, Decimal) {
+        let (mut lo, mut hi) = (None::<Decimal>, None::<Decimal>);
+        for v in values {
+            lo = Some(lo.map_or(v, |l| l.min(v)));
+            hi = Some(hi.map_or(v, |h| h.max(v)));
+        }
+        let (lo, hi) = (lo.unwrap_or_default(), hi.unwrap_or_default());
+        let span = hi - lo;
+        let pad = if span.is_zero() {
+            (hi.abs() / Decimal::TEN).max(Decimal::ONE)
+        } else {
+            span * Decimal::new(8, 2)
+        };
+        (Self::new([lo - pad, hi + pad], frame), lo, hi)
+    }
+
     pub fn y(&self, v: Decimal) -> f32 {
         self.scale
             .tick(&v)
@@ -119,6 +142,74 @@ pub fn snap(xs: &[f32], px: f32, scheduled: &[usize]) -> Option<usize> {
         }
     }
     snapped.map(|(i, _)| i).or_else(|| nearest(xs, px))
+}
+
+/// Where a budget bar's parts end, as shares of the bar's width (0 to 1), as the web's
+/// `chartBars`: each line against its own budget, on one scale for every bar so an overhang
+/// compares across lines. The budget's track ends at `1 / scale` of the width, where `scale` is
+/// the furthest any bar reaches past its budget (actual plus scheduled still to come, as a
+/// multiple of the budget), at least 1 and at most 1.5; a bar past that is cut at the edge.
+/// Geometry only: the shares are pixel positions, never shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BudgetShape {
+    /// Where the budget ends; 0 for a zero budget (no track).
+    pub track: f32,
+    pub actual: f32,
+    /// Where scheduled still to come ends, after the actual.
+    pub scheduled_end: f32,
+    /// The even-pace tick, where the read sends one.
+    pub pace: Option<f32>,
+}
+
+impl BudgetShape {
+    /// The shared scale for a set of bars (`bars`: budget, actual, scheduled still to come).
+    pub fn scale<'a>(
+        bars: impl IntoIterator<Item = (&'a Decimal, &'a Decimal, Option<&'a Decimal>)>,
+    ) -> f32 {
+        bars.into_iter()
+            .map(|(budget, actual, scheduled)| {
+                share(actual, budget) + scheduled.map_or(0., |s| share(s, budget))
+            })
+            .fold(1f32, f32::max)
+            .min(1.5)
+    }
+
+    pub fn of(
+        budget: &Decimal,
+        actual: &Decimal,
+        scheduled: Option<&Decimal>,
+        pace: Option<&Decimal>,
+        scale: f32,
+    ) -> Self {
+        let x = |fraction: f32| fraction.min(scale) / scale;
+        let a = share(actual, budget);
+        let positive = *budget > Decimal::ZERO;
+        BudgetShape {
+            track: if positive { x(1.) } else { 0. },
+            actual: x(a),
+            scheduled_end: x(a + scheduled.map_or(0., |s| share(s, budget))),
+            pace: pace.filter(|_| positive).map(|p| x(share(p, budget))),
+        }
+    }
+
+    /// The bar runs past its budget: a mark shows where the budget ends.
+    pub fn beyond(&self) -> bool {
+        self.track > 0. && self.actual.max(self.scheduled_end) > self.track + 0.001
+    }
+}
+
+/// `part` as a multiple of `whole` (never below 0); a part of a zero or negative whole is
+/// infinitely far when there is one.
+fn share(part: &Decimal, whole: &Decimal) -> f32 {
+    use rust_decimal::prelude::ToPrimitive as _;
+    if *whole <= Decimal::ZERO {
+        return if *part > Decimal::ZERO {
+            f32::INFINITY
+        } else {
+            0.
+        };
+    }
+    (part / whole).to_f32().unwrap_or(0.).max(0.)
 }
 
 /// A labelled tick on the date axis.
@@ -232,6 +323,25 @@ mod tests {
     }
 
     #[test]
+    fn budget_bars_share_one_scale_against_their_own_budgets() {
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        let (b1, a1, b2, a2, s2) = (d("75"), d("105.62"), d("300"), d("186.40"), d("95"));
+        let scale = BudgetShape::scale([(&b1, &a1, None), (&b2, &a2, Some(&s2))]);
+        assert!((scale - 105.62 / 75.).abs() < 1e-4);
+        let over = BudgetShape::of(&b1, &a1, None, None, scale);
+        assert!((over.actual - 1.).abs() < 1e-6 && over.beyond());
+        assert!((over.track - 75. / 105.62).abs() < 1e-4);
+        let under = BudgetShape::of(&b2, &a2, Some(&s2), Some(&d("150")), scale);
+        assert!(!under.beyond() && under.scheduled_end > under.actual);
+        assert!((under.pace.unwrap() - 0.5 / scale).abs() < 1e-4);
+        // A zero budget has no track; anything spent runs to the edge.
+        let zero = BudgetShape::of(&d("0"), &d("5"), None, None, 1.5);
+        assert_eq!((zero.track, zero.actual), (0., 1.));
+        // The overhang stops at half again the budget.
+        assert_eq!(BudgetShape::scale([(&b1, &d("1000"), None)]), 1.5);
+    }
+
+    #[test]
     fn scales_put_larger_values_higher_and_later_days_right() {
         let frame = Frame {
             left: 0.0,
@@ -245,6 +355,12 @@ mod tests {
         let x = XScale::new([5, 15], frame);
         assert_eq!(x.x(10), 50.0);
         let flat = YScale::new([Decimal::new(7, 0)], frame);
+        assert_eq!(flat.y(Decimal::new(7, 0)), 50.0);
+        // Headroom: 8% of the span each side; the high and low come back as the values.
+        let (padded, lo, hi) = YScale::padded([Decimal::new(0, 0), Decimal::new(100, 0)], frame);
+        assert_eq!((lo, hi), (Decimal::new(0, 0), Decimal::new(100, 0)));
+        assert!((padded.y(Decimal::new(100, 0)) - (10.0 + 80.0 * 8.0 / 116.0)).abs() < 0.01);
+        let (flat, ..) = YScale::padded([Decimal::new(7, 0)], frame);
         assert_eq!(flat.y(Decimal::new(7, 0)), 50.0);
     }
 }

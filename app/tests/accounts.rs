@@ -4,6 +4,7 @@
 
 use purser_desktop::accounts::{
     self, AccountIcon, AccountRow, ApiConnection, Glows, Item, SyncEntry, group_rows, items,
+    listed_groups,
 };
 use purser_desktop::live::protocol::{Changed, Entity};
 use purser_desktop::model::ApiAccount;
@@ -540,6 +541,7 @@ fn the_sidebar_groups_with_the_same_sub_groups() {
         balance: Some(bal.into()),
         currency: "USD".into(),
         investment_group: group.map(String::from),
+        favorite: false,
     };
     let groups = group_accounts(&[
         a("ira", Some("retirement"), "2000.0000"),
@@ -567,4 +569,80 @@ fn the_sidebar_groups_with_the_same_sub_groups() {
             .subgroups
             .is_empty()
     );
+}
+
+/// An account as the server sends it, a favorite or not.
+fn listed(id: &str, name: &str, t: &str, group: Option<&str>, favorite: bool) -> AccountRow {
+    api(serde_json::json!({
+        "id": id, "name": name, "type": t, "balance": "10.00", "currency": "USD",
+        "investment_group": group,
+        "favorite_at": favorite.then_some("2026-12-24T09:00:00Z"),
+    }))
+}
+
+fn names(rows: &[AccountRow]) -> Vec<&str> {
+    rows.iter().map(|r| r.name.as_str()).collect()
+}
+
+#[test]
+fn favorites_come_first_in_their_group_by_name() {
+    let rows = [
+        listed("1", "Travel Fund", "savings", None, false),
+        listed("2", "rainy day", "savings", None, true),
+        listed("3", "Bills Checking", "checking", None, false),
+        listed("4", "Joint Checking", "checking", None, true),
+        listed("5", "Visa", "credit_card", None, false),
+        listed("6", "Amex", "credit_card", None, false),
+    ];
+    let groups = listed_groups(&rows);
+    // By name whatever the case, then the rest as the server sent them.
+    assert_eq!(
+        names(&groups[0].rows),
+        [
+            "Joint Checking",
+            "rainy day",
+            "Travel Fund",
+            "Bills Checking"
+        ]
+    );
+    assert_eq!(groups[0].subtotal.display(), "$40.00");
+    // A group without a favorite is as it was, and no favorite leaves its group.
+    assert_eq!(names(&groups[1].rows), ["Visa", "Amex"]);
+    // The keyboard moves in the order drawn.
+    let order: Vec<Item> = items(&groups, &HashSet::new());
+    assert_eq!(order[1], Item::Account { group: 0, row: 0 });
+    assert!(
+        groups[0].rows[0]
+            .accessible_label()
+            .starts_with("Favorite, Joint Checking, Checking")
+    );
+    assert!(
+        groups[0].rows[2]
+            .accessible_label()
+            .starts_with("Travel Fund, Savings")
+    );
+}
+
+#[test]
+fn favorites_come_first_in_their_investment_sub_group() {
+    let rows = [
+        listed("1", "Roth IRA", "brokerage", Some("retirement"), false),
+        listed("2", "Taxable", "brokerage", Some("brokerage"), false),
+        listed("3", "401k", "brokerage", Some("retirement"), true),
+        listed("4", "Play Money", "brokerage", Some("brokerage"), true),
+    ];
+    let g = &listed_groups(&rows)[0];
+    let subs: Vec<Vec<&str>> = g.subgroups.iter().map(|s| names(&s.rows)).collect();
+    assert_eq!(subs, [["Play Money", "Taxable"], ["401k", "Roth IRA"]]);
+    assert_eq!(
+        names(&g.rows),
+        ["Play Money", "Taxable", "401k", "Roth IRA"]
+    );
+}
+
+#[test]
+fn a_list_from_a_server_without_favorites_is_unchanged() {
+    // `mixed()` has no `favorite_at`, as 2026.12.7 answers.
+    assert!(mixed().iter().all(|r| !r.favorite));
+    assert_eq!(listed_groups(&mixed()), group_rows(&mixed()));
 }

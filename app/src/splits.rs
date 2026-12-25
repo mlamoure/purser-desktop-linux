@@ -21,8 +21,18 @@ pub struct Line<'a> {
     pub target: &'a str,
     /// The line's amount in the row's own sign (money in is positive).
     pub amount: &'a str,
-    /// An account line no bank row settles yet.
+    /// An account line no bank row matches yet.
     pub unbacked: bool,
+    /// The line takes a recommended match's difference (purser#1573).
+    pub change: Option<Change<'a>>,
+}
+
+/// What a recommended match changes on a line: the difference it takes, and its scheduled
+/// amount (`None` when the line was added for the difference).
+#[derive(Clone, Copy, Debug)]
+pub struct Change<'a> {
+    pub difference: &'a str,
+    pub scheduled: Option<&'a str>,
 }
 
 /// What a screen reader hears of an account line still waiting for its bank row; the card shows
@@ -159,10 +169,19 @@ pub struct CardLine {
     pub amount: String,
     /// Whole percent of the total, on a split of one group whose lines all run the total's way.
     pub share: Option<u32>,
-    /// An account line no bank row settles yet.
+    /// An account line no bank row matches yet.
     pub waiting: bool,
+    /// The line takes a recommended match's difference: tinted, with this under it.
+    pub changed: Option<Changed>,
     /// The line books to the account the row is seen from.
     pub this_account: bool,
+}
+
+/// A line that takes a match's difference, as the server sent its amounts ([`Change`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub difference: String,
+    pub scheduled: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,6 +234,12 @@ fn sum(of: &[&str]) -> String {
     total.to_string()
 }
 
+/// What `parts` leave of `amount`, exactly; `None` when they add up to it.
+pub fn left_of<'a>(amount: &str, parts: impl Iterator<Item = &'a str>) -> Option<String> {
+    let rest = dec(amount)? - parts.filter_map(dec).sum::<Decimal>();
+    (!rest.is_zero()).then(|| sum(&[&rest.to_string()]))
+}
+
 /// The card for a split row; `None` when its lines did not come with it. `account` is the
 /// split's own account's name (the bank amount's); `seen_from`, the path of the register the
 /// row is seen in when the split belongs to another account's row (that account's lines are
@@ -261,6 +286,10 @@ pub fn card(
                         amount: l.amount.to_string(),
                         share: shares.then(|| percent_of(l.amount, &total)).flatten(),
                         waiting: l.unbacked,
+                        changed: l.change.map(|c| Changed {
+                            difference: c.difference.to_string(),
+                            scheduled: c.scheduled.map(String::from),
+                        }),
                         this_account: seen_from.is_some_and(|p| account_of(l.target) == Some(p)),
                     })
                     .collect(),
@@ -389,6 +418,7 @@ mod tests {
             target,
             amount,
             unbacked: false,
+            change: None,
         }
     }
 
@@ -401,6 +431,7 @@ mod tests {
                 target: "[assets.savings]",
                 amount: "-500.00",
                 unbacked: true,
+                change: None,
             },
             l("income.refunds", "0.5"),
         ];
@@ -531,6 +562,7 @@ mod tests {
                 target: "[assets.savings]",
                 amount: "-40.00",
                 unbacked: true,
+                change: None,
             },
         ];
         let (_, all) = summary(&lines, 2, Some("-100.00"), &names, "USD");

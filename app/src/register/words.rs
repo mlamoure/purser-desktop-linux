@@ -3,16 +3,13 @@
 //! the views' notes and empty lines, the saved messages, and a row's history
 //! (`transactionHistory.ts`).
 
-use super::views::{Filters, View};
+use super::views::{Filters, Shown, View};
 use super::wire::{AccountDetail, BankSnapshot, Figures, History, HistoryActor, HistoryChange};
 use crate::bills::dates::format_date;
 use crate::bills::rows::sign;
-use crate::money::Amount;
 
 fn money(v: &str, currency: &str) -> String {
-    Amount::parse(v)
-        .map(|a| a.display_in(currency))
-        .unwrap_or_else(|| v.to_string())
+    crate::kit::values::money(Some(v), currency)
 }
 
 /// "$1,234.00" with a "+" on a positive amount when `always` (an offsetting difference).
@@ -42,6 +39,53 @@ pub fn type_name(a: &AccountDetail) -> String {
     } else {
         label
     }
+}
+
+/// An investment account's kind in words (the web's `INVESTMENT_KIND_LABELS`, decision 336).
+pub const INVESTMENT_KINDS: &[(&str, &str)] = &[
+    ("brokerage", "Brokerage"),
+    ("stock_plan", "Stock plan"),
+    ("traditional_ira", "Traditional IRA"),
+    ("roth_ira", "Roth IRA"),
+    ("401k", "401(k) or 403(b)"),
+    ("roth_401k", "Roth 401(k)"),
+    ("hsa", "HSA"),
+    ("529", "529 plan"),
+    ("other", "Other"),
+];
+
+/// A brokerage account's two pills under its name, as the web's header: its kind and its tax
+/// type ("Brokerage", "Taxable"). Other accounts have none.
+pub fn pills(a: &AccountDetail) -> Vec<String> {
+    if a.account_type != "brokerage" {
+        return Vec::new();
+    }
+    [
+        (INVESTMENT_KINDS, a.investment_kind.as_deref()),
+        (
+            crate::kit::values::TAX_TREATMENTS,
+            a.tax_treatment.as_deref(),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, code)| code.is_some_and(|c| !c.is_empty()))
+    .map(|(map, code)| crate::kit::values::choice(map, code))
+    .collect()
+}
+
+/// The line under a brokerage account's balance when it is the cash plus the holdings: "cash
+/// $0.00 + holdings as of Dec 24, 2026" (the web's header).
+pub fn balance_method_line(a: &AccountDetail) -> Option<String> {
+    if a.balance_method.as_deref() != Some("postings+holdings") {
+        return None;
+    }
+    let cash = crate::kit::values::money(a.postings_balance.as_deref(), a.currency());
+    let as_of = a
+        .balance_as_of
+        .as_deref()
+        .map(|d| format!(" as of {}", crate::kit::values::date(d)))
+        .unwrap_or_default();
+    Some(format!("cash {cash} + holdings{as_of}"))
 }
 
 /// Account types with a minimum balance (the web's `FLOOR_TYPES`).
@@ -139,9 +183,11 @@ impl Pill {
 pub struct Summary {
     /// "Purser balance" figure.
     pub purser: String,
+    pub balance_label: &'static str,
+    pub holdings_detail: Option<String>,
     /// "Credit remaining $X of $Y", or "$X over your limit" (`over` true).
     pub credit: Option<(String, bool)>,
-    /// The Purser balance's card lines (label, value), its last line the total.
+    /// The Purser balance's card lines (label, value).
     pub purser_card: Vec<(String, String)>,
     /// What a screen reader hears after the figure.
     pub purser_spoken: String,
@@ -154,7 +200,21 @@ pub struct Summary {
     pub as_of: Option<(String, bool)>,
     pub online_card: Vec<(String, String)>,
     /// No online balance and no available credit, but figures: the line on the right.
-    pub no_bank_balance: bool,
+    pub unavailable: Option<&'static str>,
+}
+
+/// Loans and investments without a comparison may have no register figures at all.
+/// Keep their ordinary header balance separate from the bank-valued comparison.
+pub fn comparison_note(a: &AccountDetail) -> Option<&'static str> {
+    let snapshot = a.bank_snapshot.as_ref()?;
+    if snapshot.comparison.is_some() || !matches!(a.account_type.as_str(), "brokerage" | "loan") {
+        return None;
+    }
+    match snapshot.comparison_unavailable.as_deref()? {
+        "not_connected" | "account_closed" | "connection_disabled" => None,
+        "no_bank_balance" => Some("The bank sent no balance to compare"),
+        _ => Some("No comparison available"),
+    }
 }
 
 /// The band, when the account has a balance to show (the web's `BalanceSummary`).
@@ -171,6 +231,7 @@ pub fn summary(a: &AccountDetail) -> Option<Summary> {
     let purser = money(&signed, currency);
     let mut s = Summary {
         purser: purser.clone(),
+        balance_label: "Purser balance",
         ..Summary::default()
     };
     if card && let Some(limit) = &a.credit_limit {
@@ -217,6 +278,20 @@ pub fn summary(a: &AccountDetail) -> Option<Summary> {
     }
     let stale = snapshot.freshness == "stale";
     let comparison = snapshot.comparison.as_ref();
+    if let Some(c) = comparison
+        && let (Some(cash), Some(value)) = (&c.cash_balance, &c.holdings_value)
+    {
+        let cash = money(cash, currency);
+        let value = money(value, currency);
+        s.balance_label = "Purser balance at the bank's values";
+        s.holdings_detail = Some(format!("cash {cash} + holdings {value}"));
+        s.purser_spoken.push_str(&format!(
+            " Cash {cash}. Holdings at the bank's values {value}."
+        ));
+        s.purser_card.push(("Cash".into(), cash));
+        s.purser_card
+            .push(("Holdings at the bank's values".into(), value));
+    }
     let report = comparison
         .and(snapshot.balance.as_deref())
         .map(|b| money(b, currency));
@@ -245,7 +320,12 @@ pub fn summary(a: &AccountDetail) -> Option<Summary> {
         "Available balance"
     };
     if report.is_none() && !(card && available.is_some()) {
-        s.no_bank_balance = figures.is_some();
+        s.unavailable = match snapshot.comparison_unavailable.as_deref() {
+            Some("no_bank_balance") => Some("The bank sent no balance to compare"),
+            Some(_) => Some("No comparison available"),
+            None if figures.is_some() => Some("The bank sent no balance to compare"),
+            None => None,
+        };
     } else {
         s.online = report.clone();
         if let Some(r) = &report {
@@ -336,6 +416,11 @@ pub fn empty(filters: &Filters) -> &'static str {
             "Nothing is waiting for the bank on this account."
         }
         View::Upcoming if !filters.filtered() => "Nothing is planned on this account.",
+        // No filter and nothing in the account: say so (A15), in the web's words for a ledger
+        // with no transactions (Overview's Recent transactions); "match" is for a filter.
+        View::All if !filters.filtered() && filters.shown == Shown::All => {
+            "No transactions yet. Connect a bank feed or import a file to see them here."
+        }
         _ => "No transactions match.",
     }
 }
@@ -346,7 +431,7 @@ pub fn saved(waiting: bool, ahead: bool, transfer: bool, view: View) -> String {
         return "Saved.".into();
     }
     let mut s = if transfer {
-        "Saved. It stays out of the balance until the bank's row settles it.".to_string()
+        "Saved. It stays out of the balance until it matches the bank's row.".to_string()
     } else {
         "Saved. It counts from its date and remains not cleared until it matches.".to_string()
     };
@@ -542,7 +627,7 @@ fn file_format(f: &str) -> String {
     }
 }
 
-fn change_line(c: &HistoryChange) -> HistoryLine {
+pub(crate) fn change_line(c: &HistoryChange) -> HistoryLine {
     let mut how = Vec::new();
     if c.actor.kind == "api_token" && c.actor.token.is_some() {
         how.push("API token".to_string());
@@ -705,6 +790,58 @@ mod tests {
     }
 
     #[test]
+    fn brokerage_uses_the_comparison_instead_of_the_current_portfolio_value() {
+        let mut a = account("brokerage");
+        a.today_balance = Some("1100.00".into());
+        let mut comparison = figures("-50.00", 0, "0", "-50.00");
+        comparison.cash_balance = Some("150.00".into());
+        comparison.holdings_value = Some("800.00".into());
+        a.bank_snapshot = Some(snapshot(comparison));
+        let s = summary(&a).unwrap();
+        assert_eq!(s.balance_label, "Purser balance at the bank's values");
+        assert_eq!(s.purser, "$950.00");
+        assert_eq!(
+            s.holdings_detail.as_deref(),
+            Some("cash $150.00 + holdings $800.00")
+        );
+        assert!(
+            s.purser_spoken
+                .contains("Cash $150.00. Holdings at the bank's values $800.00.")
+        );
+        assert!(s.purser_card.ends_with(&[
+            ("Cash".into(), "$150.00".into()),
+            ("Holdings at the bank's values".into(), "$800.00".into())
+        ]));
+    }
+
+    #[test]
+    fn loans_show_the_lenders_comparison_and_waiting_split_count() {
+        let mut a = account("loan");
+        a.bank_snapshot = Some(snapshot(figures("-50.00", 1, "-50.00", "0")));
+        let s = summary(&a).unwrap();
+        assert_eq!(s.balance_label, "Purser balance");
+        assert_eq!(s.online.as_deref(), Some("$1,000.00"));
+        assert_eq!(
+            s.pill,
+            Some(Pill::NotCleared("1 not cleared · -$50.00".into()))
+        );
+        assert!(s.holdings_detail.is_none());
+    }
+
+    #[test]
+    fn missing_holdings_and_future_reasons_keep_the_account_readable() {
+        for reason in ["no_holdings", "unpriced_holdings", "future_reason"] {
+            let a: AccountDetail = serde_json::from_value(serde_json::json!({
+                "type": "brokerage", "balance": "220.00",
+                "bank_snapshot": {"balance": "250.00", "comparison_unavailable": reason}
+            }))
+            .unwrap();
+            assert!(summary(&a).is_none());
+            assert_eq!(comparison_note(&a), Some("No comparison available"));
+        }
+    }
+
+    #[test]
     fn a_card_says_its_credit() {
         let mut a = account("credit_card");
         a.credit_limit = Some("1000.00".into());
@@ -771,6 +908,21 @@ mod tests {
             empty(&f),
             "Nothing is waiting for the bank on this account."
         );
+        // A15: an empty account says it has no transactions yet; a filter says nothing matches.
+        assert_eq!(
+            empty(&Filters::default()),
+            "No transactions yet. Connect a bank feed or import a file to see them here."
+        );
+        let searched = Filters {
+            q: "coffee".into(),
+            ..Filters::default()
+        };
+        assert_eq!(empty(&searched), "No transactions match.");
+        let posted = Filters {
+            shown: Shown::Posted,
+            ..Filters::default()
+        };
+        assert_eq!(empty(&posted), "No transactions match.");
         assert_eq!(
             saved(true, true, false, View::All),
             "Saved. It counts from its date and remains not cleared until it matches. Dated ahead, it is listed under Upcoming until its date."

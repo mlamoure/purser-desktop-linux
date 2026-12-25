@@ -47,10 +47,10 @@ pub mod registry;
 use crate::net::Server;
 use crate::report;
 use driver::{Command, Event, State};
-use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global};
+use gpui::{App, AppContext as _, Context, Entity, EntityId, EventEmitter, Global};
 use protocol::{Changed, Query};
 use registry::Note;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -83,10 +83,36 @@ pub enum Status {
     Live(State),
 }
 
+/// A read a view holds a [`Subscription`] to.
+struct Wanted {
+    /// The view that shows it; none for a read the whole app shares.
+    view: Option<EntityId>,
+    path: String,
+    query: Query,
+}
+
+impl Wanted {
+    fn subscribe(&self, id: &str) -> Command {
+        Command::Subscribe {
+            id: id.to_string(),
+            path: self.path.clone(),
+            query: self.query.clone(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shared {
-    wanted: BTreeMap<String, (String, Query)>,
+    wanted: BTreeMap<String, Wanted>,
+    /// The views out of sight ([`set_hidden`]): their reads wait.
+    hidden: HashSet<EntityId>,
     commands: Option<async_channel::Sender<Command>>,
+}
+
+impl Shared {
+    fn is_hidden(&self, read: &Wanted) -> bool {
+        read.view.is_some_and(|v| self.hidden.contains(&v))
+    }
 }
 
 /// The app's live updates: the socket's state and the subscriptions views hold.
@@ -120,9 +146,29 @@ pub fn hub(cx: &App) -> Entity<LiveHub> {
     cx.global::<LiveGlobal>().0.clone()
 }
 
-/// Subscribe to a GET while the returned guard lives. `name` is a readable prefix; the id is
-/// made unique.
-pub fn subscribe(cx: &App, name: &str, path: &str, query: Query) -> Subscription {
+/// Subscribe to a GET for the view of `cx` while the returned guard lives. `name` is a readable
+/// prefix; the id is made unique.
+pub fn subscribe<V: 'static>(
+    cx: &Context<V>,
+    name: &str,
+    path: &str,
+    query: Query,
+) -> Subscription {
+    subscribe_for(Some(cx.entity_id()), cx, name, path, query)
+}
+
+/// Subscribe to a GET the whole app shares, whatever page is on screen.
+pub fn subscribe_shared(cx: &App, name: &str, path: &str, query: Query) -> Subscription {
+    subscribe_for(None, cx, name, path, query)
+}
+
+fn subscribe_for(
+    view: Option<EntityId>,
+    cx: &App,
+    name: &str,
+    path: &str,
+    query: Query,
+) -> Subscription {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut prefix: String = name.chars().take(protocol::MAX_ID_LEN - 21).collect();
@@ -131,17 +177,44 @@ pub fn subscribe(cx: &App, name: &str, path: &str, query: Query) -> Subscription
     let shared = hub(cx).read(cx).shared.clone();
     {
         let mut s = shared.lock().expect("live state");
-        s.wanted
-            .insert(id.clone(), (path.to_string(), query.clone()));
-        if let Some(tx) = &s.commands {
-            let _ = tx.try_send(Command::Subscribe {
-                id: id.clone(),
-                path: path.to_string(),
-                query,
-            });
+        let read = Wanted {
+            view,
+            path: path.to_string(),
+            query,
+        };
+        if let Some(tx) = &s.commands
+            && !s.is_hidden(&read)
+        {
+            let _ = tx.try_send(read.subscribe(&id));
         }
+        s.wanted.insert(id.clone(), read);
     }
     Subscription { id, shared }
+}
+
+/// A page kept for Back or Forward goes out of sight, or comes back. Its reads stop meanwhile, so
+/// the server answers a write to the page on screen first, and catch up when it is shown again
+/// (asked with their last ETags, as after a reconnect).
+pub fn set_hidden(view: EntityId, hidden: bool, cx: &App) {
+    let Some(g) = cx.try_global::<LiveGlobal>() else {
+        return;
+    };
+    let mut s = g.0.read(cx).shared.lock().expect("live state");
+    let changed = if hidden {
+        s.hidden.insert(view)
+    } else {
+        s.hidden.remove(&view)
+    };
+    let Some(tx) = s.commands.as_ref().filter(|_| changed) else {
+        return;
+    };
+    for (id, read) in s.wanted.iter().filter(|(_, r)| r.view == Some(view)) {
+        let _ = tx.try_send(if hidden {
+            Command::Pause { id: id.clone() }
+        } else {
+            read.subscribe(id)
+        });
+    }
 }
 
 /// A view's subscription; dropping it unsubscribes.
@@ -247,12 +320,10 @@ impl LiveHub {
         let (events_tx, events) = async_channel::unbounded();
         {
             let mut s = self.shared.lock().expect("live state");
-            for (id, (path, query)) in &s.wanted {
-                let _ = tx.try_send(Command::Subscribe {
-                    id: id.clone(),
-                    path: path.clone(),
-                    query: query.clone(),
-                });
+            for (id, read) in &s.wanted {
+                if !s.is_hidden(read) {
+                    let _ = tx.try_send(read.subscribe(id));
+                }
             }
             s.commands = Some(tx);
         }

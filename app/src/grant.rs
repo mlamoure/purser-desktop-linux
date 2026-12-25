@@ -274,6 +274,29 @@ impl Grant {
         }
     }
 
+    /// Retry only an authentication refusal. An ambiguous import failure may already have committed.
+    pub async fn upload_quicken(
+        &self,
+        file: &[u8],
+        request: &str,
+        commit: bool,
+    ) -> NetResult<serde_json::Value> {
+        let (token, generation) = self.access().await?;
+        match self
+            .server
+            .upload_quicken(&token, file, request, commit)
+            .await
+        {
+            Err(NetError::Unauthorized) => {
+                let (token, _) = self.unauthorized(generation).await?;
+                self.server
+                    .upload_quicken(&token, file, request, commit)
+                    .await
+            }
+            other => other,
+        }
+    }
+
     /// Send a JSON write (`POST`, `PATCH`) whose refusal the caller reads (Needs attention: a
     /// 409 says what settled a row, a 422 why): the access token, and on 401 one refresh and one
     /// retry. The status and body come back whatever the status (see

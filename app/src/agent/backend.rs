@@ -17,6 +17,8 @@ pub type Fut<T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send>>;
 pub trait Backend: Send + Sync + 'static {
     fn get(&self, path: &str) -> Fut<Value>;
     fn post(&self, path: &str, body: Option<Value>) -> Fut<Value>;
+    /// A settings write (`PUT /config`: the connect steps' Hide agent tools).
+    fn put(&self, path: &str, body: Option<Value>) -> Fut<Value>;
 }
 
 pub type SharedBackend = Arc<dyn Backend>;
@@ -50,5 +52,9 @@ impl Backend for HttpBackend {
 
     fn post(&self, path: &str, body: Option<Value>) -> Fut<Value> {
         self.send(reqwest::Method::POST, path, body)
+    }
+
+    fn put(&self, path: &str, body: Option<Value>) -> Fut<Value> {
+        self.send(reqwest::Method::PUT, path, body)
     }
 }

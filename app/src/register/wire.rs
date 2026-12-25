@@ -30,6 +30,7 @@ pub struct Tx {
     pub category_source: Option<String>,
     pub clearing_status: Option<String>,
     pub clearing_date: Option<String>,
+    pub clearing_marked: bool,
     pub is_transfer: bool,
     pub transfer_account_path: Option<String>,
     pub transfer_editable: bool,
@@ -81,7 +82,6 @@ pub struct SplitBrief {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct VoidOut {
-    pub reason: Option<String>,
     pub note: Option<String>,
     pub amount: Option<String>,
 }
@@ -138,6 +138,19 @@ pub struct TxPage {
     pub limit: usize,
     pub offset: usize,
     pub did_you_mean: Option<String>,
+    /// The answer has a `next_cursor`, null or not: this server also sorts (`sort`,
+    /// `direction`; both came in one release). An older one ignores the two, so its lists offer
+    /// no sorting rather than an arrow over rows in another order.
+    #[serde(
+        rename = "next_cursor",
+        deserialize_with = "present",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub sorts: bool,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(d).map(|_| true)
 }
 
 /// `AccountDetailOut`: the fields the account page shows.
@@ -164,6 +177,13 @@ pub struct AccountDetail {
     pub bank_snapshot: Option<BankSnapshot>,
     /// A hand-valued asset's kind (its icon and type name, purser#1489).
     pub asset: Option<AssetKind>,
+    /// An investment account's kind and tax type (decision 336), the header's two pills.
+    pub investment_kind: Option<String>,
+    pub tax_treatment: Option<String>,
+    /// "postings+holdings": the balance is the cash plus the holdings' value, said under it.
+    pub balance_method: Option<String>,
+    pub postings_balance: Option<String>,
+    pub balance_as_of: Option<String>,
 }
 
 /// `AccountDetailOut.asset`: the field the header reads.
@@ -196,6 +216,7 @@ pub struct BankSnapshot {
     pub freshness: String,
     pub age_days: Option<i64>,
     pub comparison: Option<Figures>,
+    pub comparison_unavailable: Option<String>,
     pub register_balance: Option<Figures>,
 }
 
@@ -221,12 +242,16 @@ pub struct Figures {
     /// Comparison only: Purser balance minus the online balance.
     pub difference: Option<String>,
     pub unexplained_difference: Option<String>,
+    /// Investment accounts use the bank's holdings values from the same fetch.
+    pub cash_balance: Option<String>,
+    pub holdings_value: Option<String>,
 }
 
 /// `TransactionHistory`: who made a row, how and when, and the changes since.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct History {
+    pub can_open_audit_log: bool,
     pub created: Option<HistoryCreated>,
     pub changes: Vec<HistoryChange>,
     pub may_be_incomplete: bool,
@@ -260,6 +285,7 @@ pub struct HistoryToken {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct HistoryChange {
+    pub request_id: Option<String>,
     pub at: String,
     pub action: String,
     pub label: String,
@@ -321,11 +347,13 @@ pub struct TransferCandidate {
     pub suggestion_id: Option<String>,
 }
 
-/// `MatchOut`: a proposed match of a bank row to an expected row.
+/// `MatchOut`: a proposed match of a bank row to an expected row. The register's Recommended
+/// match and Needs attention's match card both read it.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ProposedMatch {
     pub id: String,
+    pub expected_id: String,
     pub posted_id: String,
     pub expected_payee: Option<String>,
     pub expected_description: Option<String>,
@@ -338,6 +366,27 @@ pub struct ProposedMatch {
     pub expected_lines: Vec<TargetLine>,
     /// The bank row's amount less the expected one.
     pub variance: Option<String>,
+    /// What the bank row is recorded as when the match is confirmed (purser#1573): one
+    /// category, or lines. A server before it sends no lines at all (`None`), and the preview
+    /// shows the schedule's own category or lines instead.
+    pub recorded_category: Option<String>,
+    pub recorded_lines: Option<Vec<RecordedLine>>,
+    /// The expected amount on the bank row's account.
+    pub expected_row_amount: Option<String>,
+    /// The match does not split the row by itself: the lines are what its split card proposes.
+    pub asks_first: bool,
+}
+
+/// `RecordedLineOut`: one line the bank row is recorded with.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RecordedLine {
+    pub target: String,
+    pub amount: String,
+    /// The difference from the schedule, on the line that takes it.
+    pub difference: Option<String>,
+    /// That line's scheduled amount; `None` when the line was added for the difference.
+    pub scheduled_amount: Option<String>,
 }
 
 /// One line of a recommended split or a match's expected split: a category path or

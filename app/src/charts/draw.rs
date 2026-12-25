@@ -4,9 +4,10 @@
 //! the below-zero colouring are drawn with GPUI paths here, where the layer falls short
 //! (DESIGN.md §9). Colours come from the desktop's theme tokens only.
 
+use super::axis::{self, AxisLine};
 use super::geometry::{self, Frame, XScale, YScale};
 use super::model::{Card, Chart, Swatch, Tone};
-use super::read::{BudgetState, Money};
+use super::read::Money;
 use crate::appearance::hsla;
 use crate::report;
 use crate::theme::Tokens;
@@ -14,7 +15,7 @@ use gpui::{
     AnyElement, App, Bounds, ContentMask, ElementId, Hsla, IntoElement, PathBuilder, Pixels, Point,
     TextAlign, Window, fill, point, px, size,
 };
-use gpui_component::plot::label::{PlotLabel, Text, truncate_text_to_width};
+use gpui_component::plot::label::{PlotLabel, Text, measure_text_width, truncate_text_to_width};
 use gpui_component::plot::tooltip::{CrossLine, Dot, Tooltip};
 use gpui_component::plot::{
     AxisText, Curve, Grid, Plot, PlotAxis, PlotElement, PlotHover, TooltipState, shape::Area,
@@ -35,6 +36,8 @@ pub struct Palette {
     pub secondary: Hsla,
     pub border: Hsla,
     pub surface: Hsla,
+    /// The chart card's own colour, behind the axis labels.
+    pub raised: Hsla,
 }
 
 impl Palette {
@@ -48,6 +51,33 @@ impl Palette {
             secondary: hsla(t.text_secondary),
             border: hsla(t.border),
             surface: hsla(t.surface),
+            raised: hsla(t.raised),
+        }
+    }
+
+    /// One fixed colour per asset class (web: `lib/labels.ts`, decision 348), so a class keeps
+    /// its colour on every chart and legend. Taken from the theme: US stocks in the accent,
+    /// the other classes the accent's hue turned by a fixed share of the circle each (at the
+    /// accent's lightness, never greyer than a chart can tell apart), cash in the secondary
+    /// text colour and Unclassified in the border colour, as the web's greys.
+    pub fn asset_class(&self, class: &str) -> Hsla {
+        let turn = match class {
+            "us_stocks" => 0,
+            "international_stocks" => 1,
+            "bonds" => 2,
+            "real_estate" => 3,
+            "commodities" => 4,
+            "crypto" => 5,
+            "cash" => return self.secondary,
+            "unclassified" => return self.border,
+            _ => 6,
+        };
+        let a = self.accent;
+        Hsla {
+            h: (a.h + turn as f32 / 7.).fract(),
+            s: a.s.max(0.45),
+            l: a.l.clamp(0.35, 0.65),
+            a: 1.,
         }
     }
 
@@ -57,6 +87,7 @@ impl Palette {
             Swatch::Band => self.accent.opacity(0.35),
             Swatch::Budget => self.border,
             Swatch::Reference => self.warning,
+            Swatch::PutIn => self.secondary,
         }
     }
 
@@ -132,17 +163,12 @@ pub const ROW_H: f32 = 18.;
 const ROW_TOP: f32 = 22.;
 const ROW_DOT: f32 = 7.;
 const ROW_DOT_ACTIVE: f32 = 10.;
-/// A scheduled day's ring on the line: 8 px across, dropped where a day is narrower than 2 px
-/// (they would merge into a fringe; the row keeps them).
-const RING: f32 = 8.;
-const RING_MIN_DAY_PX: f32 = 2.;
-/// The active point: 8 px, grown to 12 px on a chart that marks scheduled days, over the
-/// rings' 8.
+/// The active point: 8 px, grown to 12 px on a chart that marks scheduled days.
 const ACTIVE_DOT: f32 = 8.;
 const ACTIVE_DOT_SCHEDULED: f32 = 12.;
 
 /// A round mark: a filled circle with an outline.
-fn ring(
+pub(super) fn ring(
     centre: Point<Pixels>,
     diameter: f32,
     fill_colour: Hsla,
@@ -244,6 +270,42 @@ fn guide_line(centre: Point<Pixels>, guide: Option<(f32, f32)>) -> CrossLine {
 // Dated lines: Balance and Net worth
 // ---------------------------------------------------------------------------------------------
 
+/// Every value a dated chart plots, as the read sent it: its points, the estimate band's
+/// edges, the minimum balance and credit limit, and a brokerage account's "Starting value plus
+/// money added". The plot's scale spans them, and the value axis labels their high and low.
+pub fn line_values(chart: &Chart) -> Vec<&Money> {
+    match chart {
+        Chart::Balance(b) => b
+            .points
+            .iter()
+            .flat_map(|p| {
+                [
+                    Some(&p.value),
+                    p.low.as_ref(),
+                    p.high.as_ref(),
+                    p.put_in.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .chain(b.minimum_balance())
+            .chain(b.credit_limit.as_ref())
+            .collect(),
+        Chart::NetWorth(n) => n.points.iter().map(|p| &p.value).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A dated chart's value axis for values `lo` to `hi` drawn `pixels` apart, in the read's
+/// currency ("$18.7k").
+pub fn line_axis(chart: &Chart, lo: Decimal, hi: Decimal, pixels: f32) -> Vec<AxisLine> {
+    let currency = match chart {
+        Chart::Balance(b) => b.currency.as_str(),
+        _ => "USD",
+    };
+    axis::lines(lo, hi, pixels, |v| super::words::compact(v, currency))
+}
+
 /// Balance (history, dashed forecast, band, reference lines, Today, the extreme, scheduled
 /// days) or Net worth (history with its area), on one plot.
 pub struct LinePlot {
@@ -262,6 +324,12 @@ struct LineGeo {
     frame: Frame,
     xs: Vec<f32>,
     ys: Vec<f32>,
+    /// The value scale, for the value axis.
+    y: YScale,
+    /// The value axis: the read's high and low, and one round step between.
+    axis: Vec<AxisLine>,
+    /// A brokerage account's "Starting value plus money added" per point (#1344).
+    put_in: Vec<Option<f32>>,
     /// Per item: the band's (low, high) y.
     band: Vec<Option<(f32, f32)>>,
     /// Reference lines: y, label.
@@ -271,9 +339,6 @@ struct LineGeo {
     ticks: Vec<(f32, String)>,
     /// The scheduled days (#36): the pointer snaps to them and the row marks them.
     scheduled: Vec<usize>,
-    /// The scheduled days ringed on the line: not today's (its own point), not the extreme's
-    /// (its dot says it), none where a day is under 2 px wide.
-    rings: Vec<usize>,
     /// The row of scheduled days' top, when the chart has any.
     row: Option<f32>,
 }
@@ -371,12 +436,16 @@ impl LinePlot {
             ),
             _ => Default::default(),
         };
-        let domain = values
-            .iter()
-            .copied()
-            .chain(bands.iter().flatten().flat_map(|(l, h)| [*l, *h]))
-            .chain(refs.iter().map(|r| r.0));
-        let y = YScale::new(domain, frame);
+        let put_in: Vec<Option<Decimal>> = match &*self.chart {
+            Chart::Balance(b) if b.has_put_in() => b
+                .points
+                .iter()
+                .map(|p| p.put_in.as_ref().map(dec))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let (y, lo, hi) = YScale::padded(line_values(&self.chart).into_iter().map(dec), frame);
+        let axis = line_axis(&self.chart, lo, hi, y.y(lo) - y.y(hi));
         let x = XScale::new(days.iter().copied(), frame);
         let negative = !owed
             && match &*self.chart {
@@ -404,29 +473,9 @@ impl LinePlot {
                     .collect()
             })
             .unwrap_or_default();
-        // Rings where a day is at least 2 px wide (the web's rule, by pixels a day).
-        let span = first
-            .zip(last)
-            .map(|(f, l)| (l.ordinal() - f.ordinal()).max(1))
-            .unwrap_or(1);
-        let day_px = frame.width / span as f32;
-        let (today, extreme) = match &*self.chart {
-            Chart::Balance(b) => (b.today_index(), b.extreme().and_then(|m| m.index)),
-            _ => (None, None),
-        };
-        let rings = if day_px < RING_MIN_DAY_PX {
-            Vec::new()
-        } else {
-            scheduled
-                .iter()
-                .copied()
-                .filter(|&i| Some(i) != today && Some(i) != extreme)
-                .collect()
-        };
         let row = (!scheduled.is_empty()).then(|| frame.bottom() + ROW_TOP);
         LineGeo {
             scheduled,
-            rings,
             row,
             frame,
             xs: days.iter().map(|d| x.x(*d)).collect(),
@@ -439,6 +488,9 @@ impl LinePlot {
             zero: negative.then(|| y.y(Decimal::ZERO)),
             negative,
             ticks,
+            put_in: put_in.iter().map(|v| v.map(|v| y.y(v))).collect(),
+            axis,
+            y,
         }
     }
 
@@ -555,6 +607,8 @@ impl Plot for LinePlot {
         let origin = bounds.origin;
         let f = g.frame;
 
+        // The value axis' lines, behind everything (X16); its labels go over the marks.
+        axis::paint_grid(&g.axis, |v| g.y.y(v), &p, &bounds, window);
         // The estimate band (forecast days with a range), stepped like the forecast.
         let banded: Vec<usize> = (0..g.band.len()).filter(|&i| g.band[i].is_some()).collect();
         if banded.len() >= 2 {
@@ -635,6 +689,30 @@ impl Plot for LinePlot {
             .paint(&bounds, window, cx);
         }
 
+        // A brokerage account's "Starting value plus money added": dashed, in the secondary
+        // colour, under the value's line (#1344); a day without it breaks the line.
+        let mut path = PathBuilder::stroke(px(1.5)).dash_array(&[px(5.), px(4.)]);
+        let mut drawn = false;
+        let mut join = false;
+        for (x, y) in g.xs.iter().zip(&g.put_in) {
+            match y {
+                Some(y) => {
+                    let at = origin + point(px(*x), px(*y));
+                    if join {
+                        path.line_to(at);
+                        drawn = true;
+                    } else {
+                        path.move_to(at);
+                    }
+                    join = true;
+                }
+                None => join = false,
+            }
+        }
+        if drawn && let Ok(path) = path.build() {
+            window.paint_path(path, p.secondary);
+        }
+
         // The lines: history in the accent colour, the forecast dashed; red below zero.
         self.paint_series(&g, &bounds, p.accent, window);
         if g.negative
@@ -661,19 +739,6 @@ impl Plot for LinePlot {
                 ),
                 p.secondary.opacity(0.9),
             ));
-        }
-
-        // Scheduled days (#36): an 8 px ring on the line at each.
-        for &i in &g.rings {
-            if let (Some(&x), Some(&y)) = (g.xs.get(i), g.ys.get(i)) {
-                window.paint_quad(ring(
-                    origin + point(px(x), px(y)),
-                    RING,
-                    p.surface,
-                    p.accent,
-                    1.75,
-                ));
-            }
         }
 
         if let Chart::Balance(b) = &*self.chart {
@@ -716,6 +781,60 @@ impl Plot for LinePlot {
                 .paint(&bounds, window, cx);
             }
         }
+
+        // The gain at the right edge (#1344): a bracket from the value's last day to the
+        // "Starting value plus money added" line, labelled as the web's ("+$3,629 gain").
+        if let Some((label, tone)) = self.chart.gain_label()
+            && let (Some(&x), Some(&y0), Some(Some(y1))) =
+                (g.xs.last(), g.ys.last(), g.put_in.last())
+        {
+            let (top, bottom) = (y0.min(*y1), y0.max(*y1));
+            let colour = p.tone(tone).unwrap_or(p.text);
+            let mut bracket = PathBuilder::stroke(px(1.25));
+            bracket.move_to(origin + point(px(x - 4.), px(top)));
+            bracket.line_to(origin + point(px(x), px(top)));
+            bracket.line_to(origin + point(px(x), px(bottom)));
+            bracket.line_to(origin + point(px(x - 4.), px(bottom)));
+            if let Ok(path) = bracket.build() {
+                window.paint_path(path, colour);
+            }
+            PlotLabel::new(vec![
+                Text::new(
+                    label,
+                    point(px(x - 8.), px((top + bottom) / 2. - 7.)),
+                    colour,
+                )
+                .font_size(px(LABEL_SIZE))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .align(TextAlign::Right),
+            ])
+            .paint(&bounds, window, cx);
+        }
+
+        // The value axis' labels, over the lines: clear of the reference lines' labels and of
+        // the extreme's label when that sits at the left.
+        let mut avoid: Vec<f32> = g.refs.iter().map(|r| r.0).collect();
+        if let Chart::Balance(b) = &*self.chart
+            && let Some(i) = b.extreme().and_then(|m| m.index)
+            && let (Some(&x), Some(&y)) = (g.xs.get(i), g.ys.get(i))
+            && x < f.left + 200.
+        {
+            // The extreme's label is above its dot in the plot's lower half, below it above.
+            let below = y < f.top + f.height / 2.;
+            let label_top = if below { y + 5. } else { y - LABEL_SIZE - 6. };
+            avoid.push(label_top + LABEL_SIZE + 4.);
+        }
+        axis::paint_labels(
+            &g.axis,
+            |v| g.y.y(v),
+            f.left + 2.,
+            &avoid,
+            &p,
+            p.raised,
+            &bounds,
+            window,
+            cx,
+        );
 
         // The date axis.
         PlotAxis::new()
@@ -813,17 +932,12 @@ impl Plot for LinePlot {
 // Category bars: Spending and Budget
 // ---------------------------------------------------------------------------------------------
 
-/// One row of a bar chart, as the read sent it.
+/// One row of the Spending chart, as the read sent it.
 struct BarRow {
     name: String,
-    /// The amount the bar's length shows (spent, or actual).
+    /// The amount the bar's length shows.
     value: Money,
-    /// Budget: the budget track, scheduled still to come, the even-pace mark, the state.
-    budget: Option<Money>,
-    scheduled: Option<Money>,
-    pace: Option<Money>,
-    state: Option<BudgetState>,
-    /// Spending's "Everything else".
+    /// "Everything else".
     rest: bool,
 }
 
@@ -835,42 +949,188 @@ fn bar_rows(chart: &Chart) -> Vec<BarRow> {
             .map(|b| BarRow {
                 name: b.name.clone(),
                 value: b.total.clone(),
-                budget: None,
-                scheduled: None,
-                pace: None,
-                state: None,
                 rest: false,
             })
             .chain(s.everything_else.iter().map(|r| BarRow {
                 name: "Everything else".into(),
                 value: r.total.clone(),
-                budget: None,
-                scheduled: None,
-                pace: None,
-                state: None,
                 rest: true,
             }))
-            .collect(),
-        Chart::Budget(b) => b
-            .groups
-            .iter()
-            .flat_map(|g| &g.bars)
-            .map(|b| BarRow {
-                name: b.name.clone(),
-                value: b.actual.clone(),
-                budget: Some(b.budget.clone()),
-                scheduled: b.scheduled_remaining.clone(),
-                pace: b.expected_to_date.clone(),
-                state: Some(b.state),
-                rest: false,
-            })
             .collect(),
         _ => Vec::new(),
     }
 }
 
-/// The height of one bar row.
+/// The height of one Spending bar row.
 pub const BAR_ROW: f32 = 30.;
+
+/// The Budget chart's rows, as the web's: a group's heading, then per line its name and
+/// "$106 of $75" over its bar.
+const BUDGET_HEADING: f32 = 26.;
+const BUDGET_ROW: f32 = 44.;
+/// The bar's top within its row, and its height.
+const BUDGET_BAR_Y: f32 = 20.;
+pub const BUDGET_BAR_H: f32 = 12.;
+
+/// One part of a budget bar, from `from` to `to` (shares of the bar's width): the budget's
+/// track, a filled part (the actual, what is scheduled to come), or a mark across the bar
+/// (where the budget ends, the even pace) `width` pixels wide, standing `overhang` pixels
+/// above and below it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarMark {
+    pub from: f32,
+    pub to: f32,
+    pub colour: Hsla,
+    pub kind: MarkKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MarkKind {
+    Track,
+    Fill { rounded: bool },
+    Line { width: f32, overhang: f32 },
+}
+
+/// A budget bar's parts in drawing order (the web's `BudgetChart`): the track; what is
+/// scheduled to come after the actual (the warning colour on a line projected over); the actual
+/// (the negative colour over budget); where the budget ends on a bar that runs past it; the
+/// even-pace tick in the warning colour (DESIGN.md §9). The Budget chart paints them and
+/// [`budget_bar`] lays them out as elements, so a table cell draws the same bar.
+pub fn budget_marks(
+    shape: &geometry::BudgetShape,
+    over: bool,
+    projected: bool,
+    p: &Palette,
+) -> Vec<BarMark> {
+    let fill = if over { p.negative } else { p.accent };
+    let mut marks = Vec::new();
+    if shape.track > 0. {
+        marks.push(BarMark {
+            from: 0.,
+            to: shape.track,
+            colour: p.border.opacity(0.6),
+            kind: MarkKind::Track,
+        });
+    }
+    if shape.scheduled_end > shape.actual {
+        marks.push(BarMark {
+            from: shape.actual,
+            to: shape.scheduled_end,
+            colour: if projected {
+                p.warning.opacity(0.55)
+            } else {
+                fill.opacity(0.35)
+            },
+            kind: MarkKind::Fill { rounded: false },
+        });
+    }
+    if shape.actual > 0. {
+        marks.push(BarMark {
+            from: 0.,
+            to: shape.actual,
+            colour: fill,
+            kind: MarkKind::Fill { rounded: true },
+        });
+    }
+    if shape.beyond() {
+        marks.push(BarMark {
+            from: shape.track,
+            to: shape.track,
+            colour: p.text,
+            kind: MarkKind::Line {
+                width: 1.5,
+                overhang: 3.,
+            },
+        });
+    }
+    if let Some(x) = shape.pace {
+        marks.push(BarMark {
+            from: x,
+            to: x,
+            colour: p.warning,
+            kind: MarkKind::Line {
+                width: 2.,
+                overhang: 4.,
+            },
+        });
+    }
+    marks
+}
+
+/// One budget line's bar as an element, [`BUDGET_BAR_H`] high and as wide as its parent (a
+/// table cell): the same parts the Budget chart paints. `shape` comes from
+/// [`super::model::budget_shapes`], so bars in one table share a scale.
+pub fn budget_bar(
+    bar: &super::read::BudgetBar,
+    shape: &geometry::BudgetShape,
+    cx: &App,
+) -> gpui::Div {
+    use gpui::{div, prelude::*, relative};
+    let p = Palette::new(&crate::appearance::tokens(cx));
+    let (over, projected) = super::model::budget_over(bar);
+    let mut el = div().relative().w_full().h(px(BUDGET_BAR_H));
+    for m in budget_marks(shape, over, projected, &p) {
+        el = el.child(match m.kind {
+            MarkKind::Line { width, overhang } => div()
+                .absolute()
+                .left(relative(m.from))
+                .ml(px(-width / 2.))
+                .top(px(-overhang))
+                .w(px(width))
+                .h(px(BUDGET_BAR_H + 2. * overhang))
+                .bg(m.colour),
+            kind => div()
+                .absolute()
+                .left(relative(m.from))
+                .top_0()
+                .w(relative((m.to - m.from).max(0.)))
+                .h_full()
+                .bg(m.colour)
+                .when(kind != MarkKind::Fill { rounded: false }, |d| {
+                    d.rounded(px(3.))
+                })
+                .when(kind == MarkKind::Track, |d| {
+                    d.border_1().border_color(p.secondary.opacity(0.35))
+                }),
+        });
+    }
+    el
+}
+
+/// Paint a budget bar's parts into `bar` (its bounds in the window).
+fn paint_budget_marks(marks: &[BarMark], bar: Bounds<Pixels>, p: &Palette, window: &mut Window) {
+    let w = bar.size.width.as_f32();
+    let h = bar.size.height.as_f32();
+    for m in marks {
+        let x0 = bar.origin.x.as_f32() + m.from * w;
+        let x1 = bar.origin.x.as_f32() + m.to * w;
+        let top = bar.origin.y.as_f32();
+        match m.kind {
+            MarkKind::Line { width, overhang } => window.paint_quad(fill(
+                Bounds::new(
+                    point(px(x0 - width / 2.), px(top - overhang)),
+                    size(px(width), px(h + 2. * overhang)),
+                ),
+                m.colour,
+            )),
+            kind => {
+                let mut q = fill(
+                    Bounds::new(point(px(x0), px(top)), size(px((x1 - x0).max(1.)), px(h))),
+                    m.colour,
+                );
+                if kind != (MarkKind::Fill { rounded: false }) {
+                    q = q.corner_radii(px(3.));
+                }
+                if kind == MarkKind::Track {
+                    q = q
+                        .border_widths(px(1.))
+                        .border_color(p.secondary.opacity(0.35));
+                }
+                window.paint_quad(q);
+            }
+        }
+    }
+}
 
 pub struct BarPlot {
     pub id: ElementId,
@@ -882,16 +1142,37 @@ pub struct BarPlot {
 }
 
 struct BarGeo {
-    rows: Vec<BarRow>,
-    names: Vec<gpui::SharedString>,
-    /// Per row: band top, band height.
+    /// Per bar: its band's top and height (the hover and the focus highlight).
     bands: Vec<(f32, f32)>,
-    x: Vec<f32>,
-    zero: f32,
-    budget: Vec<Option<f32>>,
-    scheduled_end: Vec<Option<f32>>,
-    pace: Vec<Option<f32>>,
-    value_x: f32,
+    /// Per bar: where its card points.
+    centres: Vec<Point<Pixels>>,
+    kind: BarKind,
+}
+
+enum BarKind {
+    Spending {
+        rows: Vec<BarRow>,
+        names: Vec<gpui::SharedString>,
+        x: Vec<f32>,
+        zero: f32,
+        value_x: f32,
+    },
+    Budget {
+        /// Group headings: their y and words.
+        headings: Vec<(f32, String)>,
+        /// Per bar: its name (shortened to fit), "$106 of $75", whether it is over, its marks,
+        /// and its row's top.
+        bars: Vec<BudgetRow>,
+        width: f32,
+    },
+}
+
+struct BudgetRow {
+    name: gpui::SharedString,
+    amounts: String,
+    over: bool,
+    marks: Vec<BarMark>,
+    top: f32,
 }
 
 impl BarPlot {
@@ -912,12 +1193,82 @@ impl BarPlot {
         }
     }
 
-    /// The plot's height for a chart (one row per bar).
+    /// The plot's height for a chart: a row per bar, and on the Budget chart a heading per
+    /// group when there are several.
     pub fn height(chart: &Chart) -> f32 {
-        bar_rows(chart).len().max(1) as f32 * BAR_ROW + 8.
+        match chart {
+            Chart::Budget(b) => {
+                let shown = b.groups.iter().filter(|g| !g.bars.is_empty()).count();
+                let headings = if shown > 1 { shown } else { 0 };
+                let bars: usize = b.groups.iter().map(|g| g.bars.len()).sum();
+                headings as f32 * BUDGET_HEADING + bars.max(1) as f32 * BUDGET_ROW
+            }
+            c => bar_rows(c).len().max(1) as f32 * BAR_ROW + 8.,
+        }
     }
 
     fn geometry(&self, bounds: &Bounds<Pixels>, window: &mut Window) -> BarGeo {
+        match &*self.chart {
+            Chart::Budget(b) => self.budget_geometry(b, bounds, window),
+            _ => self.spending_geometry(bounds, window),
+        }
+    }
+
+    fn budget_geometry(
+        &self,
+        b: &super::read::BudgetChart,
+        bounds: &Bounds<Pixels>,
+        window: &mut Window,
+    ) -> BarGeo {
+        let w = bounds.size.width.as_f32();
+        let shapes = super::model::budget_shapes(b);
+        let shown = b.groups.iter().filter(|g| !g.bars.is_empty()).count();
+        let font = px(12.);
+        let (mut headings, mut bars, mut bands, mut centres) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut y = 0.;
+        let mut i = 0;
+        for g in b.groups.iter().filter(|g| !g.bars.is_empty()) {
+            if shown > 1 {
+                headings.push((y + 4., g.label.clone()));
+                y += BUDGET_HEADING;
+            }
+            for bar in &g.bars {
+                let shape = shapes[i];
+                let (over, projected) = super::model::budget_over(bar);
+                let amounts = super::model::budget_amounts(bar);
+                let room = w - measure_text_width(&amounts.clone().into(), font, window) - 16.;
+                bars.push(BudgetRow {
+                    name: truncate_text_to_width(
+                        &bar.name.clone().into(),
+                        font,
+                        room.max(24.),
+                        window,
+                    ),
+                    amounts,
+                    over,
+                    marks: budget_marks(&shape, over, projected, &self.palette),
+                    top: y,
+                });
+                bands.push((y, BUDGET_ROW - 4.));
+                let end = shape.actual.max(shape.scheduled_end) * w;
+                centres.push(point(px(end), px(y + BUDGET_BAR_Y + BUDGET_BAR_H / 2.)));
+                y += BUDGET_ROW;
+                i += 1;
+            }
+        }
+        BarGeo {
+            bands,
+            centres,
+            kind: BarKind::Budget {
+                headings,
+                bars,
+                width: w,
+            },
+        }
+    }
+
+    fn spending_geometry(&self, bounds: &Bounds<Pixels>, window: &mut Window) -> BarGeo {
         let w = bounds.size.width.as_f32();
         let rows = bar_rows(&self.chart);
         let name_w = (w * 0.28).clamp(80., 180.);
@@ -931,49 +1282,33 @@ impl BarPlot {
             height: 1.,
         };
         // One scale for every bar (decision 335: the bar geometry is the app's).
-        let domain = std::iter::once(Decimal::ZERO).chain(rows.iter().flat_map(|r| {
-            [
-                Some(dec(&r.value)),
-                r.budget.as_ref().map(dec),
-                r.pace.as_ref().map(dec),
-            ]
-            .into_iter()
-            .flatten()
-        }));
+        let domain = std::iter::once(Decimal::ZERO).chain(rows.iter().map(|r| dec(&r.value)));
         let xs = horizontal(domain, frame);
         let font = px(12.);
         let names = rows
             .iter()
             .map(|r| truncate_text_to_width(&r.name.clone().into(), font, name_w - 8., window))
             .collect();
-        let bands = (0..rows.len())
+        let bands: Vec<(f32, f32)> = (0..rows.len())
             .map(|i| (4. + i as f32 * BAR_ROW + 5., BAR_ROW - 10.))
             .collect();
         let zero = xs.y(Decimal::ZERO);
+        let x: Vec<f32> = rows.iter().map(|r| xs.y(dec(&r.value))).collect();
+        let centres = bands
+            .iter()
+            .zip(&x)
+            .map(|((top, h), x)| point(px(x.max(zero)), px(top + h / 2.)))
+            .collect();
         BarGeo {
-            names,
             bands,
-            x: rows.iter().map(|r| xs.y(dec(&r.value))).collect(),
-            zero,
-            budget: rows
-                .iter()
-                .map(|r| r.budget.as_ref().map(|b| xs.y(dec(b))))
-                .collect(),
-            // Scheduled still to come extends the actual bar by its own length.
-            scheduled_end: rows
-                .iter()
-                .map(|r| {
-                    r.scheduled
-                        .as_ref()
-                        .map(|s| (xs.y(dec(&r.value)) + xs.y(dec(s)) - zero).min(right))
-                })
-                .collect(),
-            pace: rows
-                .iter()
-                .map(|r| r.pace.as_ref().map(|p| xs.y(dec(p))))
-                .collect(),
-            value_x: w - 4.,
-            rows,
+            centres,
+            kind: BarKind::Spending {
+                names,
+                x,
+                zero,
+                value_x: w - 4.,
+                rows,
+            },
         }
     }
 }
@@ -1013,12 +1348,7 @@ impl Plot for BarPlot {
     ) -> Vec<AnyElement> {
         let g = self.geometry(&bounds, window);
         let layout = Layout {
-            centres: g
-                .bands
-                .iter()
-                .zip(&g.x)
-                .map(|((top, h), x)| point(px(x.max(g.zero)), px(top + h / 2.)))
-                .collect(),
+            centres: g.centres.clone(),
             bands: g.bands.clone(),
         };
         publish(&self.shared, layout, window, cx);
@@ -1042,64 +1372,89 @@ impl Plot for BarPlot {
         let p = self.palette;
         let origin = bounds.origin;
         let mut labels = Vec::new();
-        for (i, r) in g.rows.iter().enumerate() {
-            let (top, h) = g.bands[i];
-            let quad = |x0: f32, x1: f32, top: f32, h: f32| {
-                Bounds::new(
-                    origin + point(px(x0.min(x1)), px(top)),
-                    size(px((x1 - x0).abs().max(1.)), px(h)),
-                )
-            };
-            if let Some(bx) = g.budget[i] {
-                window.paint_quad(
-                    fill(quad(g.zero, bx, top, h), p.border.opacity(0.45)).corner_radii(px(3.)),
-                );
+        match &g.kind {
+            BarKind::Budget {
+                headings,
+                bars,
+                width,
+            } => {
+                for (y, words) in headings {
+                    labels.push(
+                        Text::new(words.clone(), point(px(0.), px(*y)), p.secondary)
+                            .font_size(px(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD),
+                    );
+                }
+                for r in bars {
+                    paint_budget_marks(
+                        &r.marks,
+                        Bounds::new(
+                            origin + point(px(0.), px(r.top + BUDGET_BAR_Y)),
+                            size(px(*width), px(BUDGET_BAR_H)),
+                        ),
+                        &p,
+                        window,
+                    );
+                    labels.push(
+                        Text::new(r.name.clone(), point(px(0.), px(r.top + 1.)), p.text)
+                            .font_size(px(12.)),
+                    );
+                    labels.push(
+                        Text::new(
+                            r.amounts.clone(),
+                            point(px(*width), px(r.top + 1.)),
+                            if r.over { p.negative } else { p.secondary },
+                        )
+                        .font_size(px(12.))
+                        .align(TextAlign::Right),
+                    );
+                }
             }
-            let colour = match r.state {
-                Some(BudgetState::Over) => p.negative,
-                Some(BudgetState::ProjectedOver) => p.warning,
-                _ if r.rest => p.secondary,
-                _ if r.value.is_negative() => p.negative,
-                _ => p.accent,
-            };
-            if let Some(end) = g.scheduled_end[i] {
-                window.paint_quad(fill(
-                    quad(g.x[i], end, top + h * 0.2, h * 0.6),
-                    colour.opacity(0.35),
-                ));
+            BarKind::Spending {
+                rows,
+                names,
+                x,
+                zero,
+                value_x,
+            } => {
+                for (i, r) in rows.iter().enumerate() {
+                    let (top, h) = g.bands[i];
+                    let colour = if r.rest {
+                        p.secondary
+                    } else if r.value.is_negative() {
+                        p.negative
+                    } else {
+                        p.accent
+                    };
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                origin + point(px(zero.min(x[i])), px(top)),
+                                size(px((x[i] - zero).abs().max(1.)), px(h)),
+                            ),
+                            colour,
+                        )
+                        .corner_radii(px(3.)),
+                    );
+                    labels.push(
+                        Text::new(
+                            names[i].clone(),
+                            point(px(0.), px(top + h / 2. - 7.)),
+                            p.text,
+                        )
+                        .font_size(px(12.)),
+                    );
+                    labels.push(
+                        Text::new(
+                            r.value.display(),
+                            point(px(*value_x), px(top + h / 2. - 7.)),
+                            p.text,
+                        )
+                        .font_size(px(12.))
+                        .align(TextAlign::Right),
+                    );
+                }
             }
-            window.paint_quad(
-                fill(
-                    quad(
-                        g.zero,
-                        g.x[i],
-                        top + if r.budget.is_some() { h * 0.2 } else { 0. },
-                        if r.budget.is_some() { h * 0.6 } else { h },
-                    ),
-                    colour,
-                )
-                .corner_radii(px(3.)),
-            );
-            if let Some(px_) = g.pace[i] {
-                window.paint_quad(fill(quad(px_ - 1., px_ + 1., top - 3., h + 6.), p.warning));
-            }
-            labels.push(
-                Text::new(
-                    g.names[i].clone(),
-                    point(px(0.), px(top + h / 2. - 7.)),
-                    p.text,
-                )
-                .font_size(px(12.)),
-            );
-            labels.push(
-                Text::new(
-                    r.value.display(),
-                    point(px(g.value_x), px(top + h / 2. - 7.)),
-                    p.text,
-                )
-                .font_size(px(12.))
-                .align(TextAlign::Right),
-            );
         }
         PlotLabel::new(labels).paint(&bounds, window, cx);
         self.geo = Some(g);
@@ -1118,8 +1473,7 @@ impl Plot for BarPlot {
             .iter()
             .position(|(top, h)| y < top + h + 5.)
             .unwrap_or(g.bands.len().checked_sub(1)?);
-        let (top, h) = g.bands[i];
-        let c = point(px(g.x[i].max(g.zero)), px(top + h / 2.));
+        let c = *g.centres.get(i)?;
         Some(TooltipState::new(i, c, vec![]))
     }
 
@@ -1153,5 +1507,62 @@ impl Plot for BarPlot {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+/// A common baseline across a spending report's monthly server totals. Negative
+/// spending (refunds) extends below zero. The labels remain the exact read values.
+pub struct MonthBars {
+    scale: YScale,
+    palette: Palette,
+}
+impl MonthBars {
+    pub fn new(values: impl Iterator<Item = Decimal>, cx: &App) -> Self {
+        let scale = YScale::new(
+            values.chain([Decimal::ZERO]),
+            Frame {
+                left: 0.,
+                top: 0.,
+                width: 36.,
+                height: 96.,
+            },
+        );
+        Self {
+            scale,
+            palette: Palette::new(&crate::appearance::tokens(cx)),
+        }
+    }
+    pub fn bar(&self, value: Decimal, selected: bool) -> gpui::Div {
+        use gpui::{div, prelude::*};
+        let zero = self.scale.y(Decimal::ZERO);
+        let y = self.scale.y(value);
+        let colour = if selected {
+            self.palette.accent
+        } else {
+            self.palette.secondary
+        };
+        div()
+            .w_full()
+            .h(px(98.))
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(zero))
+                    .w_full()
+                    .h(px(1.))
+                    .bg(self.palette.border),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(gpui::relative(0.2))
+                    .top(px(y.min(zero)))
+                    .w(gpui::relative(0.6))
+                    .rounded_sm()
+                    .h(px((zero - y).abs()))
+                    .bg(colour),
+            )
     }
 }

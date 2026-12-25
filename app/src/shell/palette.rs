@@ -68,15 +68,35 @@ impl Entries {
                     }
                 })
                 .collect();
-            if group == Group::GoTo {
-                items.extend(accounts.iter().map(|(id, name)| PaletteItem {
-                    name: name.clone(),
-                    keys: String::new(),
-                    entry: PaletteEntry::Navigate(Route::Account {
-                        id: id.clone(),
+            // The places to go first: the pages, Search and the accounts. Settings' sections, one
+            // entry each but all one command (L82), come last: two dozen of them would push the
+            // rest out of the opened list.
+            if let Some(at) = items
+                .iter()
+                .position(|i| i.entry == PaletteEntry::Command(CommandId::GoToSettingsSection))
+            {
+                items.splice(
+                    at..=at,
+                    accounts.iter().map(|(id, name)| PaletteItem {
                         name: name.clone(),
+                        keys: String::new(),
+                        entry: PaletteEntry::Navigate(Route::Account {
+                            id: id.clone(),
+                            name: name.clone(),
+                        }),
                     }),
-                }));
+                );
+                items.extend(
+                    crate::nav::SETTINGS_SECTIONS
+                        .iter()
+                        .map(|(key, name)| PaletteItem {
+                            name: format!("Settings › {name}"),
+                            keys: String::new(),
+                            entry: PaletteEntry::Navigate(Route::Settings {
+                                section: (*key).to_string(),
+                            }),
+                        }),
+                );
             }
             if !items.is_empty() {
                 groups.push((group.label().to_string(), items));

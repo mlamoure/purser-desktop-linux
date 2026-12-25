@@ -466,6 +466,15 @@ impl Model {
                                     })
                                     .collect(),
                             });
+                            for (i, row) in occ.iter().enumerate() {
+                                if let Some(id) = row["transaction_id"].as_str() {
+                                    p.actions.push(act(
+                                        ActId::Selection(vec![id.into()]),
+                                        format!("Inspect occurrence {}", i + 1),
+                                        Style::Ghost,
+                                    ));
+                                }
+                            }
                             if let Some(g) = ev.get("gaps") {
                                 let mut t = format!(
                                     "Typical gap {} days",
@@ -526,7 +535,7 @@ impl Model {
         let busy = self.busy.contains(&key);
         let mut p = PanelView::new(format!("Merge split entries on {}", g.account_name));
         p.lines.push(muted(
-            "Tick the split entries and the bank rows that settle them; both sides add up to the \
+            "Tick the split entries and the bank rows that match them; both sides add up to the \
              same amount. The bank rows become the record on this account, on the bank's dates, \
              and list the entries they cover. Unmerge undoes it.",
         ));
@@ -844,6 +853,14 @@ impl Model {
 
     /// A typed field in the open panel.
     pub fn panel_field(&mut self, key: &str, value: String) {
+        if let Some(Panel::Price { date, close, .. }) = &mut self.panel {
+            match key {
+                "close" => *close = value,
+                "date" => *date = value,
+                _ => {}
+            }
+            return;
+        }
         if let Some(Panel::Bill {
             amount, date, own, ..
         }) = &mut self.panel

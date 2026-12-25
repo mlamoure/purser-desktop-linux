@@ -6,12 +6,13 @@
 //! Fields are read and written by key ([`ScheduleForm::get`], [`ScheduleForm::set`]) so the
 //! sheet binds inputs and choices generically. Money and numbers are kept as typed.
 
-use super::api::{Account, Schedule};
+use super::api::{Account, BankText, MatchPreview, MatchPreviewRow, Schedule};
 use super::cadence::{
     Cadence, Picker, build_rrule, cadence_label, carry_rule_extras, param, picker_params,
     rrule_params, with_until,
 };
 use super::rows::{money, sign};
+use crate::kit::values;
 use serde_json::{Map, Value, json};
 
 /// One choice list: (value, label).
@@ -44,32 +45,50 @@ pub const LATER_ESTIMATES: Options = &[
     ("fixed", "Fixed amount"),
 ];
 pub const AMOUNT_MATCHES: Options = &[
-    ("exact", "Exact amount"),
-    ("within", "Within an amount or percent"),
+    ("exact", "Exactly the amount above"),
+    ("within", "The amount above, give or take"),
     ("any", "Any amount"),
 ];
-pub const PAYEE_MATCHES: Options = &[
-    ("automatic", "Automatic"),
-    ("equals", "Bank payee equals"),
-    ("contains", "Bank payee contains"),
+/// The Bank text criterion's first choice: a bill's, and a transfer's, which has no payee.
+pub const LOOKS_LIKE_PAYEE: &str = "Looks like the payee";
+pub const NAMES_OTHER_ACCOUNT: &str = "Names the other account";
+/// The Date criterion's days either side of the due date.
+pub const MATCH_DAYS: Options = &[
+    ("0", "0"),
+    ("1", "1"),
+    ("2", "2"),
+    ("3", "3"),
+    ("4", "4"),
+    ("5", "5"),
 ];
+/// The most bank texts a schedule holds, and the fewest letters or digits one needs to be looked
+/// for inside a longer word (the server's limits).
+pub const TEXTS_MAX: usize = 10;
+pub const TEXTS_FULL: &str = "A scheduled transaction looks for at most 10 texts.";
+pub const ANYWHERE_MIN: usize = 4;
 pub const ON_DIFFERENCE: Options = &[
     ("line", "Add it to a line"),
     ("category", "Put it in its own category"),
     ("ask", "Ask me"),
 ];
 
-/// The amount-match words under the amount (web form, verbatim).
-pub const AMOUNT_MATCH_HELP: &str = "A bank row from the payee, this close in date and amount, with no other transaction as likely, is a certain match; a different amount the option does not allow waits as a card saying the amount changed. Whether a certain match is confirmed on its own or waits for you is set in Settings. With \"Any amount\", a different charge from the same payee that arrives inside the date window before the real one can settle the bill: for a payee that also sends other amounts (an employer that pays a bonus, a shop you also buy from), choose \"Within an amount or percent\".";
-pub const PAYEE_MATCH_HELP: &str = "Automatic compares the bank row's payee with the schedule's. When a rule is set, only bank rows whose payee or description pass it can match this schedule; case, accents and punctuation are ignored. \"Contains\" looks for the text as whole words.";
-pub const TRANSFER_HELP: &str =
-    "A transfer target makes this a two-account schedule (card payment, contribution).";
+pub const WHAT_IT_IS: (&str, &str) = ("What it is", "The account, what it is called and how much.");
+/// The same line when the form pays a credit card.
+pub const CARD_PAYMENT: &str = "A payment from one of your accounts to a credit card.";
+pub const WHEN: &str = "When it happens";
+pub const HOW_MATCHED: (&str, &str) = (
+    "How Purser matches it to a transaction",
+    "A bank transaction is matched to this on its own only when all three agree.",
+);
+pub const PAYEE_HELP: &str = "What the transaction is called once it is matched.";
+pub const PREVIEW_TITLE: &str = "Recent bank transactions on this account";
 pub const ENDS_HELP: &str = "An occurrence on this day still happens; none after it.";
-pub const START_HELP: &str = "Every-2-weeks counts from here; use the last real occurrence.";
-pub const LINES_HELP: &str = "When an occurrence settles, its bank row is split into these lines. The occurrence itself stays one row in the category above.";
+/// Every 2 weeks only: the start decides which of the two weeks.
+pub const START_HELP: &str = "Every 2 weeks counts from here; use the last real occurrence.";
+pub const SPLIT_HELP: &str = "When the bank transaction is matched, it is split into these lines.";
 pub const LOAN_HELP: &str = "Mark the loan account and its interest category. Their amounts set the payment toward the loan. Purser calculates the split when the occurrence enters.";
 pub const LINE_DIFFERENCE_HELP: &str = "The largest category line in the transaction's direction takes the difference when you leave every line unmarked.";
-pub const ASK_DIFFERENCE_HELP: &str = "Nothing is split on its own when the amount differs: the row gets a split card with these lines and the difference, to accept or edit.";
+pub const ASK_DIFFERENCE_HELP: &str = "Nothing is split on its own when the amount differs: you get a card with these lines and the difference, to accept or edit.";
 
 /// A stored amount for editing: "5.0000" → "5.00".
 pub fn edit_text(stored: &str) -> String {
@@ -112,7 +131,7 @@ pub fn to_units(value: &str) -> Option<i128> {
     }
     let i: i128 = if int.is_empty() { 0 } else { int.parse().ok()? };
     let f: i128 = format!("{frac_s:0<4}").parse().ok()?;
-    let u = i * 10_000 + f;
+    let u = i.checked_mul(10_000)?.checked_add(f)?;
     Some(if neg { -u } else { u })
 }
 
@@ -251,7 +270,7 @@ impl Lines {
             .lines
             .iter()
             .map(|l| to_units(&l.amount).unwrap_or(0))
-            .sum();
+            .fold(0, i128::saturating_add);
         let mut s = format!("The lines add up to {}", money(Some(&from_units(sum))));
         match to_units(amount) {
             Some(e) if e != sum => s.push_str(&format!(
@@ -269,15 +288,23 @@ impl Lines {
 #[derive(Clone, Debug)]
 pub struct ScheduleForm {
     pub existing: Option<Schedule>,
+    /// What `existing` is called where it is listed ([`super::rows::Labels::who`]), never its
+    /// stored name: that is the memo when the schedule has one (purser#1609).
+    pub name: String,
     f: Map<String, Value>,
     pub lines: Lines,
     original_lines: Lines,
     /// The rule and end the form opened with: an edit sends a rule only when the cadence
     /// changed, and an end only when it changed.
     opened: (String, Option<String>),
-    /// The Advanced section (the bank payee rule) is open.
-    pub advanced: bool,
-    /// The Lines section is open.
+    /// The texts of "Contains any of", blank ones included while they are typed.
+    pub texts: Vec<BankText>,
+    /// The Bank text criterion the form opened with: an edit sends it only when it changed.
+    opened_rule: (String, Vec<BankText>),
+    /// The server is of the release before the list of bank texts: it takes one text, whole
+    /// words only, in a field of its own.
+    pub one_text: bool,
+    /// The split is open.
     pub lines_open: bool,
     today: String,
 }
@@ -306,7 +333,7 @@ const TEXT_KEYS: [&str; 27] = [
     "within_percent",
     "match_days",
     "payee_match",
-    "payee_match_text",
+    "exact_text",
     "payment_amount",
     "later_estimate",
     "later_window",
@@ -434,7 +461,13 @@ impl ScheduleForm {
                 .and_then(|e| e.estimate_basis.clone())
                 .unwrap_or_else(|| "rolling_avg_3".into()),
         );
-        put("amount", s(existing.and_then(|e| e.amount.as_ref())));
+        put(
+            "amount",
+            existing
+                .and_then(|e| e.amount.as_deref())
+                .map(edit_text)
+                .unwrap_or_default(),
+        );
         put(
             "amount_match",
             existing
@@ -462,9 +495,23 @@ impl ScheduleForm {
                 .and_then(|e| e.payee_match.clone())
                 .unwrap_or_else(|| "automatic".into()),
         );
+        let stored = existing
+            .map(|e| match &e.payee_match_text {
+                Some(text) if e.payee_match_texts.is_empty() => vec![BankText {
+                    text: text.clone(),
+                    anywhere: false,
+                }],
+                _ => e.payee_match_texts.clone(),
+            })
+            .unwrap_or_default();
+        let exact = existing.is_some_and(|e| e.payee_match.as_deref() == Some("equals"));
         put(
-            "payee_match_text",
-            s(existing.and_then(|e| e.payee_match_text.as_ref())),
+            "exact_text",
+            if exact {
+                stored.first().map(|t| t.text.clone()).unwrap_or_default()
+            } else {
+                String::new()
+            },
         );
         put(
             "payment_amount",
@@ -516,15 +563,18 @@ impl ScheduleForm {
         };
         let mut form = ScheduleForm {
             existing: existing.cloned(),
+            name: "scheduled transaction".into(),
             f,
             original_lines: lines.clone(),
             lines_open: !lines.lines.is_empty(),
             lines,
             opened: (String::new(), None),
-            advanced: false,
+            texts: if exact { Vec::new() } else { stored },
+            opened_rule: (String::new(), Vec::new()),
+            one_text: false,
             today: today.to_string(),
         };
-        form.advanced = form.get("payee_match") != "automatic";
+        form.opened_rule = form.bank_text_rule();
         form.opened = (form.rrule(), form.ends_on());
         form
     }
@@ -544,7 +594,7 @@ impl ScheduleForm {
 
     /// Set a field, with the web form's knock-on changes: switching the amount's kind proposes
     /// the new kind's match option; making an existing schedule one-time moves it to its next
-    /// due date.
+    /// due date; "Contains any of" starts with a text to type.
     pub fn set(&mut self, key: &str, value: &str) {
         let kind_before = self.amount_kind();
         let was = self.cadence();
@@ -556,6 +606,9 @@ impl ScheduleForm {
                 "any"
             };
             self.f.insert("amount_match".into(), json!(m));
+        }
+        if key == "payee_match" && value == "contains" && self.texts.is_empty() {
+            self.texts.push(BankText::default());
         }
         if key == "cadence"
             && value == "once"
@@ -569,7 +622,7 @@ impl ScheduleForm {
     }
 
     /// Fixed or estimated: a card payment sized from its statement is estimated.
-    fn amount_kind(&self) -> &'static str {
+    pub fn amount_kind(&self) -> &'static str {
         let pa = self.get("payment_amount");
         if !pa.is_empty() && pa != "fixed" {
             return "estimated";
@@ -638,52 +691,275 @@ impl ScheduleForm {
             && self.get("within_amount").trim().is_empty()
             && self.get("within_percent").trim().is_empty()
     }
-    pub fn payee_rule(&self) -> bool {
-        self.get("payee_match") != "automatic"
-    }
-    pub fn needs_payee_text(&self) -> bool {
-        self.payee_rule() && self.get("payee_match_text").trim().is_empty()
+    /// The Bank text criterion as the server takes it: the mode, and its texts without the
+    /// blank ones.
+    pub fn bank_text_rule(&self) -> (String, Vec<BankText>) {
+        let mode = self.get("payee_match");
+        let texts = match mode.as_str() {
+            "contains" => self
+                .texts
+                .iter()
+                .filter(|t| t.size() > 0)
+                .map(|t| BankText {
+                    text: t.text.trim().to_string(),
+                    anywhere: t.anywhere,
+                })
+                .collect(),
+            "equals" => {
+                let t = BankText {
+                    text: self.get("exact_text").trim().to_string(),
+                    anywhere: false,
+                };
+                if t.size() > 0 { vec![t] } else { Vec::new() }
+            }
+            _ => Vec::new(),
+        };
+        (mode, texts)
     }
 
-    /// The reasons Save is off, in the web form's words (the empty-rule and empty-date cases
-    /// have none there either).
-    pub fn problems(&self) -> Vec<&'static str> {
-        let mut p = Vec::new();
+    fn rule_changed(&self) -> bool {
+        self.bank_text_rule() != self.opened_rule
+    }
+
+    /// A rule with no text yet. A rule left as it was opened is not asked about: a server that
+    /// does not send the texts keeps its own.
+    pub fn needs_bank_text(&self) -> bool {
+        let (mode, texts) = self.bank_text_rule();
+        mode != "automatic" && texts.is_empty() && (self.rule_changed() || self.existing.is_none())
+    }
+
+    /// A text to look for inside longer words that is too short for it.
+    pub fn short_bank_text(&self) -> bool {
+        let (_, texts) = self.bank_text_rule();
+        texts.iter().any(|t| t.anywhere && t.size() < ANYWHERE_MIN)
+    }
+
+    /// What the bank's text is compared with by "Looks like the payee": the payee, or the memo
+    /// of a bill without one. A transfer's payee is the stored one (the form has no field for
+    /// it); most have none, and then the server says what is looked for.
+    pub fn looks_like(&self) -> Option<String> {
+        let words = if self.is_transfer() {
+            self.existing.as_ref().and_then(|e| e.payee.clone())
+        } else {
+            [self.get("payee"), self.get("memo")]
+                .into_iter()
+                .find(|v| !v.trim().is_empty())
+        };
+        words
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty())
+    }
+
+    /// The Bank text choices: a transfer without a payee is found by its other account.
+    pub fn bank_text_options(&self) -> [(&'static str, &'static str); 3] {
+        let first = if self.is_transfer() && self.looks_like().is_none() {
+            NAMES_OTHER_ACCOUNT
+        } else {
+            LOOKS_LIKE_PAYEE
+        };
+        [
+            ("automatic", first),
+            ("contains", "Contains any of"),
+            ("equals", "Is exactly"),
+        ]
+    }
+
+    /// The reasons Save is off, in the form's order; the footer says the first.
+    pub fn problems(&self) -> Vec<String> {
+        let mut p: Vec<String> = Vec::new();
         if self.needs_payee() {
-            p.push("Enter a payee (or a memo) to save.");
+            p.push("Enter a payee (or a memo) to save.".into());
         }
-        if self.needs_tolerance() {
-            p.push("Enter an amount or a percent to save.");
+        if !self.is_transfer() && self.lines.problem().is_some() {
+            p.push("Finish the split to save.".into());
         }
-        if self.needs_payee_text() {
-            p.push("Enter the bank payee text to save, or set the bank's payee back to Automatic.");
+        if self.rrule().is_empty() {
+            p.push("Enter the repeat rule to save.".into());
+        }
+        if self.once() && self.get("dtstart").is_empty() {
+            p.push("Enter the date to save.".into());
         }
         if self.needs_end() {
-            p.push("Enter the last date to save.");
+            p.push("Enter the last date to save.".into());
+        }
+        if self.needs_tolerance() {
+            p.push("Enter an amount or a percent to save.".into());
+        }
+        if self.needs_bank_text() {
+            p.push(format!(
+                "Enter a bank text to save, or choose {}.",
+                self.bank_text_options()[0].1
+            ));
+        }
+        if self.short_bank_text() {
+            p.push(
+                "A text looked for inside a longer word needs at least four letters or digits."
+                    .into(),
+            );
         }
         p
     }
 
+    /// The Amount criterion's result, as the server works it out from the amount above: the
+    /// words, and the figures after them, in the account's currency. None while there is no
+    /// answer yet.
+    pub fn amount_words(
+        &self,
+        preview: Option<&MatchPreview>,
+        currency: &str,
+    ) -> Option<(String, String)> {
+        let money = |v: &str| values::money(Some(v), currency);
+        if self.get("amount_match") == "any" {
+            return Some(("The amount above is not compared.".into(), String::new()));
+        }
+        let p = preview?;
+        let estimated = self.amount_kind() == "estimated";
+        let (Some(low), Some(high)) = (&p.amount_low, &p.amount_high) else {
+            let why = if estimated {
+                "There is no estimate yet, so the amount is not compared."
+            } else {
+                "Enter the amount above."
+            };
+            return p
+                .expected_amount
+                .is_none()
+                .then(|| (why.into(), String::new()));
+        };
+        Some(if to_units(low) == to_units(high) {
+            let lead = if estimated {
+                "Matches the estimate only, now"
+            } else {
+                "Matches only"
+            };
+            (lead.into(), money(low))
+        } else {
+            let lead = if estimated {
+                "Around the estimate, now"
+            } else {
+                "Matches"
+            };
+            (lead.into(), format!("{} to {}", money(low), money(high)))
+        })
+    }
+
+    /// The body `POST /schedules/match-preview` takes: the form as it stands. An amount, a
+    /// percent or a window still being typed is left out rather than refused. None while the
+    /// repeat rule or a one-time day is missing.
+    pub fn preview_body(&self, accounts: &[Account]) -> Option<Value> {
+        let rrule = self.rrule();
+        let dtstart = self.get("dtstart");
+        let account = self.get("account");
+        if account.is_empty() || rrule.is_empty() || (self.once() && dtstart.is_empty()) {
+            return None;
+        }
+        let mut b = Map::new();
+        b.insert("account".into(), json!(account));
+        if let Some(e) = &self.existing {
+            b.insert("schedule_id".into(), json!(e.id));
+        }
+        if self.once() {
+            b.insert("once".into(), json!(true));
+        } else {
+            // The rule as saving would leave it: the stored one or the one an edit writes, with
+            // the end the form shows.
+            let rule = match &self.existing {
+                Some(e) if rrule == self.opened.0 => e.rrule.clone(),
+                Some(e) => self.edited_rule(&rrule, e),
+                None => rrule,
+            };
+            let end = self.ends_on().filter(|d| !d.is_empty());
+            b.insert("rrule".into(), json!(with_until(&rule, end.as_deref())));
+        }
+        if !dtstart.is_empty() {
+            b.insert("dtstart".into(), json!(dtstart));
+        }
+        let transfer = self.is_transfer();
+        if transfer {
+            let target = self.get("target");
+            b.insert(
+                "counterparty_account".into(),
+                json!(&target[1..target.len() - 1]),
+            );
+            if let Some(p) = self.looks_like() {
+                b.insert("payee".into(), json!(p));
+            }
+        } else {
+            for k in ["payee", "memo"] {
+                let v = self.get(k);
+                if !v.trim().is_empty() {
+                    b.insert(k.into(), json!(v.trim()));
+                }
+            }
+        }
+        let amount_type = self.get("amount_type");
+        b.insert("amount_type".into(), json!(amount_type));
+        if amount_type == "estimated" {
+            b.insert("estimate_basis".into(), json!(self.get("estimate_basis")));
+        }
+        let amount = self.get("amount");
+        if let Some(u) = to_units(&amount) {
+            b.insert("amount".into(), json!(from_units(u)));
+        }
+        let payment = self.get("payment_amount");
+        if self.card(accounts).is_some() && !payment.is_empty() {
+            b.insert("payment_amount".into(), json!(payment));
+            b.insert("later_estimate".into(), json!(self.get("later_estimate")));
+            b.insert(
+                "later_window".into(),
+                json!(num(&self.get("later_window"), 6).clamp(1, 24)),
+            );
+        }
+        let option = self.get("amount_match");
+        if option == "within" {
+            let within = self.get("within_amount");
+            if let Some(u) = to_units(&within).filter(|u| *u >= 0) {
+                b.insert("within_amount".into(), json!(from_units(u)));
+            }
+            // Over 0 and at most 100, two decimals.
+            let percent = self.get("within_percent");
+            if let Some(u) =
+                to_units(&percent).filter(|u| *u > 0 && *u <= 1_000_000 && u % 100 == 0)
+            {
+                b.insert("within_percent".into(), json!(from_units(u)));
+            }
+        }
+        b.insert("amount_match".into(), json!(option));
+        b.insert(
+            "match_days".into(),
+            json!(num(&self.get("match_days"), 3).clamp(0, 5)),
+        );
+        let (mode, texts) = self.bank_text_rule();
+        b.insert("payee_match".into(), json!(mode));
+        b.insert("payee_match_texts".into(), json!(texts));
+        Some(Value::Object(b))
+    }
+
+    /// The rule an edit writes when the cadence changed: a custom rule as typed; a picked cadence
+    /// keeps the end and the extra dates the picker does not edit.
+    fn edited_rule(&self, rrule: &str, existing: &Schedule) -> String {
+        if self.cadence() == Cadence::Custom {
+            rrule.to_string()
+        } else {
+            carry_rule_extras(rrule, &existing.rrule)
+        }
+    }
+
     pub fn can_save(&self) -> bool {
         self.problems().is_empty()
-            && !self.rrule().is_empty()
-            && !(self.once() && self.get("dtstart").is_empty())
-            && (self.is_transfer() || self.lines.problem().is_none())
     }
 
     /// "Repeats monthly on the 15" / "Happens once on Jan 2, 2027".
     pub fn summary(&self) -> String {
         let r = self.rrule();
-        let words = if r.is_empty() {
-            "—".to_string()
-        } else {
-            let rule = match self.ends_on() {
-                Some(e) if !e.is_empty() => with_until(&r, Some(&e)),
-                _ => r,
-            };
-            let start = self.get("dtstart");
-            cadence_label(&rule, (!start.is_empty()).then_some(start.as_str()))
+        if r.is_empty() {
+            return "Repeats by the rule you write.".into();
+        }
+        let rule = match self.ends_on() {
+            Some(e) if !e.is_empty() => with_until(&r, Some(&e)),
+            _ => r,
         };
+        let start = self.get("dtstart");
+        let words = cadence_label(&rule, (!start.is_empty()).then_some(start.as_str()));
         format!(
             "{} {words}",
             if self.once() { "Happens" } else { "Repeats" }
@@ -692,7 +968,7 @@ impl ScheduleForm {
 
     pub fn title(&self) -> String {
         match &self.existing {
-            Some(e) => format!("Edit {}", e.name),
+            Some(_) => format!("Edit {}", self.name),
             None => "New scheduled transaction".into(),
         }
     }
@@ -718,12 +994,7 @@ impl ScheduleForm {
             }
             (Some(e), false) => {
                 if rrule != self.opened.0 {
-                    let r = if self.cadence() == Cadence::Custom {
-                        rrule.clone()
-                    } else {
-                        carry_rule_extras(&rrule, &e.rrule)
-                    };
-                    b.insert("rrule".into(), json!(r));
+                    b.insert("rrule".into(), json!(self.edited_rule(&rrule, e)));
                 }
                 if ends_on != self.opened.1 {
                     b.insert("ends_on".into(), json!(ends_on));
@@ -797,15 +1068,23 @@ impl ScheduleForm {
             );
         }
         b.insert("match_days".into(), json!(num(&self.get("match_days"), 0)));
-        b.insert("payee_match".into(), json!(self.get("payee_match")));
-        b.insert(
-            "payee_match_text".into(),
-            if self.payee_rule() {
-                json!(self.get("payee_match_text").trim())
-            } else {
-                Value::Null
-            },
-        );
+        // The Bank text criterion goes when it changed: a new schedule looks like its payee
+        // unless it says otherwise.
+        if self.rule_changed()
+            || (self.existing.is_none() && self.get("payee_match") != "automatic")
+        {
+            let (mode, texts) = self.bank_text_rule();
+            b.insert("payee_match".into(), json!(mode));
+            match texts.as_slice() {
+                [] if self.one_text => {}
+                [t] if self.one_text && !t.anywhere => {
+                    b.insert("payee_match_text".into(), json!(t.text));
+                }
+                _ => {
+                    b.insert("payee_match_texts".into(), json!(texts));
+                }
+            }
+        }
         // An unrelated edit keeps the lines already saved on the schedule.
         if !transfer && !(self.existing.is_some() && self.lines == self.original_lines) {
             b.extend(self.lines.body());
@@ -867,13 +1146,32 @@ impl ScheduleForm {
         }
     }
 
-    /// Open the Lines section; with no lines yet it starts with two empty ones.
+    /// Open the split; with no lines yet it starts with two empty ones.
     pub fn open_lines(&mut self) {
         self.lines_open = true;
         if self.lines.lines.is_empty() {
             self.lines
                 .set_lines(vec![LineDraft::default(), LineDraft::default()]);
         }
+    }
+}
+
+/// A preview row's verdict: "matches", or which criteria differ.
+pub fn verdict(r: &MatchPreviewRow) -> String {
+    let differ: Vec<&str> = [
+        (r.bank_text_agrees, "bank text"),
+        (r.amount_agrees, "amount"),
+        (r.date_agrees, "date"),
+    ]
+    .into_iter()
+    .filter(|(agrees, _)| !agrees)
+    .map(|(_, name)| name)
+    .collect();
+    match differ.as_slice() {
+        [] => "matches".into(),
+        [one] => format!("{one} differs"),
+        [one, two] => format!("{one} and {two} differ"),
+        _ => "bank text, amount and date differ".into(),
     }
 }
 
@@ -921,6 +1219,231 @@ mod tests {
         assert_eq!(b["propose"], false);
         assert_eq!(b["lines"], json!([]));
         assert_eq!(b["match_days"], 3);
+        assert!(
+            b.get("payee_match").is_none(),
+            "Looks like the payee is the default"
+        );
+    }
+
+    #[test]
+    fn the_bank_text_criterion_is_a_list_sent_when_it_changed() {
+        let mut f = ScheduleForm::new(&accounts(), None, None, "2026-12-14");
+        f.set("payee", "City Water");
+        f.set("amount", "-86.00");
+        assert_eq!(f.bank_text_options()[0].1, "Looks like the payee");
+        assert_eq!(f.looks_like().as_deref(), Some("City Water"));
+        f.set("payee_match", "contains");
+        assert_eq!(f.texts.len(), 1, "a text to type");
+        assert_eq!(
+            f.problems(),
+            vec!["Enter a bank text to save, or choose Looks like the payee."]
+        );
+        f.texts[0].text = " CITY WATER ".into();
+        f.texts.push(BankText {
+            text: "CTY".into(),
+            anywhere: true,
+        });
+        f.texts.push(BankText::default());
+        assert_eq!(
+            f.problems(),
+            vec!["A text looked for inside a longer word needs at least four letters or digits."]
+        );
+        f.texts[1].text = "CTYWTR".into();
+        assert!(f.can_save(), "a blank text is left out");
+        let (_, _, b) = f.request(&accounts());
+        assert_eq!(b["payee_match"], "contains");
+        assert_eq!(
+            b["payee_match_texts"],
+            json!([{"text": "CITY WATER", "anywhere": false}, {"text": "CTYWTR", "anywhere": true}])
+        );
+        assert!(b.get("payee_match_text").is_none());
+        // The other choices keep what was typed.
+        f.set("payee_match", "equals");
+        assert!(f.needs_bank_text());
+        f.set("exact_text", "CITY WATER UTIL PMT");
+        let (_, _, b) = f.request(&accounts());
+        assert_eq!(
+            b["payee_match_texts"],
+            json!([{"text": "CITY WATER UTIL PMT", "anywhere": false}])
+        );
+        f.set("payee_match", "contains");
+        assert_eq!(f.texts.len(), 3);
+    }
+
+    #[test]
+    fn an_edit_sends_the_bank_texts_only_when_they_changed() {
+        let mut e = existing("FREQ=MONTHLY;BYMONTHDAY=3");
+        e.payee_match = Some("contains".into());
+        e.payee_match_texts = vec![BankText {
+            text: "EXAMPLE STREAM".into(),
+            anywhere: false,
+        }];
+        let mut f = ScheduleForm::new(&accounts(), Some(&e), None, "2026-12-14");
+        assert_eq!(f.texts, e.payee_match_texts);
+        let (_, _, b) = f.request(&accounts());
+        assert!(b.get("payee_match").is_none() && b.get("payee_match_texts").is_none());
+        f.set("payee_match", "automatic");
+        let (_, _, b) = f.request(&accounts());
+        assert_eq!(b["payee_match"], "automatic");
+        assert_eq!(b["payee_match_texts"], json!([]));
+        // A server that does not send the texts: the rule stays as it is, and the form saves.
+        e.payee_match_texts.clear();
+        let f = ScheduleForm::new(&accounts(), Some(&e), None, "2026-12-14");
+        assert!(f.can_save());
+        assert!(f.request(&accounts()).2.get("payee_match").is_none());
+    }
+
+    #[test]
+    fn a_transfer_is_found_by_its_other_account() {
+        let mut f = ScheduleForm::new(&accounts(), None, None, "2026-12-14");
+        f.set("payee", "typed before the transfer was chosen");
+        f.set("target", "[liabilities.card]");
+        assert_eq!(f.bank_text_options()[0].1, "Names the other account");
+        let b = f.preview_body(&accounts()).unwrap();
+        assert_eq!(b["counterparty_account"], "liabilities.card");
+        assert!(b.get("payee").is_none());
+        let mut e = existing("FREQ=MONTHLY;BYMONTHDAY=3");
+        e.category_path = None;
+        e.counterparty_account_id = Some("c".into());
+        let f = ScheduleForm::new(&accounts(), Some(&e), None, "2026-12-14");
+        assert_eq!(
+            f.bank_text_options()[0].1,
+            "Looks like the payee",
+            "an agent gave this one a payee"
+        );
+        assert_eq!(
+            f.preview_body(&accounts()).unwrap()["payee"],
+            "Example Streaming"
+        );
+    }
+
+    #[test]
+    fn the_preview_asks_about_the_form_as_it_stands() {
+        let mut e = existing("FREQ=MONTHLY;BYMONTHDAY=3;UNTIL=20271231\nEXDATE:20270203");
+        e.ends_on = Some("2027-12-31".into());
+        let mut f = ScheduleForm::new(&accounts(), Some(&e), None, "2026-12-14");
+        let b = f.preview_body(&accounts()).unwrap();
+        assert_eq!(b["schedule_id"], "s1");
+        assert_eq!(b["rrule"], e.rrule, "the stored rule while it is unchanged");
+        assert_eq!(b["payee_match_texts"], json!([]));
+        // Half-typed figures are left out, not refused.
+        f.set("amount", "-");
+        f.set("amount_match", "within");
+        f.set("within_amount", "5.");
+        f.set("within_percent", "250");
+        let b = f.preview_body(&accounts()).unwrap();
+        assert!(b.get("amount").is_none());
+        assert_eq!(b["within_amount"], "5.00");
+        assert!(b.get("within_percent").is_none());
+        f.set("cadence", "custom");
+        f.set("custom", "");
+        assert!(f.preview_body(&accounts()).is_none(), "no rule yet");
+        f.set("cadence", "once");
+        let b = f.preview_body(&accounts()).unwrap();
+        assert_eq!(b["once"], true);
+        assert!(b.get("rrule").is_none());
+    }
+
+    /// The preview asks with the rule saving would leave: the end the form shows, and the extra
+    /// dates a picked cadence keeps.
+    #[test]
+    fn the_preview_asks_with_the_rule_as_saved() {
+        let mut e = existing("FREQ=MONTHLY;BYMONTHDAY=3;UNTIL=20271231\nEXDATE:20270203");
+        e.ends_on = Some("2027-12-31".into());
+        let mut f = ScheduleForm::new(&accounts(), Some(&e), None, "2026-12-14");
+        let rule = |f: &ScheduleForm| f.preview_body(&accounts()).unwrap()["rrule"].clone();
+        assert_eq!(rule(&f), e.rrule);
+        f.set("day", "5");
+        assert_eq!(
+            rule(&f),
+            "FREQ=MONTHLY;BYMONTHDAY=5;UNTIL=20271231\nEXDATE:20270203"
+        );
+        f.set("ends", "never");
+        assert_eq!(rule(&f), "FREQ=MONTHLY;BYMONTHDAY=5\nEXDATE:20270203");
+        f.set("day", "3");
+        assert_eq!(rule(&f), "FREQ=MONTHLY;BYMONTHDAY=3\nEXDATE:20270203");
+    }
+
+    /// A server of the release before the list sends one text and takes one.
+    #[test]
+    fn an_older_servers_bank_text_opens_and_saves() {
+        let mut e = existing("FREQ=MONTHLY;BYMONTHDAY=3");
+        e.payee_match = Some("contains".into());
+        e.payee_match_text = Some("EXAMPLE STRM".into());
+        let mut f = ScheduleForm::new(&accounts(), Some(&e), None, "2026-12-14");
+        assert_eq!(f.texts[0].text, "EXAMPLE STRM");
+        f.one_text = true;
+        let sent = |f: &ScheduleForm| f.request(&accounts()).2;
+        assert!(sent(&f).get("payee_match").is_none(), "nothing changed");
+        f.texts[0].text = "EXAMPLE".into();
+        let b = sent(&f);
+        assert_eq!(b["payee_match"], "contains");
+        assert_eq!(b["payee_match_text"], "EXAMPLE");
+        assert!(b.get("payee_match_texts").is_none());
+        f.set("payee_match", "automatic");
+        let b = sent(&f);
+        assert_eq!(b["payee_match"], "automatic");
+        assert!(b.get("payee_match_texts").is_none() && b.get("payee_match_text").is_none());
+    }
+
+    #[test]
+    fn an_amount_too_long_to_count_is_none() {
+        assert_eq!(to_units(&"9".repeat(36)), None);
+        assert_eq!(to_units("12.5"), Some(125_000));
+    }
+
+    #[test]
+    fn the_amounts_result_is_figures() {
+        let p = |low: Option<&str>, high: Option<&str>, expected: Option<&str>| MatchPreview {
+            amount_low: low.map(Into::into),
+            amount_high: high.map(Into::into),
+            expected_amount: expected.map(Into::into),
+            ..MatchPreview::default()
+        };
+        let one = p(Some("-86.0000"), Some("-86.0000"), Some("-86.0000"));
+        let range = p(Some("-107.50"), Some("-64.50"), Some("-86.00"));
+        let mut f = ScheduleForm::new(&accounts(), None, None, "2026-12-14");
+        let say = |f: &ScheduleForm, p: &MatchPreview| {
+            let (lead, figures) = f.amount_words(Some(p), "USD").unwrap();
+            format!("{lead} {figures}").trim().to_string()
+        };
+        assert_eq!(say(&f, &one), "Matches only -$86.00");
+        let figures = |currency| f.amount_words(Some(&one), currency).unwrap().1;
+        assert_eq!(figures("EUR"), "-€86.00", "the account's currency");
+        assert_eq!(figures("JPY"), "-¥86");
+        assert_eq!(say(&f, &p(None, None, None)), "Enter the amount above.");
+        assert!(f.amount_words(None, "USD").is_none());
+        f.set("amount_match", "within");
+        assert_eq!(say(&f, &range), "Matches -$107.50 to -$64.50");
+        f.set("amount_type", "estimated");
+        assert_eq!(say(&f, &one), "The amount above is not compared.");
+        f.set("amount_match", "within");
+        assert_eq!(
+            say(&f, &range),
+            "Around the estimate, now -$107.50 to -$64.50"
+        );
+        f.set("amount_match", "exact");
+        assert_eq!(say(&f, &one), "Matches the estimate only, now -$86.00");
+    }
+
+    #[test]
+    fn a_verdict_says_which_criteria_differ() {
+        let v = |text, amount, date| {
+            verdict(&MatchPreviewRow {
+                bank_text_agrees: text,
+                amount_agrees: amount,
+                date_agrees: date,
+                ..MatchPreviewRow::default()
+            })
+        };
+        assert_eq!(v(true, true, true), "matches");
+        assert_eq!(v(false, true, true), "bank text differs");
+        assert_eq!(v(true, false, true), "amount differs");
+        assert_eq!(v(true, true, false), "date differs");
+        assert_eq!(v(true, false, false), "amount and date differ");
+        assert_eq!(v(false, false, true), "bank text and amount differ");
+        assert_eq!(v(false, true, false), "bank text and date differ");
+        assert_eq!(v(false, false, false), "bank text, amount and date differ");
     }
 
     #[test]
@@ -928,7 +1451,7 @@ mod tests {
         let e = existing("FREQ=MONTHLY;BYMONTHDAY=3;UNTIL=20271231\nEXDATE:20270203");
         let mut f = ScheduleForm::new(&accounts(), Some(&e), None, "2026-12-14");
         assert_eq!(f.cadence(), Cadence::Monthly);
-        assert_eq!(f.get("amount"), "-15.9900");
+        assert_eq!(f.get("amount"), "-15.99");
         let (m, path, b) = f.request(&accounts());
         assert_eq!((m, path.as_str()), ("PATCH", "/schedules/s1"));
         assert!(b.get("rrule").is_none());
@@ -986,7 +1509,7 @@ mod tests {
         f.set("amount", "-95.00");
         f.open_lines();
         assert_eq!(f.lines.lines.len(), 2);
-        assert!(!f.can_save());
+        assert_eq!(f.problems(), vec!["Finish the split to save."]);
         f.lines.lines[0] = LineDraft {
             category: "expenses.power".into(),
             amount: "-60.10".into(),

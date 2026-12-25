@@ -12,11 +12,15 @@
 //!   Home and End move, Enter opens, Esc goes back to the field, `/` too; `a`/`c` ask the agent
 //!   about the focused result.
 
+mod actions;
+mod filters;
+mod host;
+use super::split_card::SplitCards;
 use crate::agent::store;
 use crate::appearance::{Appearance, hsla, tokens};
 use crate::commands::{
-    CommandId, Dismiss, LIST, OpenItem, SelectFirst, SelectLast, SelectNext, SelectPageDown,
-    SelectPageUp, SelectPrev,
+    CommandId, CopyRows, Dismiss, EditItem, ExtendNext, ExtendPrev, LIST, OpenItem, OpenMenu,
+    SelectAll, SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev,
 };
 use crate::live::{self, LiveEvent, glow::Glows};
 use crate::nav::Route;
@@ -24,7 +28,9 @@ use crate::pages::Page;
 use crate::pages::account::{backend, send};
 use crate::pages::bills::widgets::{error, note, status, tag, text_input};
 use crate::pages::register_row::{self as row_draw, ROW_HEIGHT};
+use crate::pages::selection_total::{Press, SelectionTotal};
 use crate::register::Backend;
+use crate::register::order::{Order, SortBy};
 use crate::register::rows::{Names, RowView};
 use crate::register::window::{PAGE, Paged, page_bounds, showing};
 use crate::register::wire::{Named, Tx, TxPage, list};
@@ -39,6 +45,7 @@ use gpui::{
     UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use gpui_component::Disableable as _;
+use gpui_component::Selectable as _;
 use gpui_component::input::{InputEvent, InputState};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -58,6 +65,24 @@ const CATEGORY_MIN: f32 = 80.0;
 const ACCOUNT_MIN: f32 = 60.0;
 
 pub struct SearchPage {
+    actions: actions::Actions,
+    /// How many rows are selected and their total, in the selection bar.
+    total: Entity<SelectionTotal>,
+    /// Transactions: one hosted account page per account whose rows it acts on (finding T1):
+    /// the register's own menu, sheets, dialogs and writes, drawn over this list.
+    hosts: std::collections::HashMap<String, Entity<crate::pages::account::AccountPage>>,
+    /// Transactions: the category picker open in a row's category cell (its id).
+    picking: Option<(String, crate::pages::editor::CategoryPicker)>,
+    /// Transactions: the last action's result or error, said above the list.
+    said: Option<(bool, String)>,
+    reset_inputs: bool,
+    session_epoch: u64,
+    categories: Vec<Named>,
+    resume: Option<usize>,
+    /// The list's scroll to restore once its first page is read (Back, L80).
+    pending_scroll: Option<gpui::Point<gpui::Pixels>>,
+    controls: Option<filters::Controls>,
+    splits: SplitCards,
     state: Entity<AppState>,
     backend: Option<Backend>,
     input: Entity<InputState>,
@@ -71,6 +96,8 @@ pub struct SearchPage {
     /// The layout the column heads were drawn with this frame; the rows use it (L52).
     heads_compact: std::cell::Cell<bool>,
     paged: Paged,
+    /// The column the list is sorted by; it stays through a change of filters.
+    order: Order,
     selected: usize,
     visible: Range<usize>,
     accounts: Vec<Named>,
@@ -117,7 +144,7 @@ impl SearchPage {
                         if q != this.query {
                             this.run(q, cx);
                         }
-                        if !this.query.is_empty() {
+                        if this.controls.is_some() || !this.query.is_empty() {
                             window.focus(&this.focus, cx);
                             report::event(cx, "search_focus", serde_json::json!({"on": "results"}));
                         }
@@ -126,7 +153,25 @@ impl SearchPage {
                 },
             ),
         ];
+        let total = cx.new(|cx| SelectionTotal::new(false, cx));
+        cx.observe(&total, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&total, |this: &mut Self, _, _: &Press, cx| {
+            this.select_all(cx)
+        })
+        .detach();
         let mut this = SearchPage {
+            controls: None,
+            categories: Vec::new(),
+            actions: Default::default(),
+            total,
+            hosts: Default::default(),
+            picking: None,
+            said: None,
+            reset_inputs: false,
+            session_epoch: 0,
+            resume: None,
+            pending_scroll: None,
+            splits: SplitCards::quiet(),
             state,
             backend: None,
             input,
@@ -137,6 +182,7 @@ impl SearchPage {
             cols: Default::default(),
             heads_compact: Default::default(),
             paged: Paged::default(),
+            order: Order::default(),
             selected: 0,
             visible: 0..0,
             accounts: Vec::new(),
@@ -150,6 +196,25 @@ impl SearchPage {
             started: Instant::now(),
             _subscriptions: subs,
         };
+        crate::pages::spending::shared::on_session_change(&this.state, cx, |p| {
+            p.session_epoch += 1;
+            if let Some(c) = &mut p.controls {
+                c.review_sub = None;
+            }
+            p.backend = None;
+            p.actions = Default::default();
+            p.timer = None;
+            p.query.clear();
+            p.accounts.clear();
+            p.categories.clear();
+            p.names = Names::default();
+            p.live.clear();
+            p.paged.reset();
+            p.order = Order::default();
+            p.resume = None;
+            p.open_pending = false;
+            p.reset_inputs = true;
+        });
         this.query = query.trim().to_string();
         this.maybe_start(cx);
         this
@@ -158,7 +223,7 @@ impl SearchPage {
     // ---- reads ----------------------------------------------------------------------------------
 
     fn maybe_start(&mut self, cx: &mut Context<Self>) {
-        if self.backend.is_some() {
+        if self.reset_inputs || self.backend.is_some() {
             return;
         }
         let (synthetic, rows, api) = {
@@ -187,7 +252,12 @@ impl SearchPage {
         let Some(b) = self.backend.clone() else {
             return;
         };
-        send(b, "GET", path, None, cx, done);
+        let session = self.session_epoch;
+        send(b, "GET", path, None, cx, move |p, result, cx| {
+            if session == p.session_epoch {
+                done(p, result, cx)
+            }
+        });
     }
 
     /// The names of accounts and categories, by ledger path (the Account and Category columns).
@@ -206,6 +276,9 @@ impl SearchPage {
             move |this, r, cx| {
                 if let Ok(v) = r {
                     this.accounts = list(&v);
+                    if let Some(c) = &this.controls {
+                        c.set_accounts(&this.accounts, cx);
+                    }
                     this.rename(&categories.borrow(), cx);
                 }
             },
@@ -213,6 +286,10 @@ impl SearchPage {
     }
 
     fn rename(&mut self, categories: &[Named], cx: &mut Context<Self>) {
+        if let Some(c) = &mut self.controls {
+            c.set_categories(categories);
+        }
+        self.categories = categories.to_vec();
         self.names = Names::new(
             categories
                 .iter()
@@ -236,6 +313,14 @@ impl SearchPage {
 
     /// Search for `q` from the first page.
     fn run(&mut self, q: String, cx: &mut Context<Self>) {
+        if let Some(c) = &mut self.controls {
+            c.filters.set("q", &q);
+        }
+        self.resume = None;
+        self.actions = Default::default();
+        self.selection_changed(cx);
+        self.review_count(cx);
+        self.splits = SplitCards::quiet();
         self.query = q;
         self.paged.reset();
         self.live.clear();
@@ -245,33 +330,63 @@ impl SearchPage {
         self.visible = 0..0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.started = Instant::now();
-        if !self.query.is_empty() {
+        if self.controls.is_some() || !self.query.is_empty() {
             report::event(cx, "search", serde_json::json!({"q": self.query}));
             self.fetch_wanted(0..1, cx);
         }
         cx.notify();
     }
 
+    /// A column's header was pressed: the same rows in the order it gives, from the top. The
+    /// server sorts; the selection stays.
+    fn sort_by(&mut self, column: SortBy, cx: &mut Context<Self>) {
+        self.set_order(self.order.pressed(column), cx);
+    }
+
+    fn set_order(&mut self, order: Order, cx: &mut Context<Self>) {
+        self.order = order;
+        report::event(
+            cx,
+            "list_sorted",
+            serde_json::json!({"list": "search", "by": order.by.key(),
+                "ascending": order.ascending}),
+        );
+        self.resume = None;
+        self.pending_scroll = None;
+        self.open_pending = false;
+        self.splits = SplitCards::quiet();
+        self.picking = None;
+        self.paged
+            .reorder(self.actions.marked.iter().map(|(id, _)| id.as_str()));
+        self.live.clear();
+        self.selected = 0;
+        self.visible = 0..0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.started = Instant::now();
+        self.fetch_wanted(0..1, cx);
+        cx.notify();
+    }
+
     fn fetch_wanted(&mut self, visible: Range<usize>, cx: &mut Context<Self>) {
-        if self.query.is_empty() {
+        if self.controls.is_none() && self.query.is_empty() {
             return;
         }
         for page in self.paged.wanted(visible) {
             self.paged.start(page);
             let generation = self.paged.generation();
-            let path = search::path(&self.query, page * PAGE, PAGE);
+            let path = self.request_path(page);
             self.get(path, cx, move |this, r, cx| {
                 let r = r.map_err(|f| {
                     if let Some(net) = &f.net {
                         let net = net.clone();
                         this.state.update(cx, |s, cx| s.request_failed(&net, cx));
                     }
-                    f.words
+                    crate::pages::account::sentence(&f)
                 });
                 let r =
                     r.and_then(|v| serde_json::from_value::<TxPage>(v).map_err(|e| e.to_string()));
                 let ok = r.is_ok();
-                let first = this.paged.total().is_none();
+                let first = this.paged.is_waiting();
                 let keep = this.pages_in_view();
                 if this.paged.answer(generation, page, r, &keep).is_none() {
                     return;
@@ -290,6 +405,13 @@ impl SearchPage {
                     );
                     if ok {
                         this.subscribe_live(cx);
+                        if let Some(ix) = this.resume.take() {
+                            this.select(ix, cx);
+                        }
+                        // Back to this page: the list's scroll as it was left (L80).
+                        if let Some(offset) = this.pending_scroll.take() {
+                            this.scroll.0.borrow().base_handle.set_offset(offset);
+                        }
                     }
                 }
                 let visible = this.visible.clone();
@@ -328,7 +450,9 @@ impl SearchPage {
 
     /// Subscribe to the first page and the pages in view (as the register, L46).
     fn subscribe_live(&mut self, cx: &mut Context<Self>) {
-        if self.query.is_empty() || self.backend.as_ref().is_some_and(Backend::is_synthetic) {
+        if self.controls.is_none() && self.query.is_empty()
+            || self.backend.as_ref().is_some_and(Backend::is_synthetic)
+        {
             return;
         }
         let mut wanted: Vec<usize> = vec![0];
@@ -344,7 +468,7 @@ impl SearchPage {
             if self.live.iter().any(|(p, _)| *p == page) {
                 continue;
             }
-            let pairs = search::query(&self.query, page * PAGE, PAGE);
+            let pairs = self.params(page);
             let refs: Vec<(&str, &str)> = pairs
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -362,6 +486,17 @@ impl SearchPage {
                 body,
                 first,
             } => {
+                if let Some(c) = &mut self.controls
+                    && c.review_sub.as_ref().is_some_and(|sub| sub.id() == id)
+                {
+                    c.review_count = if *status == 200 {
+                        body["total"].as_u64()
+                    } else {
+                        None
+                    };
+                    cx.notify();
+                    return;
+                }
                 let Some(page) = self
                     .live
                     .iter()
@@ -384,6 +519,7 @@ impl SearchPage {
                 self.answered(page, answer, !first, cx);
             }
             LiveEvent::Changed(c) if !self.live.is_empty() => {
+                self.total.update(cx, |t, cx| t.again(cx));
                 self.glows.notice(c, Instant::now());
                 self.glow_timer = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor()
@@ -406,7 +542,7 @@ impl SearchPage {
         };
         let names = self.names.clone();
         let core = |t: &Tx| {
-            let t = search::prepare(t);
+            let t = self.prepare(t);
             t.row(&search::row_view(&t, &names, "USD").name)
         };
         let mut merge = live::glow::Merge {
@@ -420,6 +556,8 @@ impl SearchPage {
         }
         if change.is_noop() && !(glow && self.glows.has_pending_notices()) {
             if change.shifted {
+                self.selection_changed(cx);
+                self.total.update(cx, |t, cx| t.again(cx));
                 cx.notify();
             }
             return;
@@ -432,6 +570,11 @@ impl SearchPage {
             Vec::new()
         };
         self.selected = self.selected.min(self.paged.len().saturating_sub(1));
+        self.actions
+            .marked
+            .retain(|(id, _)| !change.left.contains(id));
+        self.selection_changed(cx);
+        self.total.update(cx, |t, cx| t.again(cx));
         report::event(
             cx,
             "search_live",
@@ -485,7 +628,7 @@ impl SearchPage {
             }
         }
         for page in pages {
-            let path = search::path(&self.query, page * PAGE, PAGE);
+            let path = self.request_path(page);
             self.get(path, cx, move |this, r, cx| {
                 if let Some(answer) = r
                     .ok()
@@ -507,6 +650,7 @@ impl SearchPage {
             return;
         }
         self.open_pending = false;
+        self.splits.moved();
         self.selected = ix.min(n - 1);
         self.scroll
             .scroll_to_item(self.selected, ScrollStrategy::Nearest);
@@ -561,24 +705,44 @@ impl SearchPage {
             .unwrap_or_else(|| "USD".into())
     }
 
+    fn prepare(&self, t: &Tx) -> Tx {
+        match &self.controls {
+            Some(c) => c.filters.prepare(t),
+            None => search::prepare(t),
+        }
+    }
     /// The row at `ix` as shown: its amount seen from its account, and what it shows.
     fn shown(&self, ix: usize, cx: &App) -> Option<(Tx, RowView)> {
-        let t = search::prepare(self.paged.get(ix)?);
+        Some(self.shown_row(self.paged.get(ix)?, cx))
+    }
+
+    fn shown_row(&self, row: &Tx, cx: &App) -> (Tx, RowView) {
+        let t = self.prepare(row);
         let v = search::row_view(&t, &self.names, &self.currency_of(&t, cx));
-        Some((t, v))
+        (t, v)
     }
 
     fn row_anchor(&self, ix: usize, cx: &App) -> Option<Anchor> {
-        let (t, v) = self.shown(ix, cx)?;
+        self.anchor_of(self.paged.get(ix)?, Some(ix), cx)
+    }
+
+    /// `row` as the agent hears of it; `ix` is where it is in the list, when that is known.
+    fn anchor_of(&self, row: &Tx, ix: Option<usize>, cx: &App) -> Option<Anchor> {
+        let (t, v) = self.shown_row(row, cx);
         let account = self.account_of(&t, cx);
         let core = t.row(&v.name);
         let mut a = Anchor::transaction(&core, account.as_ref().map(|(id, _, _)| id.as_str()));
         a.label = core.anchor_label_in(&self.currency_of(&t, cx));
         if let crate::agent::api::ApiAnchor::Transaction { filters, label, .. } = &mut a.api {
-            *filters = Some(search::agent_filters(
-                &self.query,
-                Paged::page_of(ix) * PAGE,
-            ));
+            let mut shown = match &self.controls {
+                Some(c) => c.filters.agent(),
+                None => {
+                    let page = ix.map_or(0, Paged::page_of);
+                    search::agent_filters(&self.query, page * PAGE)
+                }
+            };
+            self.order.describe(&mut shown);
+            *filters = Some(shown);
             *label = Some(a.label.clone());
         }
         Some(a)
@@ -619,10 +783,31 @@ impl SearchPage {
         report::event(cx, "search_focus", serde_json::json!({"on": "field"}));
     }
 
+    fn keyboard_split(&self, window: &Window, cx: &App) -> Option<String> {
+        if !self.results_focused(window, cx) {
+            return None;
+        }
+        let (t, v) = self.shown(self.selected, cx)?;
+        if matches!(
+            v.cell,
+            crate::register::rows::Cell::Split { card: Some(_), .. }
+        ) {
+            return Some(t.id);
+        }
+        // Else its first recommendation's preview, as in the register.
+        let offers = self.hosted_view(self.selected, cx)?;
+        let kind = offers.recommended.first()?.kind.key();
+        Some(format!("{}#{kind}", t.id))
+    }
+
     fn compact(&self) -> bool {
         let w = self.scroll.0.borrow().base_handle.bounds().size.width;
         // The register's threshold (L47), or the width the columns need in a wide font (L52).
-        let needed = px(24.0 + 4.0 * 8.0 + row_draw::PAYEE_MIN + 220.0 + ACCOUNT_WIDTH)
+        let needed = px(24.0
+            + 4.0 * 8.0
+            + row_draw::PAYEE_MIN
+            + row_draw::category_width(false)
+            + ACCOUNT_WIDTH)
             + self.cols.date
             + self.cols.amount;
         w > px(0.0) && w < needed.max(px(820.0))
@@ -635,6 +820,8 @@ impl SearchPage {
         ix: usize,
         now: Instant,
         agent: &SharedString,
+        keyboard: Option<&str>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = tokens(cx);
@@ -650,6 +837,10 @@ impl SearchPage {
         let previous = glow.map(|(g, _)| g.previous.clone()).unwrap_or_default();
         let by_agent = glow.is_some_and(|(g, _)| g.by_agent);
         let mut label = search::spoken(&tx, &v, &self.names);
+        let marked = self.actions.has(&tx.id);
+        if marked {
+            label.push_str(", selected for group actions");
+        }
         if let Some((g, _)) = glow {
             label.push_str(", just changed");
             if g.by_agent {
@@ -665,21 +856,69 @@ impl SearchPage {
             .as_deref()
             .map(|p| self.names.name(p))
             .unwrap_or_default();
-        let category = v.category_words(&self.names);
+        let (category, split) = match &v.cell {
+            crate::register::rows::Cell::Split {
+                label,
+                card: Some(card),
+                ..
+            } => (label.clone(), Some(card)),
+            _ => (v.category_words(&self.names), None),
+        };
         let probe = row_draw::probe_for("search", ix, cx);
         let tip = SharedString::from(category.clone());
+        let category = if marked {
+            format!("✓ {category}")
+        } else {
+            category
+        };
         base.aria_label(label)
             .debug_selector(move || format!("search-result-{ix}"))
             .cursor_pointer()
-            .when(selected, |d| d.bg(hsla(t.selected_row)))
+            .when(selected || marked, |d| d.bg(hsla(t.selected_row)))
             .when_some(row_draw::tint(glow, cx), |d, c| d.bg(c))
             .when(v.dimmed, |d| d.opacity(0.6))
             .hover(move |s| s.bg(hsla(t.selected_row)))
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
+                if this.controls.is_some() {
+                    // The desktop's selection (§17.4): Shift-click a range, Ctrl-click one row
+                    // more or less; a double click opens the row's menu, as the register's.
+                    if e.modifiers().shift {
+                        this.extend(ix, cx);
+                    } else if e.modifiers().control {
+                        this.select(ix, cx);
+                        this.toggle_mark(cx);
+                    } else {
+                        this.select(ix, cx);
+                        if e.click_count() >= 2 {
+                            this.open_menu(ix, None, window, cx);
+                        }
+                    }
+                    return;
+                }
                 this.select(ix, cx);
-                this.open_selected(window, cx);
+                if e.modifiers().shift {
+                    this.toggle_mark(cx);
+                } else {
+                    this.open_selected(window, cx);
+                }
             }))
+            // A right-click opens the row's menu at the pointer (Transactions).
+            .when(self.controls.is_some(), |d| {
+                d.on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.open_menu(
+                            ix,
+                            Some(crate::kit::menu::At::Pointer(e.position)),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
+            })
             .on_a11y_action(AccessibleAction::Focus, {
                 let this = cx.entity().downgrade();
                 move |_, window, cx| {
@@ -697,7 +936,7 @@ impl SearchPage {
                     this.update(cx, |this, cx| {
                         window.focus(&this.focus, cx);
                         this.select(ix, cx);
-                        this.open_selected(window, cx);
+                        this.activate(window, cx);
                     })
                     .ok();
                 }
@@ -710,34 +949,72 @@ impl SearchPage {
                 cx,
             ))
             .child(row_draw::payee_cell(
-                ix, &tx.id, &v, &previous, by_agent, agent, probe, false, cx,
+                ix,
+                &tx.id,
+                &v,
+                &previous,
+                by_agent,
+                agent,
+                probe,
+                None,
+                &[],
+                window,
+                cx,
             ))
-            .child(
-                div()
-                    .id(("result-category", ix))
-                    .w(px(if compact { 150.0 } else { 220.0 }))
-                    .min_w(px(CATEGORY_MIN))
-                    .flex_shrink(1.0)
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    // A long category ends in an ellipsis; the tooltip shows it whole (#49).
-                    .tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
-                    })
-                    .child(
+            .map(|d| {
+                if self.controls.is_some() {
+                    d.child(self.category_cell(ix, &tx, &v, compact, probe, window, cx))
+                } else {
+                    d.child(
                         div()
+                            .id(("result-category", ix))
+                            .w(px(row_draw::category_width(compact)))
+                            .min_w(px(CATEGORY_MIN))
+                            .flex_shrink(1.0)
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap_1()
                             .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(hsla(t.text_secondary))
-                            .child(category),
+                            .overflow_hidden()
+                            // A long category ends in an ellipsis; the tooltip shows it whole (#49).
+                            .when(split.is_none(), |d| {
+                                d.tooltip(move |w, cx| {
+                                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                                })
+                            })
+                            .when_some(split, |d, card| {
+                                let get: fn(&mut Self) -> &mut SplitCards = |p| &mut p.splits;
+                                let overlay = self.splits.overlay(
+                                    &tx.id,
+                                    keyboard,
+                                    card,
+                                    &self.currency_of(&tx, cx),
+                                    get,
+                                    cx,
+                                );
+                                self.splits
+                                    .trigger(
+                                        &tx.id,
+                                        d,
+                                        selected || self.splits.hovering(&tx.id),
+                                        get,
+                                        cx,
+                                    )
+                                    .children(overlay)
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(hsla(t.text_secondary))
+                                    .child(category),
+                            )
+                            .children(row_draw::probe_el(probe, "category", None)),
                     )
-                    .children(row_draw::probe_el(probe, "category", None)),
-            )
+                }
+            })
             .child(row_draw::amount_cell(
                 &v,
                 &previous,
@@ -756,10 +1033,58 @@ impl SearchPage {
                     .text_sm()
                     .overflow_hidden()
                     // The text itself ends in the ellipsis (a flex container's own truncation
-                    // would cut the start of a right-aligned name).
-                    .child(div().min_w_0().truncate().child(account))
+                    // would cut the start of a right-aligned name). On Transactions it is a link
+                    // to the account's register at this row, as the web's.
+                    .map(|d| {
+                        if self.controls.is_some() {
+                            let id = tx.id.clone();
+                            d.child(
+                                div().min_w_0().truncate().child(tag(
+                                    format!("result-{ix}-account"),
+                                    crate::kit::controls::link(
+                                        format!("result-{ix}-account"),
+                                        account.clone(),
+                                    )
+                                    .tooltip(format!("Open {account}'s register at this row"))
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(ix) = this.paged.position(&id) {
+                                                this.select(ix, cx);
+                                            }
+                                            this.open_selected(window, cx);
+                                        },
+                                    )),
+                                )),
+                            )
+                        } else {
+                            d.child(div().min_w_0().truncate().child(account.clone()))
+                        }
+                    })
                     .children(row_draw::probe_el(probe, "account", None)),
             )
+            // The row's actions: one ⋯ at its end (§17.4), the register's menu.
+            .when(self.controls.is_some(), |d| {
+                d.child(
+                    div().w(px(32.)).flex_shrink_0().child(tag(
+                        format!("result-{ix}-more"),
+                        crate::kit::controls::button(
+                            format!("result-{ix}-more"),
+                            "⋯",
+                            crate::kit::controls::Kind::Quiet,
+                        )
+                        .accessibility_label(format!("More actions for {}", v.name))
+                        .tooltip("More actions (Enter)")
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                window.focus(&this.focus, cx);
+                                this.open_menu(ix, None, window, cx);
+                            },
+                        )),
+                    )),
+                )
+            })
             .children(row_draw::row_probe(probe, &tx.id))
             .into_any_element()
     }
@@ -768,6 +1093,16 @@ impl SearchPage {
         let t = tokens(cx);
         let compact = self.compact();
         self.heads_compact.set(compact);
+        let head = |column| {
+            row_draw::column_head(
+                "results",
+                column,
+                self.order,
+                self.paged.sorts(),
+                cx,
+                Self::sort_by,
+            )
+        };
         div()
             .flex()
             .h(px(28.0))
@@ -778,14 +1113,24 @@ impl SearchPage {
             .bg(hsla(t.raised))
             .text_color(hsla(t.text_secondary))
             .text_sm()
-            .child(div().w(self.cols.date).flex_shrink_0().child("Date"))
-            .child(div().flex_1().min_w(px(row_draw::PAYEE_MIN)).child("Payee"))
             .child(
                 div()
-                    .w(px(if compact { 150.0 } else { 220.0 }))
+                    .w(self.cols.date)
+                    .flex_shrink_0()
+                    .child(head(SortBy::Date)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(row_draw::PAYEE_MIN))
+                    .child(head(SortBy::Payee)),
+            )
+            .child(
+                div()
+                    .w(px(row_draw::category_width(compact)))
                     .min_w(px(CATEGORY_MIN))
                     .flex_shrink(1.0)
-                    .child("Category"),
+                    .child(head(SortBy::Category)),
             )
             .child(
                 div()
@@ -793,7 +1138,7 @@ impl SearchPage {
                     .flex_shrink_0()
                     .flex()
                     .justify_end()
-                    .child("Amount"),
+                    .child(head(SortBy::Amount)),
             )
             .child(
                 div()
@@ -804,6 +1149,9 @@ impl SearchPage {
                     .justify_end()
                     .child("Account"),
             )
+            .when(self.controls.is_some(), |d| {
+                d.child(div().w(px(32.)).flex_shrink_0())
+            })
     }
 
     fn results(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -813,9 +1161,10 @@ impl SearchPage {
         let focused = self.focus.contains_focused(window, cx);
         let now = Instant::now();
         let agent = agent_panel::agent_name(cx);
-        let body: AnyElement = if self.query.is_empty() {
+        let failed = self.paged.is_waiting() && self.paged.failure().is_some();
+        let body: AnyElement = if self.controls.is_none() && self.query.is_empty() {
             note(search::PROMPT, cx).p_3().into_any_element()
-        } else if self.paged.total().is_none() {
+        } else if self.paged.total().is_none() || failed {
             match self.paged.failure() {
                 Some(e) => error("search-failed", format!("The search did not load: {e}"), cx),
                 None => note("Searching…", cx).p_3().into_any_element(),
@@ -853,25 +1202,36 @@ impl SearchPage {
                         cx.on_next_frame(window, |_, _, cx| cx.notify());
                     }
                     this.rows_shown(range.clone(), cx);
-                    range.map(|ix| this.row(ix, now, &agent, cx)).collect()
+                    let keyboard = this.keyboard_split(window, cx);
+                    this.splits.sync(keyboard.as_deref(), "search", cx);
+                    range
+                        .map(|ix| this.row(ix, now, &agent, keyboard.as_deref(), window, cx))
+                        .collect()
                 }),
             )
             .track_scroll(&self.scroll)
             .flex_1()
             .into_any_element()
         };
-        let label = if self.query.is_empty() {
+        let label = if self.controls.is_none() && self.query.is_empty() {
             "Results".to_string()
         } else {
             format!("Results for {}, {n} transactions", self.query)
         };
         div()
             .id("search-results")
+            .rounded_lg()
             .debug_selector(|| "search-results".to_string())
             .role(Role::ListBox)
             .aria_label(label)
             .track_focus(&self.focus)
             .key_context(LIST)
+            .on_key_down(cx.listener(|p, e: &gpui::KeyDownEvent, _, cx| {
+                if e.keystroke.key == "space" && e.keystroke.modifiers == gpui::Modifiers::none() {
+                    p.toggle_mark(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &SelectNext, _, cx| this.select(this.selected + 1, cx)),
             )
@@ -886,8 +1246,47 @@ impl SearchPage {
             }))
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.select(0, cx)))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.select(usize::MAX, cx)))
-            .on_action(cx.listener(|this, _: &OpenItem, window, cx| this.open_selected(window, cx)))
-            .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.focus_field(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenItem, window, cx| {
+                // Transactions: Enter opens the row's menu, as the register's (L47).
+                if this.controls.is_some() {
+                    this.open_menu(this.selected, None, window, cx)
+                } else {
+                    this.activate(window, cx)
+                }
+            }))
+            .when(self.controls.is_some(), |d| {
+                d.on_action(cx.listener(|this, _: &OpenMenu, window, cx| {
+                    this.open_menu(this.selected, None, window, cx)
+                }))
+                .on_action(
+                    cx.listener(|this, _: &ExtendNext, _, cx| this.extend(this.selected + 1, cx)),
+                )
+                .on_action(cx.listener(|this, _: &ExtendPrev, _, cx| {
+                    this.extend(this.selected.saturating_sub(1), cx)
+                }))
+                .on_action(
+                    cx.listener(|this, _: &EditItem, window, cx| this.edit_focused(window, cx)),
+                )
+            })
+            .on_action(cx.listener(|this, _: &CopyRows, _, cx| this.copy_rows(cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                let kb = this.keyboard_split(window, cx);
+                let hosts: Vec<_> = this.hosts.values().cloned().collect();
+                if hosts
+                    .into_iter()
+                    .any(|h| h.update(cx, |h, cx| h.host_dismiss(window, cx)))
+                {
+                    cx.notify()
+                } else if this.picking.take().is_some() {
+                    window.focus(&this.focus, cx);
+                    cx.notify()
+                } else if this.splits.dismiss(kb.as_deref()) {
+                    cx.notify()
+                } else {
+                    this.focus_field(window, cx)
+                }
+            }))
             .flex_1()
             .min_h(px(160.0))
             .overflow_hidden()
@@ -962,6 +1361,30 @@ impl SearchPage {
         )
     }
 
+    /// What the selection bar says of the selection.
+    pub fn selection_words(&self, cx: &App) -> String {
+        self.total.read(cx).words()
+    }
+
+    /// How many rows are in the selection.
+    pub fn selection_len(&self) -> usize {
+        self.actions.marked.len()
+    }
+
+    /// What Transactions lists, and its order while it is the usual one.
+    pub fn scope_words(&self) -> &'static str {
+        if self.order.is_usual() {
+            "Every account, newest first."
+        } else {
+            "Every account."
+        }
+    }
+
+    /// The order the list is read in.
+    pub fn order(&self) -> Order {
+        self.order
+    }
+
     /// The held result at `ix`, as read.
     pub fn result(&self, ix: usize) -> Option<Tx> {
         self.paged.get(ix).cloned()
@@ -987,7 +1410,7 @@ impl SearchPage {
 impl Focusable for SearchPage {
     /// The field when nothing is searched yet, else the results.
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if self.query.is_empty() {
+        if self.controls.is_none() && self.query.is_empty() {
             self.input.read(cx).focus_handle(cx)
         } else {
             self.focus.clone()
@@ -995,15 +1418,84 @@ impl Focusable for SearchPage {
     }
 }
 
+/// Search's and Transactions' view as the person left it, for Back and Forward (L80): the
+/// focused row, the scroll, the selection and the order. The route carries the query and the
+/// filters.
+pub struct SearchView {
+    selected: usize,
+    scroll: gpui::Point<gpui::Pixels>,
+    marked: Vec<(String, String)>,
+    all: Option<Vec<String>>,
+    order: Order,
+}
+
 impl Page for SearchPage {
+    fn draws_header(&self) -> bool {
+        true
+    }
+
+    fn save_view(&self, _window: &Window, _cx: &App) -> Option<crate::pages::ViewState> {
+        Some(crate::pages::ViewState::new(SearchView {
+            selected: self.selected,
+            scroll: self.scroll.0.borrow().base_handle.offset(),
+            marked: self.actions.marked.clone(),
+            all: self.actions.all.clone(),
+            order: self.order,
+        }))
+    }
+
+    fn restore_view(
+        &mut self,
+        view: crate::pages::ViewState,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = view.take::<SearchView>() else {
+            return;
+        };
+        if self.order != v.order {
+            self.set_order(v.order, cx);
+        }
+        if !self.paged.is_waiting() {
+            self.select(v.selected, cx);
+            self.scroll.0.borrow().base_handle.set_offset(v.scroll);
+        } else {
+            self.resume = Some(v.selected);
+            self.pending_scroll = Some(v.scroll);
+        }
+        self.actions.marked = v.marked;
+        self.actions.all = v.all;
+        self.selection_changed(cx);
+        cx.notify();
+    }
+
     fn route(&self) -> Route {
+        if let Some(c) = &self.controls {
+            let mut query = c.filters.clone();
+            if self.selected > 0 {
+                query.set("offset", &self.selected.to_string());
+            }
+            // The order goes with the filters (read back in `transactions`).
+            query.0.extend(self.order.pairs());
+            return Route::Transactions {
+                query: query.encode(),
+            };
+        }
         Route::Search {
             query: self.query.clone(),
         }
     }
 
     fn commands(&self) -> &'static [CommandId] {
-        &[CommandId::Search]
+        if self.controls.is_some() {
+            &[CommandId::Search, CommandId::AddItem]
+        } else {
+            &[CommandId::Search]
+        }
+    }
+
+    fn add_label(&self) -> Option<&'static str> {
+        self.controls.is_some().then_some("Add transaction")
     }
 
     fn hints(&self) -> &'static [CommandId] {
@@ -1021,6 +1513,10 @@ impl Page for SearchPage {
                 self.focus_field(window, cx);
                 true
             }
+            CommandId::AddItem if self.controls.is_some() => {
+                self.add_transaction(window, cx);
+                true
+            }
             _ => false,
         }
     }
@@ -1030,6 +1526,18 @@ impl Page for SearchPage {
             return None;
         }
         self.row_anchor(self.selected, cx)
+    }
+
+    fn anchors(&self, w: &Window, cx: &App) -> Vec<Anchor> {
+        if self.actions.marked.is_empty() || !self.focus.contains_focused(w, cx) {
+            return self.anchor(w, cx).into_iter().collect();
+        }
+        self.actions
+            .marked
+            .iter()
+            .filter_map(|(id, _)| self.anchor_of(self.paged.row(id)?, self.paged.position(id), cx))
+            .take(crate::agent::api::MAX_ANCHORS)
+            .collect()
     }
 
     fn reveal(
@@ -1065,6 +1573,7 @@ impl Page for SearchPage {
             .map(|(_, id)| id.clone())
             .collect();
         if !ids.is_empty() {
+            self.total.update(cx, |t, cx| t.again(cx));
             self.reread(&ids, agent.is_some(), cx);
         }
     }
@@ -1080,62 +1589,120 @@ impl Render for SearchPage {
         }
         // The agent's pins show on rows: redraw when they change.
         let _ = store::global(cx);
-        let title = Route::Search {
-            query: String::new(),
+        if self.reset_inputs {
+            self.reset_inputs = false;
+            self.input.update(cx, |s, cx| s.set_value("", window, cx));
+            if self.controls.is_some() {
+                self.controls = Some(filters::Controls::new(Default::default(), window, cx));
+            }
+            self.maybe_start(cx);
         }
-        .title();
+        let batch = self.dialog_view(cx);
+        let help = if self.controls.is_some() {
+            "Enter, a double click or ⋯ opens a row's actions. Shift-click or Shift+J selects rows."
+        } else {
+            "Enter or a click opens a transaction. Shift-click selects multiple rows."
+        };
+        let title = self.route().title();
+        self.ready_hosts(window, cx);
+        let controls = self.controls_view(window, cx);
         if self.open_pending && self.paged.get(self.selected).is_some() {
             self.open_selected(window, cx);
         }
         let results = self.results(window, cx);
         let footer = self.footer(cx);
+        // The page header (§17.4): the title, the web's line, the main action.
+        let mut header =
+            crate::kit::page_header::PageHeader::new(title.clone()).fact(self.scope_words());
+        if self.controls.is_some() {
+            header = header.action(tag(
+                "transactions-add",
+                crate::kit::controls::command(
+                    "transactions-add",
+                    "Add transaction",
+                    CommandId::AddItem,
+                    crate::kit::controls::Kind::Main,
+                )
+                .on_click(cx.listener(|p, _, w, cx| p.add_transaction(w, cx))),
+            ));
+        }
+        let said = self.said.clone().map(|(failed, words)| {
+            let n = if failed {
+                crate::kit::notice::Notice::error("transactions-said", words)
+            } else {
+                crate::kit::notice::Notice::success("transactions-said", words)
+            };
+            let this = cx.entity().downgrade();
+            n.dismissible(move |_, cx| {
+                this.update(cx, |p, cx| {
+                    p.said = None;
+                    cx.notify()
+                })
+                .ok();
+            })
+        });
         div()
             .id("page")
             .role(Role::Main)
             .aria_label(title.clone())
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .gap_3()
             .p_4()
-            .child(
-                ui::heading("page-title", 1, title)
-                    .text_xl()
-                    .font_weight(gpui::FontWeight::BOLD),
-            )
+            .child(header)
             .child(
                 div()
-                    .id("search-field")
-                    .role(Role::Search)
                     .flex()
-                    .items_center()
-                    .gap_1()
-                    .max_w(px(560.0))
-                    .child(div().flex_1().min_w_0().child(text_input(
-                        "search-input",
-                        "Search transactions in every account",
-                        &self.input,
-                    )))
-                    .child(tag(
-                        "search-help",
-                        ui::button("search-help", "?")
-                            .accessibility_label("Search syntax")
-                            .toggled(self.help_open)
-                            .tooltip("Search syntax")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.help_open = !this.help_open;
-                                cx.notify();
-                            })),
-                    )),
+                    .flex_col()
+                    .gap_2()
+                    .when(self.controls.is_some(), |_| ui::surface(cx))
+                    .child(
+                        div()
+                            .id("search-field")
+                            .role(Role::Search)
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .w_full()
+                            .flex_shrink_0()
+                            .child(div().flex_1().min_w_0().child(text_input(
+                                "search-input",
+                                "Search transactions in every account",
+                                &self.input,
+                            )))
+                            .child(tag(
+                                "search-help",
+                                ui::button("search-help", "?")
+                                    .accessibility_label("Search syntax")
+                                    .selected(self.help_open)
+                                    .toggled(self.help_open)
+                                    .tooltip("Search syntax")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.help_open = !this.help_open;
+                                        cx.notify();
+                                    })),
+                            )),
+                    )
+                    .children(controls),
             )
             .when(self.help_open, |d| d.child(row_draw::search_help(cx)))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(hsla(t.text_secondary))
-                    .child("Every account, newest first. Enter or a click opens the transaction in its account."),
-            )
+            .when(self.controls.is_none() || self.help_open, |d| {
+                d.child(
+                    div()
+                        .text_sm()
+                        .text_color(hsla(t.text_secondary))
+                        .child(help),
+                )
+            })
+            .children(said)
+            .children(self.offer_fields(window, cx))
+            .children(self.action_bar(cx))
             .child(results)
             .children(footer)
+            .children(batch)
+            .children(self.host_layers())
+            .into_any_element()
     }
 }

@@ -245,6 +245,36 @@ fn registry_resubscribes_with_the_last_etag() {
     assert!(notes.is_empty());
 }
 
+/// A page kept for Back or Forward: its reads stop on the socket and over REST, and ask with
+/// their last ETag when it is shown again.
+#[test]
+fn a_hidden_pages_reads_wait_and_catch_up() {
+    let mut r = Registry::default();
+    r.subscribe("overview-1", "/budgets", Default::default());
+    r.subscribe("register-2", "/transactions", Default::default());
+    r.apply(&answer("snapshot", "overview-1", "e1"));
+    let frame = r.pause("overview-1").expect("the socket stops reading it");
+    assert!(frame.contains("unsubscribe"), "{frame}");
+    assert!(r.pause("overview-1").is_none(), "only once");
+    // Neither a reconnect, nor polling, nor the server's refetch reads it meanwhile.
+    assert_eq!(r.resubscribe_all().len(), 1);
+    assert_eq!(r.to_poll(false).len(), 1);
+    let refetch = ServerFrame::Refetch {
+        ids: vec!["overview-1".into()],
+    };
+    assert!(r.apply(&refetch).1.is_empty());
+    // Shown again: the same read, with the ETag it had; what changed meanwhile is a change.
+    let again = r
+        .subscribe("overview-1", "/budgets", Default::default())
+        .expect("read again");
+    assert!(again.contains(r#""etag":"e1""#), "{again}");
+    let (notes, _) = r.apply(&answer("snapshot", "overview-1", "e2"));
+    assert!(matches!(&notes[..], [Note::Answer { first: false, .. }]));
+    // Dropped while hidden: the server already let go of it.
+    r.pause("overview-1");
+    assert!(r.unsubscribe("overview-1").is_none());
+}
+
 #[test]
 fn refused_reads_move_to_rest_and_are_polled() {
     let mut r = Registry::default();

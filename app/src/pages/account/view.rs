@@ -1,28 +1,36 @@
 //! Drawing the account page (see `mod.rs` for what it does).
 
-use super::{AccountPage, Menu, MenuItem, REGISTER_CHROME, ROW_HEIGHT, Sheet, Sync};
+use super::{AccountPage, Part, Pay, REGISTER_CHROME, ROW_HEIGHT, Sheet, Sync};
 use crate::appearance::{Appearance, hsla, tokens};
 use crate::charts::words as chart_words;
 use crate::commands::{
-    Dismiss, EditItem, ExtendNext, ExtendPrev, LIST, OpenItem, SelectFirst, SelectLast, SelectNext,
-    SelectPageDown, SelectPageUp, SelectPrev, Send,
+    CopyRows, Dismiss, EditItem, ExtendNext, ExtendPrev, LIST, OpenItem, OpenMenu, SelectAll,
+    SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev,
 };
+use crate::kit::controls;
+use crate::kit::field::{Field, segmented};
+use crate::kit::notice::Notice;
+use crate::kit::page_header::PageHeader;
+use crate::kit::sheet::Sheet as SideSheet;
 use crate::nav::Route;
 use crate::pages::bills::widgets::{badge, error, note, status, tag, text_input};
 use crate::pages::register_row as row_draw;
 use crate::pages::split_card::SplitCards;
 use crate::register::forms::{AddDraft, DIRECTIONS};
+use crate::register::order::SortBy;
 use crate::register::rows::{Action, Cell, Decision, RecKind};
 use crate::register::views::{Shown, View};
 use crate::register::window::{Paged, page_bounds, showing};
 use crate::register::words::{self, Pill};
 use crate::shell::agent_panel;
 use crate::ui::{self, PressExt as _};
+use gpui::Focusable as _;
 use gpui::{
     AccessibleAction, AnyElement, Context, Div, IntoElement, Render, Role, SharedString, Stateful,
-    Window, anchored, deferred, div, point, prelude::*, px, uniform_list,
+    Window, div, prelude::*, px, uniform_list,
 };
 use gpui_component::Disableable as _;
+use gpui_component::Selectable as _;
 use gpui_component::button::ButtonVariants as _;
 use gpui_component::scroll::Scrollbar;
 use std::time::Instant;
@@ -30,7 +38,17 @@ use std::time::Instant;
 impl AccountPage {
     // ---- header --------------------------------------------------------------------------------
 
-    fn header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The page header (`kit::page_header`, §17.4): Back and Forward, Accounts › the name with
+    /// its type icon, favorite star and badges, the labelled facts and Sync now, then the balance, Account
+    /// options and the page's main action, Add transaction. The sync result and a failed read
+    /// show under it.
+    fn header(
+        &self,
+        window: &Window,
+        options_button: Option<AnyElement>,
+        star: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = tokens(cx);
         let name = self.name();
         let detail = self.detail.as_ref();
@@ -45,22 +63,8 @@ impl AccountPage {
         let fields = detail
             .map(|d| words::fields(d, last, crate::agent::time::now()))
             .unwrap_or_default();
-        let type_icon = detail.map(|d| {
-            let name = words::type_name(d);
-            let icon = crate::accounts::icon_for(
-                &d.account_type,
-                d.asset.as_ref().and_then(|a| a.kind.as_deref()),
-            );
-            ui::hinted("account-type", &self.type_focus, name.clone(), window, cx)
-                .role(Role::Image)
-                .aria_label(name)
-                .p(px(2.0))
-                .text_color(hsla(t.text_secondary))
-                .child(gpui_component::Icon::new(
-                    crate::pages::accounts::icon_name(icon),
-                ))
-        });
         let band = detail.and_then(words::summary).is_some();
+        let comparison_note = detail.filter(|_| !band).and_then(words::comparison_note);
         let balance = (!band)
             .then(|| {
                 detail
@@ -69,154 +73,165 @@ impl AccountPage {
                     .map(|a| a.display_in(&self.currency()))
             })
             .flatten();
+        let method_line = detail.and_then(words::balance_method_line);
         let running = self.sync == Sync::Running;
-        let chart_shown = self.chart_shown();
+        let can_add = detail.is_some_and(|d| d.can_add());
+        let mut header = PageHeader::new(name.clone()).crumb("Accounts", Route::Accounts);
+        if let Some(d) = detail {
+            let type_name = words::type_name(d);
+            let icon = crate::accounts::icon_for(
+                &d.account_type,
+                d.asset.as_ref().and_then(|a| a.kind.as_deref()),
+            );
+            header = header.icon(
+                ui::hinted(
+                    "account-type",
+                    &self.type_focus,
+                    type_name.clone(),
+                    window,
+                    cx,
+                )
+                .role(Role::Image)
+                .aria_label(type_name)
+                .p(px(2.0))
+                .text_color(hsla(t.text_secondary))
+                .child(gpui_component::Icon::new(
+                    crate::pages::accounts::icon_name(icon),
+                )),
+            );
+            if let Some(star) = star {
+                header = header.badge(star);
+            }
+            if d.hidden_at.is_some() {
+                header = header.badge(badge("hidden", t.text_secondary, cx));
+            }
+            if d.closed_at.is_some() {
+                header = header.badge(badge("closed", t.warning, cx));
+            }
+            // A brokerage account's kind and tax type, first in the facts line (the web's two
+            // badges under the name).
+            let pills = words::pills(d);
+            if !pills.is_empty() {
+                header = header.fact_el(
+                    div().id("account-pills").flex().gap_1().children(
+                        pills
+                            .into_iter()
+                            .map(|p| controls::state_pill(p, controls::Tone::Neutral, cx)),
+                    ),
+                );
+            }
+        }
+        // The facts, one line: "Entered by hand", "Synced through SimpleFIN · Last synced …".
+        for (i, (label, value)) in fields.into_iter().enumerate() {
+            header = header.fact_el(field(i, label, value, cx));
+        }
+        if let Some(message) = comparison_note {
+            header = header.fact(message);
+        }
+        // What a brokerage account's balance is made of ("cash $0.00 + holdings as of …").
+        if balance.is_some()
+            && let Some(line) = method_line.clone()
+        {
+            header = header.fact(line);
+        }
+        if self.syncable() {
+            header = header.fact_el(tag(
+                "account-sync-now",
+                controls::command(
+                    "account-sync-now",
+                    if running { "Syncing…" } else { "Sync now" },
+                    crate::commands::CommandId::SyncNow,
+                    controls::Kind::Standard,
+                )
+                .disabled(running)
+                .tooltip("Syncs every account this connection fills")
+                .on_press(ui::pressed(cx, |this, _, cx| this.sync_now(cx))),
+            ));
+        }
+        // The balance (an account without the summary band), Account options and the loan's or
+        // property's own view, beside the main action.
+        let menu = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .when_some(balance, |d, b| {
+                d.child(
+                    div()
+                        .id("account-balance")
+                        .flex_shrink_0()
+                        .role(Role::Group)
+                        .aria_label(match &method_line {
+                            Some(line) => format!("Balance {b}, {line}"),
+                            None => format!("Balance {b}"),
+                        })
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap_2()
+                                .child(note("Balance", cx))
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(b),
+                                ),
+                        )
+                        .when_some(method_line.clone(), |d, line| {
+                            d.tooltip(move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(line.clone()).build(w, cx)
+                            })
+                        }),
+                )
+            })
+            // Account options: the menu anchored to its button (`cards.rs`).
+            .children(options_button);
+        header = header.menu(menu);
+        if can_add {
+            // A loan's or an asset's main action is its card's Record (P2): Add transaction is
+            // a standard button there.
+            let main = !detail.is_some_and(|d| super::cards::takes_main_action(&d.account_type));
+            header = header.action(tag(
+                "add-transaction",
+                controls::command(
+                    "add-transaction",
+                    "Add transaction",
+                    crate::commands::CommandId::AddItem,
+                    if main {
+                        controls::Kind::Main
+                    } else {
+                        controls::Kind::Standard
+                    },
+                )
+                .selected(self.adding.is_some())
+                .on_press(ui::pressed(cx, |this, w, cx| this.toggle_add(w, cx))),
+            ));
+        }
         div()
             .flex()
             .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .id("breadcrumb")
-                    .role(Role::Navigation)
-                    .aria_label("Breadcrumb")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_sm()
-                    .text_color(hsla(t.text_secondary))
-                    .child(tag(
-                        "breadcrumb-accounts",
-                        ui::button("breadcrumb-accounts", "Accounts")
-                            .on_press(|w, cx| crate::shell::navigate(Route::Accounts, w, cx)),
-                    ))
-                    .child("›")
-                    .child(name.clone()),
-            )
-            .child(
-                div().flex().items_end().justify_between().gap_4().child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .children(type_icon)
-                                .child(
-                                    ui::heading("page-title", 1, name.clone())
-                                        .text_xl()
-                                        .font_weight(gpui::FontWeight::BOLD),
-                                )
-                                .when(detail.is_some_and(|d| d.hidden_at.is_some()), |d| {
-                                    d.child(badge("hidden", t.text_secondary, cx))
-                                })
-                                .when(detail.is_some_and(|d| d.closed_at.is_some()), |d| {
-                                    d.child(badge("closed", t.warning, cx))
-                                })
-                                // The balance, right, beside the name (an account without the
-                                // summary band); the facts line below has the full width.
-                                .when_some(balance, |d, b| {
-                                    d.child(div().flex_1()).child(
-                                        div()
-                                            .id("account-balance")
-                                            .flex_shrink_0()
-                                            .role(Role::Group)
-                                            .aria_label(format!("Balance {b}"))
-                                            .flex()
-                                            .items_baseline()
-                                            .gap_2()
-                                            .child(note("Balance", cx))
-                                            .child(
-                                                div()
-                                                    .text_xl()
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .child(b),
-                                            ),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_3()
-                                .when(!fields.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .id("account-fields")
-                                            .debug_selector(|| "account-fields".to_string())
-                                            .role(Role::List)
-                                            .aria_label("Account facts")
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_end()
-                                            .gap_x_6()
-                                            .gap_y_2()
-                                            .children(fields.into_iter().enumerate().map(
-                                                |(i, (label, value))| field(i, label, value, cx),
-                                            )),
-                                    )
-                                })
-                                // The chart folds (#50, L55): its button says what it does.
-                                .when(self.chart.is_some(), |d| {
-                                    d.child(tag(
-                                        "account-chart-toggle",
-                                        ui::command_button(
-                                            "account-chart-toggle",
-                                            if chart_shown {
-                                                "Hide chart"
-                                            } else {
-                                                "Show chart"
-                                            },
-                                            crate::commands::CommandId::ToggleChart,
-                                        )
-                                        .outline()
-                                        .on_press(
-                                            ui::pressed(cx, |this, w, cx| this.toggle_chart(w, cx)),
-                                        ),
-                                    ))
-                                })
-                                .when(self.syncable(), |d| {
-                                    d.child(tag(
-                                        "account-sync-now",
-                                        ui::command_button(
-                                            "account-sync-now",
-                                            if running { "Syncing…" } else { "Sync now" },
-                                            crate::commands::CommandId::SyncNow,
-                                        )
-                                        .outline()
-                                        .disabled(running)
-                                        .tooltip("Syncs every account this connection fills")
-                                        .on_press(ui::pressed(cx, |this, _, cx| this.sync_now(cx))),
-                                    ))
-                                }),
-                        )
-                        .children(match &self.sync {
-                            Sync::Done(line) => {
-                                Some(status("account-sync-result", line.clone(), cx))
-                            }
-                            Sync::Failed(e) => Some(error("account-sync-failed", e.clone(), cx)),
-                            _ => None,
-                        })
-                        .children(
-                            self.detail_error
-                                .clone()
-                                .map(|e| error("account-error", e, cx)),
-                        ),
-                ),
+            .gap_2()
+            .child(header)
+            .children(match &self.sync {
+                Sync::Done(line) => Some(Notice::success("account-sync-result", line.clone())),
+                Sync::Failed(e) => Some(Notice::error("account-sync-failed", e.clone())),
+                _ => None,
+            })
+            .children(
+                self.detail_error
+                    .clone()
+                    .map(|e| Notice::error("account-error", e)),
             )
             .into_any_element()
     }
 
     fn band(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = tokens(cx);
-        let s = words::summary(self.detail.as_ref()?)?;
+        let account = self.detail.as_ref()?;
+        let s = words::summary(account)?;
         let card_text = |lines: &[(String, String)], title: &str| {
             let mut out = title.to_string();
             for (k, v) in lines {
@@ -231,7 +246,7 @@ impl AccountPage {
         let online_tip = card_text(&s.online_card, "Online balance");
         let figure = |text: String| {
             div()
-                .text_2xl()
+                .text_lg()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(text)
         };
@@ -240,10 +255,12 @@ impl AccountPage {
                 "band-not-cleared",
                 ui::button("band-not-cleared", format!("{words} →"))
                     .outline()
+                    .selected(self.filters.view == View::NotCleared)
                     .toggled(self.filters.view == View::NotCleared)
                     .on_press(ui::pressed(cx, |this, w, cx| {
                         this.filters = crate::register::views::Filters {
                             view: View::NotCleared,
+                            order: this.filters.order,
                             ..Default::default()
                         };
                         this.search.update(cx, |s, cx| s.set_value("", w, cx));
@@ -275,7 +292,10 @@ impl AccountPage {
                 })
                 .into_any_element(),
         });
-        let purser_label = format!("Purser balance {}, today. {}", s.purser, s.purser_spoken);
+        let purser_label = format!(
+            "{} {}, today. {}",
+            s.balance_label, s.purser, s.purser_spoken
+        );
         Some(
             div()
                 .id("balance-summary")
@@ -285,8 +305,8 @@ impl AccountPage {
                 .items_center()
                 .justify_between()
                 .gap_4()
-                .px_4()
-                .py_3()
+                .px_3()
+                .py_1p5()
                 .rounded_md()
                 .border_1()
                 .border_color(hsla(t.border))
@@ -301,10 +321,27 @@ impl AccountPage {
                             gpui_component::tooltip::Tooltip::new(purser_tip.clone()).build(w, cx)
                         })
                         .flex()
-                        .flex_col()
-                        .child(note("Purser balance", cx))
+                        .flex_wrap()
+                        .items_baseline()
+                        .gap_x_2()
+                        .child(note(s.balance_label, cx))
                         .child(figure(s.purser.clone()))
                         .child(note("today", cx))
+                        .when_some(s.holdings_detail.clone(), |d, detail| {
+                            d.child(
+                                controls::link("band-holdings", format!("{detail} →"))
+                                    .tooltip("Open holdings")
+                                    .on_press(ui::pressed(cx, |this, w, cx| {
+                                        this.choose_part(
+                                            Part::Investments(
+                                                crate::pages::investments::AccountTab::Holdings,
+                                            ),
+                                            w,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                        })
                         .when_some(s.credit.clone(), |d, (words, over)| {
                             d.child(
                                 div()
@@ -346,8 +383,10 @@ impl AccountPage {
                                     .build(w, cx)
                             })
                             .flex()
-                            .flex_col()
-                            .items_end()
+                            .flex_wrap()
+                            .items_baseline()
+                            .justify_end()
+                            .gap_x_2()
                             .child(note("Online balance", cx))
                             .child(figure(online.clone()))
                             .when_some(as_of, |d, (a, stale)| {
@@ -364,10 +403,10 @@ impl AccountPage {
                             })
                             .into_any_element()
                     }
-                    None if s.no_bank_balance => {
-                        note("The bank sent no balance to compare", cx).into_any_element()
-                    }
-                    None => div().into_any_element(),
+                    None => match s.unavailable {
+                        Some(message) => note(message, cx).into_any_element(),
+                        None => div().into_any_element(),
+                    },
                 })
                 .into_any_element(),
         )
@@ -375,56 +414,71 @@ impl AccountPage {
 
     // ---- toolbar -------------------------------------------------------------------------------
 
+    /// The views as tabs (§17.3): All activity, Not cleared with its count, Upcoming, each with
+    /// its hint; Show chart / Hide chart (`g`) at the bar's end, where it stays whether the chart
+    /// shows or not.
     fn tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = tokens(cx);
         let count = self
             .detail
             .as_ref()
             .and_then(|d| d.bank_snapshot.as_ref())
             .and_then(|s| s.figures())
             .map(|f| f.not_cleared_count);
-        let mut tabs = div()
-            .id("register-views")
-            .role(Role::TabList)
-            .aria_label("View")
-            .flex()
-            .gap_1()
-            .border_b_1()
-            .border_color(hsla(t.border));
-        for v in View::ALL {
-            let selected = self.filters.view == v;
-            let label = match (v, count) {
-                (View::NotCleared, Some(n)) => format!("{} {n}", v.label()),
-                _ => v.label().to_string(),
-            };
-            let id = format!("view-{}", v.key());
-            tabs = tabs.child(tag(
-                id.clone(),
-                ui::button(id, label)
-                    .toggled(selected)
-                    .tooltip(v.hint())
-                    .on_press(ui::pressed(cx, move |this, _, cx| {
-                        this.choose_view(v, Shown::All, cx)
-                    })),
-            ));
-        }
-        tabs.into_any_element()
+        let labels: Vec<(View, String)> = View::ALL
+            .iter()
+            .map(|&v| match (v, count) {
+                (View::NotCleared, Some(n)) => (v, format!("{} {n}", v.label())),
+                _ => (v, v.label().to_string()),
+            })
+            .collect();
+        let options: Vec<(View, &str)> = labels.iter().map(|(v, l)| (*v, l.as_str())).collect();
+        let hints: Vec<&'static str> = View::ALL.iter().map(|v| v.hint()).collect();
+        let bar = controls::hinted_tabs(
+            "register-views",
+            &options,
+            &hints,
+            self.filters.view,
+            controls::chosen(cx, |this: &mut Self, v: View, _, cx| {
+                this.choose_view(v, Shown::All, cx)
+            }),
+        );
+        let chart_shown = self.chart_shown();
+        // The chart folds (#50, L55): its button says what it does.
+        let toggle = (self.chart.is_some() && !self.payoff_instead).then(|| {
+            tag(
+                "account-chart-toggle",
+                controls::command(
+                    "account-chart-toggle",
+                    if chart_shown {
+                        "Hide chart"
+                    } else {
+                        "Show chart"
+                    },
+                    crate::commands::CommandId::ToggleChart,
+                    controls::Kind::Quiet,
+                )
+                .on_press(ui::pressed(cx, |this, w, cx| this.toggle_chart(w, cx))),
+            )
+        });
+        div()
+            .debug_selector(|| "register-views".to_string())
+            .child(match toggle {
+                Some(toggle) => bar.end(toggle),
+                None => bar,
+            })
+            .into_any_element()
     }
 
+    /// One filter row (§17.3): the search with its "?", All / Pending / Posted as a segmented
+    /// control (All activity), the dates, Needs review and Show voided as toggle chips, and
+    /// Merge… only while split entries wait for this account's bank rows, as the web.
     fn filters_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = tokens(cx);
         let reviews = self.review_count;
         let review_label = if reviews > 0 {
             format!("Needs review {reviews}")
         } else {
             "Needs review".into()
         };
-        let can_add = self.detail.as_ref().is_some_and(|d| d.can_add());
-        let bad_date = |i: usize| {
-            let v = self.dates[i].read(cx).value().to_string();
-            !crate::register::views::valid_day(&v)
-        };
-        let bad_dates = bad_date(0) || bad_date(1);
         div()
             .id("register-filters")
             .role(Role::Toolbar)
@@ -450,9 +504,9 @@ impl AccountPage {
                     )
                     .child(tag(
                         "search-help",
-                        ui::button("search-help", "?")
+                        controls::button("search-help", "?", controls::Kind::Quiet)
                             .accessibility_label("Search syntax")
-                            .toggled(self.help_open)
+                            .selected(self.help_open)
                             .tooltip("Search syntax")
                             .on_press(ui::pressed(cx, |this, _, cx| {
                                 this.help_open = !this.help_open;
@@ -461,47 +515,30 @@ impl AccountPage {
                     )),
             )
             .when(self.filters.view == View::All, |d| {
-                let mut seg = div()
-                    .id("register-status")
-                    .role(Role::RadioGroup)
-                    .aria_label("Status")
-                    .flex()
-                    .gap_1();
-                for s in Shown::ALL {
-                    let id = format!("status-{}", s.label().to_lowercase());
-                    seg = seg.child(tag(
-                        id.clone(),
-                        ui::button(id, s.label())
-                            .toggled(self.filters.shown == s)
-                            .on_press(ui::pressed(cx, move |this, _, cx| {
+                let options: Vec<(Shown, &str)> =
+                    Shown::ALL.iter().map(|s| (*s, s.label())).collect();
+                d.child(
+                    div()
+                        .debug_selector(|| "register-status".to_string())
+                        .child(controls::segmented(
+                            "register-status",
+                            &options,
+                            self.filters.shown,
+                            controls::chosen(cx, |this: &mut Self, s: Shown, _, cx| {
                                 this.choose_view(View::All, s, cx)
-                            })),
-                    ));
-                }
-                d.child(seg)
+                            }),
+                        )),
+                )
             })
-            .child(
-                div()
-                    .id("register-dates")
-                    .role(Role::Group)
-                    .aria_label("Dates")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(div().w(px(120.0)).child(text_input("register-start", "Start date", &self.dates[0])))
-                    .child("–")
-                    .child(div().w(px(120.0)).child(text_input("register-end", "End date", &self.dates[1]))),
-            )
+            .child(self.dates.clone())
             .child(tag(
                 "needs-review",
-                ui::button("needs-review", review_label.clone())
+                controls::toggle_chip("needs-review", review_label, self.filters.review_only)
                     .accessibility_label(if reviews > 0 {
                         format!("Needs review, {reviews} {}", if reviews == 1 { "row" } else { "rows" })
                     } else {
                         "Needs review".into()
                     })
-                    .outline()
-                    .toggled(self.filters.review_only)
                     .tooltip("A bank-sync row with no category, or a reconciliation adjustment nobody has explained or accepted.")
                     .on_press(ui::pressed(cx, |this, _, cx| {
                         this.filters.review_only = !this.filters.review_only;
@@ -510,26 +547,22 @@ impl AccountPage {
             ))
             .child(tag(
                 "show-voided",
-                ui::button("show-voided", "Show voided")
-                    .outline()
-                    .toggled(self.filters.show_voided)
+                controls::toggle_chip("show-voided", "Show voided", self.filters.show_voided)
                     .tooltip("Rows you voided: a duplicate or an information-only row the bank sent. They count zero.")
                     .on_press(ui::pressed(cx, |this, _, cx| {
                         this.filters.show_voided = !this.filters.show_voided;
                         this.filters_changed(cx);
                     })),
             ))
-            .when(can_add, |d| {
+            .when(self.merge_waiting(), |d| {
                 d.child(tag(
-                    "add-transaction",
-                    ui::command_button("add-transaction", "Add transaction", crate::commands::CommandId::AddItem)
-                        .primary()
-                        .toggled(self.adding.is_some())
-                        .on_press(ui::pressed(cx, |this, w, cx| this.toggle_add(w, cx))),
+                    "register-merge",
+                    controls::button("register-merge", "Merge…", controls::Kind::Standard)
+                        .tooltip("Match split entries waiting on this account to its bank rows: the rows become their record")
+                        .on_press(ui::pressed(cx, |this, w, cx| {
+                            this.account_options(Some(super::options::Task::Merge), w, cx)
+                        })),
                 ))
-            })
-            .when(bad_dates, |d| {
-                d.child(div().text_xs().text_color(hsla(t.warning)).child("Type dates as YYYY-MM-DD."))
             })
             .into_any_element()
     }
@@ -538,109 +571,98 @@ impl AccountPage {
         self.help_open.then(|| row_draw::search_help(cx))
     }
 
-    fn add_form(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Add transaction in the side sheet over the page's right side (issue #81, L77): labelled
+    /// fields in the order a person fills them, the register live beside it.
+    fn add_sheet(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let a = self.adding.as_ref()?;
-        let detail = self.detail.as_ref()?;
-        let t = tokens(cx);
+        // While Transactions' Account field reads another account, the form stays, unsaveable.
+        let detail = self.detail.as_ref();
         let draft: AddDraft = self.add_draft(cx)?;
-        let ok = draft.can_save(detail, &self.accounts);
-        let help = draft.help(detail, &self.accounts);
-        let mut dir = div()
-            .id("add-direction")
-            .role(Role::RadioGroup)
-            .aria_label("Direction")
-            .flex()
-            .gap_1();
-        for (key, label) in DIRECTIONS {
-            let is_in = key == "in";
-            let id = format!("add-direction-{key}");
-            dir = dir.child(tag(
-                id.clone(),
-                ui::button(id, label)
-                    .toggled(a.draft.money_in == is_in)
-                    .on_press(ui::pressed(cx, move |this, _, cx| {
-                        if let Some(a) = &mut this.adding {
-                            a.draft.money_in = is_in;
-                        }
-                        cx.notify();
-                    })),
-            ));
-        }
-        let save_id = if ok { "add-save" } else { "add-save-off" };
-        Some(
-            div()
-                .id("add-form")
-                .debug_selector(|| "add-form".to_string())
-                .role(Role::Form)
-                .aria_label("Add transaction")
-                .on_action(cx.listener(|this, _: &Send, w, cx| this.save_add(w, cx)))
-                .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.toggle_add(w, cx)))
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(hsla(t.border))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(div().w(px(130.0)).child(text_input(
-                            "add-date",
-                            "Date",
-                            &a.inputs[0],
-                        )))
-                        .child(div().w(px(220.0)).child(text_input(
-                            "add-payee",
-                            "Payee (optional)",
-                            &a.inputs[1],
-                        )))
-                        .child(div().w(px(240.0)).child(text_input(
-                            "add-memo",
-                            "Memo (optional)",
-                            &a.inputs[2],
-                        ))),
+        let ok = detail.is_some_and(|d| draft.can_save(d, &self.accounts));
+        let help = detail
+            .map(|d| draft.help(d, &self.accounts))
+            .unwrap_or_default();
+        let amount_text = a.inputs[2].read(cx).value().to_string();
+        // The web marks the amount invalid as it is typed; here the field says how to fix it.
+        let amount_problem = (!amount_text.trim().is_empty() && !draft.amount_ok())
+            .then_some(crate::kit::field::AMOUNT_PROBLEM);
+        let direction = segmented(
+            "add-direction",
+            "Direction",
+            &DIRECTIONS,
+            if a.draft.money_in { "in" } else { "out" },
+            cx,
+            |this: &mut Self, key, _, cx| {
+                if let Some(a) = &mut this.adding {
+                    a.draft.money_in = key == "in";
+                }
+                cx.notify();
+            },
+        );
+        let sheet = SideSheet::new("add-form", "Add transaction")
+            .buttons("add")
+            .context(self.name())
+            .focus(&a.focus)
+            .when_some(a.account.as_ref(), |s, account| {
+                s.child(
+                    Field::new("add-account-field", "Account").child(account.element(
+                        "add-account",
+                        "Account",
+                        false,
+                    )),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div().w(px(260.0)).child(
-                                tag(
-                                    "add-category",
-                                    a.category.element("add-category", "Category or account"),
-                                )
-                                .w_full(),
-                            ),
-                        )
-                        .child(dir)
-                        .child(div().w(px(120.0)).child(text_input(
-                            "add-amount",
-                            "Amount",
-                            &a.inputs[3],
-                        )))
-                        .child(tag(
-                            save_id,
-                            ui::button(save_id, if a.busy { "Saving…" } else { "Save" })
-                                .primary()
-                                .disabled(!ok || a.busy)
-                                .on_press(ui::pressed(cx, |this, w, cx| this.save_add(w, cx))),
-                        ))
-                        .child(tag(
-                            "add-cancel",
-                            ui::button("add-cancel", "Cancel")
-                                .on_press(ui::pressed(cx, |this, w, cx| this.toggle_add(w, cx))),
-                        )),
-                )
-                .when(!help.is_empty(), |d| d.child(note(help, cx)))
-                .children(a.error.clone().map(|e| error("add-error", e, cx)))
-                .into_any_element(),
-        )
+            })
+            .next_on_enter(
+                std::iter::once(a.date.focus_handle(cx))
+                    .chain(a.inputs.iter().map(|i| i.focus_handle(cx))),
+            )
+            .child(
+                Field::new("add-date-field", "Date")
+                    .help(crate::kit::date_field::KEYS_HELP)
+                    .child(tag("add-date", a.date.clone()).w_full()),
+            )
+            .child(
+                Field::new("add-payee-field", "Payee")
+                    .optional()
+                    .child(a.payee.element("add-payee", "Payee", cx)),
+            )
+            .child(
+                Field::new("add-category-field", "Category or account").child(
+                    tag(
+                        "add-category",
+                        a.category.element("add-category", "Category or account"),
+                    )
+                    .w_full(),
+                ),
+            )
+            .child(
+                Field::new("add-amount-field", "Amount")
+                    .error(amount_problem)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().w(px(140.0)).child(text_input(
+                                "add-amount",
+                                "Amount",
+                                &a.inputs[2],
+                            )))
+                            .child(direction),
+                    ),
+            )
+            .child(
+                Field::new("add-memo-field", "Memo")
+                    .optional()
+                    .child(text_input("add-memo", "Memo", &a.inputs[1])),
+            )
+            .when(!help.is_empty(), |s| s.note(note(help, cx)))
+            .error(a.error.clone())
+            .save("Save", ok, a.busy)
+            .on_save(ui::pressed(cx, |this, w, cx| this.save_add(w, cx)))
+            .on_cancel(ui::pressed(cx, |this, w, cx| this.close_add(w, cx)))
+            .over_page();
+        Some(sheet.render(cx).into_any_element())
     }
 
     // ---- the list ------------------------------------------------------------------------------
@@ -673,13 +695,13 @@ impl AccountPage {
         now: Instant,
         agent: &SharedString,
         keyboard: Option<&str>,
-        keyboard_row: Option<usize>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = tokens(cx);
         let n = self.paged.len();
         let selected = ix == self.selected;
-        let in_selection = self.extra.contains(&ix);
+        let in_selection = self.in_selection(ix);
         // The layout the heads were drawn with this frame, so the two always agree (L52).
         let compact = self.heads_compact.get();
         let clearing = self.shows_clearing();
@@ -688,6 +710,16 @@ impl AccountPage {
             return row_draw::loading(base, ix, n, cx).into_any_element();
         };
         let v = self.row_view(&tx);
+        let icon_focus = v
+            .schedule
+            .as_ref()
+            .map(|_| self.schedule_focus.handle(&tx.id, cx));
+        // The tags' and a fixed label's tab stops: each explains itself while focused (A12).
+        let tag_focus: Vec<gpui::FocusHandle> = (0..v.tags.len())
+            .map(|i| self.schedule_focus.handle(&format!("{}#tag{i}", tx.id), cx))
+            .collect();
+        let fixed_focus = matches!(v.cell, Cell::Fixed(_))
+            .then(|| self.schedule_focus.handle(&format!("{}#fixed", tx.id), cx));
         let glow = self.glows.get(&tx.id, now);
         let previous = glow.map(|(g, _)| g.previous.clone()).unwrap_or_default();
         let tint = row_draw::tint(glow, cx);
@@ -697,6 +729,8 @@ impl AccountPage {
             label.push_str(", in the selection");
         }
         let mark = v.clearing.clone();
+        let toggle =
+            crate::register::rows::clearing_action(&tx).filter(|_| !self.marking.contains(&tx.id));
         let probe = row_draw::probe_for("register", ix, cx);
         let picking = self.picking.as_ref().filter(|(pid, _)| *pid == tx.id);
         // The category cell's first line.
@@ -731,14 +765,23 @@ impl AccountPage {
                     })
                     .children(row_draw::probe_el(probe, "category_button", None))
                     .child(
-                        ui::button(format!("row-{ix}-category"), words.clone())
-                            .accessibility_label(format!("Category for {}: {words}", v.name))
-                            .max_w_full()
-                            .when(*uncategorized, |b| b.outline())
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.selected = ix;
-                                this.open_picker(&tx2, w, cx)
-                            })),
+                        // A quiet button: the words read as the row's, a fill on hover and the
+                        // ring on focus; Uncategorized is bordered, asking to be chosen (§17.4).
+                        controls::button(
+                            format!("row-{ix}-category"),
+                            words.clone(),
+                            if *uncategorized {
+                                controls::Kind::Standard
+                            } else {
+                                controls::Kind::Quiet
+                            },
+                        )
+                        .accessibility_label(format!("Category for {}: {words}", v.name))
+                        .max_w_full()
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.selected = ix;
+                            this.open_picker(&tx2, w, cx)
+                        })),
                     )
                     .into_any_element()
             }
@@ -754,18 +797,21 @@ impl AccountPage {
                     .debug_selector(move || split_name.clone())
                     .max_w_full()
                     .child(
-                        ui::button(format!("row-{ix}-split"), label.clone())
-                            .max_w_full()
-                            .outline()
-                            .accessibility_label(if said.is_empty() {
-                                label.clone()
-                            } else {
-                                format!("{label}. {said}")
-                            })
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.selected = ix;
-                                this.act(&tx2, Action::Split, w, cx)
-                            })),
+                        controls::button(
+                            format!("row-{ix}-split"),
+                            label.clone(),
+                            controls::Kind::Quiet,
+                        )
+                        .max_w_full()
+                        .accessibility_label(if said.is_empty() {
+                            label.clone()
+                        } else {
+                            format!("{label}. {said}")
+                        })
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.selected = ix;
+                            this.act(&tx2, Action::Split, w, cx)
+                        })),
                     );
                 let cell = div()
                     .id(("row-split-cell", ix))
@@ -797,13 +843,19 @@ impl AccountPage {
                         .into_any_element(),
                 }
             }
-            (Cell::Fixed(tag_), None) => div()
-                .min_w_0()
-                .truncate()
-                .text_sm()
-                .text_color(hsla(t.text_secondary))
-                .child(tag_.label.clone())
-                .into_any_element(),
+            (Cell::Fixed(tag_), None) => row_draw::explained(
+                format!("row-{ix}-fixed"),
+                tag_,
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(hsla(t.text_secondary))
+                    .child(tag_.label.clone()),
+                fixed_focus.as_ref(),
+                window,
+                cx,
+            ),
         };
         // The category cell's second line: decisions, "Changed from · Undo", the AI's words.
         let second: Option<AnyElement> = if let Some(prev) = self.corrected.get(&tx.id) {
@@ -840,7 +892,9 @@ impl AccountPage {
                     .into_any_element(),
             )
         } else if !v.decisions.is_empty() || !v.recommended.is_empty() {
-            let mut d = div().flex().items_center().gap_1();
+            // The second line keeps the decisions whole: the chip's words give way first
+            // (`row_draw::decision_button`, A6).
+            let mut d = div().w_full().flex().items_center().gap_1().min_w_0();
             // The recommendations (purser#1486): each a chip whose preview opens on hover and
             // while the row holds the keyboard focus. A recommended split's chip is a button (it
             // opens the card on Needs attention, L62); a match's or a transfer's is words, its
@@ -869,7 +923,8 @@ impl AccountPage {
                         .debug_selector(move || chip_id.clone())
                         .role(Role::Label)
                         .aria_label(said)
-                        .flex_shrink_0()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(hsla(t.accent))
@@ -882,7 +937,9 @@ impl AccountPage {
                         "row-rec-cell-{ix}-{}",
                         r.kind.key()
                     )))
-                    .flex_shrink_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex_shrink(row_draw::CHIP_SHRINK)
                     .child(chip);
                 let track = selected || self.split_cards.hovering(&key);
                 let get: fn(&mut Self) -> &mut SplitCards = |p| &mut p.split_cards;
@@ -900,26 +957,23 @@ impl AccountPage {
                         .children(overlay),
                 );
             }
+            let glyphs = row_draw::decisions_as_glyphs(
+                &v.decisions,
+                row_draw::category_width(compact),
+                window,
+                cx,
+            );
             for dec in v.decisions.clone() {
                 let tx2 = tx.clone();
                 let bid = format!("row-{ix}-{}", dec.key());
-                let mut b = ui::button(bid.clone(), dec.label()).outline();
-                if dec.primary() {
-                    b = b.primary();
-                }
-                if let Some(h) = dec.hint() {
-                    b = b.tooltip(h);
-                }
+                let mut b = row_draw::decision_button(bid, dec, glyphs);
                 if dec == Decision::SendToAi {
                     b = b.accessibility_label(format!("Send {} to AI for categorization", v.name));
                 }
-                d = d.child(tag(
-                    bid,
-                    b.on_click(cx.listener(move |this, _, w, cx| {
-                        this.selected = ix;
-                        this.decide(&tx2, dec, w, cx)
-                    })),
-                ));
+                d = d.child(b.on_click(cx.listener(move |this, _, w, cx| {
+                    this.selected = ix;
+                    this.decide(&tx2, dec, w, cx)
+                })));
             }
             Some(d.into_any_element())
         } else if let Some((amount, cat)) = &v.remainder {
@@ -938,7 +992,11 @@ impl AccountPage {
             .when(v.dimmed, |d| d.opacity(0.6))
             .on_click(cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
+                // The desktop's selection (§17.4): Shift-click a range, Ctrl-click one row more
+                // or less.
                 if e.modifiers().shift {
+                    this.select_range(ix, cx);
+                } else if e.modifiers().control {
                     this.toggle_row(ix, cx);
                 } else {
                     this.select(ix, cx);
@@ -947,6 +1005,19 @@ impl AccountPage {
                     }
                 }
             }))
+            // A right-click opens the row's menu at the pointer: the same items as its ⋯.
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    if !this.in_selection(ix) {
+                        this.select(ix, cx);
+                    }
+                    let at = crate::kit::menu::At::Pointer(e.position);
+                    this.open_menu(ix, Some(at), window, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .on_a11y_action(AccessibleAction::Focus, {
                 let this = cx.entity().downgrade();
                 move |_, window, cx| {
@@ -974,7 +1045,8 @@ impl AccountPage {
                 d.child(
                     div()
                         .id(("row-mark", ix))
-                        .w(px(18.0))
+                        .debug_selector(move || format!("row-{ix}-mark"))
+                        .w(px(CLEARED_WIDTH))
                         .flex_shrink_0()
                         .text_color(hsla(match mark.as_ref().map(|(s, _)| s.as_str()) {
                             Some("cleared") => t.positive,
@@ -982,14 +1054,31 @@ impl AccountPage {
                             _ => t.text_secondary,
                         }))
                         .when_some(mark.clone(), |d, (s, words)| {
-                            d.tooltip(move |w, cx| {
-                                gpui_component::tooltip::Tooltip::new(words.clone()).build(w, cx)
-                            })
-                            .child(match s.as_str() {
-                                "cleared" => "✓",
-                                "pending" => "◐",
-                                _ => "○",
-                            })
+                            let hint = match toggle {
+                                Some(action) => format!("{words}. {}", action.label("")),
+                                None => words,
+                            };
+                            d.aria_label(hint.clone())
+                                .when_some(toggle, |d, action| {
+                                    let id = tx.id.clone();
+                                    d.role(Role::Button).cursor_pointer().on_press(ui::pressed(
+                                        cx,
+                                        move |this, window, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(row) = this.tx(&id) {
+                                                this.act(&row, action, window, cx);
+                                            }
+                                        },
+                                    ))
+                                })
+                                .tooltip(move |w, cx| {
+                                    gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
+                                })
+                                .child(match s.as_str() {
+                                    "cleared" => "✓",
+                                    "pending" => "◐",
+                                    _ => "○",
+                                })
                         }),
                 )
             })
@@ -1001,9 +1090,8 @@ impl AccountPage {
                 probe,
                 cx,
             ))
-            // The payee, its second line and tags.
-            // The schedule icon's explainer while the keyboard is on the row and no other card
-            // shows (purser#1485, L61).
+            // The payee, its second line and tags; the schedule icon's explainer while the
+            // icon holds the focus (purser#1485, L61, S8).
             .child(row_draw::payee_cell(
                 ix,
                 &tx.id,
@@ -1012,13 +1100,16 @@ impl AccountPage {
                 by_agent,
                 agent,
                 probe,
-                keyboard_row == Some(ix) && keyboard.is_none_or(|k| !k.starts_with(&tx.id)),
+                icon_focus.as_ref(),
+                &tag_focus,
+                window,
                 cx,
             ))
             // The category: its words end in an ellipsis rather than run into the amount.
             .child(
                 div()
-                    .w(px(category_width(compact)))
+                    .debug_selector(move || format!("row-{ix}-category-cell"))
+                    .w(px(row_draw::category_width(compact)))
                     .min_w(px(CATEGORY_MIN))
                     .flex_shrink(1.0)
                     .relative()
@@ -1069,33 +1160,21 @@ impl AccountPage {
                         ),
                 )
             })
-            // History and the row's menu (a narrow list keeps History in the menu only).
+            // The row's menu; History is one of its items (finding A7, L78).
             .child(
                 div()
-                    .w(px(if compact { 36.0 } else { 96.0 }))
+                    .w(px(36.0))
                     .flex_shrink_0()
                     .flex()
                     .justify_end()
                     .gap_1()
-                    .when(!compact, |d| {
-                        d.child(tag(
-                            format!("row-{ix}-history"),
-                            ui::button(format!("row-{ix}-history"), "History")
-                                .accessibility_label(format!("History of {}", v.name))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected = ix;
-                                    let t = this.paged.get(ix).cloned();
-                                    if let Some(t) = t {
-                                        this.open_history(&t, cx);
-                                    }
-                                })),
-                        ))
-                    })
                     .child(tag(
                         format!("row-{ix}-more"),
                         ui::button(format!("row-{ix}-more"), "⋯")
                             .accessibility_label(format!("More actions for {}", v.name))
-                            .on_click(cx.listener(move |this, _, w, cx| this.open_menu(ix, w, cx))),
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.open_menu(ix, None, w, cx)),
+                            ),
                     ))
                     .children(row_draw::probe_el(probe, "actions", None)),
             )
@@ -1112,8 +1191,8 @@ impl AccountPage {
             .is_some()
     }
 
-    /// A list narrower than its columns (the agent panel and a side sheet open beside it)
-    /// leaves out the balance column and the row's History button (History stays in its menu).
+    /// A list narrower than its columns (the agent panel open beside it) leaves out the balance
+    /// column.
     pub(crate) fn compact(&self) -> bool {
         let w = self.scroll.0.borrow().base_handle.bounds().size.width;
         w > px(0.0) && w < self.full_width()
@@ -1121,8 +1200,7 @@ impl AccountPage {
 
     /// The width the register's whole row needs (L47, L52): the padding, the gaps, the cleared
     /// mark, the measured date, amount and balance, the payee's least width, the category and
-    /// History with ⋯. A narrower list leaves out the balance and History rather than push ⋯
-    /// out of view.
+    /// ⋯. A narrower list leaves out the balance rather than push ⋯ out of view.
     pub(crate) fn full_width(&self) -> gpui::Pixels {
         full_row_width(self.cols, self.shows_clearing())
     }
@@ -1131,6 +1209,10 @@ impl AccountPage {
         let t = tokens(cx);
         let compact = self.compact();
         self.heads_compact.set(compact);
+        let head = |column| {
+            let (order, sorts) = (self.filters.order, self.paged.sorts());
+            row_draw::column_head("register", column, order, sorts, cx, Self::sort_by)
+        };
         div()
             .debug_selector(|| "register-heads".to_string())
             .flex()
@@ -1143,16 +1225,26 @@ impl AccountPage {
             .text_color(hsla(t.text_secondary))
             .text_sm()
             .when(self.shows_clearing(), |d| {
-                d.child(div().w(px(18.0)).child("✓"))
+                d.child(div().w(px(CLEARED_WIDTH)).child(head(SortBy::Cleared)))
             })
-            .child(div().w(self.cols.date).flex_shrink_0().child("Date"))
-            .child(div().flex_1().min_w(px(row_draw::PAYEE_MIN)).child("Payee"))
             .child(
                 div()
-                    .w(px(category_width(compact)))
+                    .w(self.cols.date)
+                    .flex_shrink_0()
+                    .child(head(SortBy::Date)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(row_draw::PAYEE_MIN))
+                    .child(head(SortBy::Payee)),
+            )
+            .child(
+                div()
+                    .w(px(row_draw::category_width(compact)))
                     .min_w(px(CATEGORY_MIN))
                     .flex_shrink(1.0)
-                    .child("Category"),
+                    .child(head(SortBy::Category)),
             )
             .child(
                 div()
@@ -1160,7 +1252,7 @@ impl AccountPage {
                     .flex_shrink_0()
                     .flex()
                     .justify_end()
-                    .child("Amount"),
+                    .child(head(SortBy::Amount)),
             )
             .when(!compact, |d| {
                 d.child(
@@ -1173,11 +1265,7 @@ impl AccountPage {
                         .child("Balance"),
                 )
             })
-            .child(
-                div()
-                    .w(px(if compact { 36.0 } else { 96.0 }))
-                    .flex_shrink_0(),
-            )
+            .child(div().w(px(36.0)).flex_shrink_0())
     }
 
     fn list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1188,7 +1276,8 @@ impl AccountPage {
         let focused = self.focus.contains_focused(window, cx);
         let now = Instant::now();
         let agent = agent_panel::agent_name(cx);
-        let body: AnyElement = if self.paged.total().is_none() {
+        let failed = self.paged.is_waiting() && self.paged.failure().is_some();
+        let body: AnyElement = if self.paged.total().is_none() || failed {
             match self.paged.failure() {
                 Some(e) => error(
                     "register-failed",
@@ -1235,10 +1324,9 @@ impl AccountPage {
                     }
                     this.rows_shown(range.clone(), cx);
                     let kb = this.keyboard_split(window, cx);
-                    let kb_row = this.keyboard_row(window, cx);
                     this.split_cards.sync(kb.as_deref(), "account", cx);
                     range
-                        .map(|ix| this.row(ix, now, &agent, kb.as_deref(), kb_row, cx))
+                        .map(|ix| this.row(ix, now, &agent, kb.as_deref(), window, cx))
                         .collect()
                 }),
             )
@@ -1268,6 +1356,12 @@ impl AccountPage {
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.select(0, cx)))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.select(usize::MAX, cx)))
             .on_action(cx.listener(|this, _: &OpenItem, window, cx| this.open_selected(window, cx)))
+            // The Menu key and Shift+F10 open the focused row's menu; Ctrl+C copies the rows.
+            .on_action(cx.listener(|this, _: &OpenMenu, window, cx| {
+                this.open_menu(this.selected, None, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CopyRows, _, cx| this.copy_rows(cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
             .on_action(cx.listener(|this, _: &ExtendNext, _, cx| this.extend(true, cx)))
             .on_action(cx.listener(|this, _: &ExtendPrev, _, cx| this.extend(false, cx)))
             .on_action(cx.listener(|this, _: &EditItem, window, cx| {
@@ -1336,179 +1430,28 @@ impl AccountPage {
 
     // ---- overlays ------------------------------------------------------------------------------
 
-    fn menu_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let Menu {
-            ix,
-            items,
-            selected,
-            focus,
-        } = self.menu.as_ref()?;
-        let t = tokens(cx);
-        let agent = agent_panel::agent_name(cx);
-        let tx = self.paged.get(*ix)?;
-        let v = self.row_view(tx);
-        let bounds = self.scroll.0.borrow().base_handle.bounds();
-        let offset = self.scroll.0.borrow().base_handle.offset();
-        let y = bounds.origin.y + offset.y + px(ROW_HEIGHT * (*ix as f32 + 1.0));
-        let x = bounds.origin.x + bounds.size.width - px(280.0);
-        let mut list = div()
-            .id("row-menu")
-            .debug_selector(|| "row-menu".to_string())
-            .role(Role::Menu)
-            .aria_label(format!("More actions for {}", v.name))
-            .track_focus(focus)
-            .key_context(LIST)
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.menu_move(1, cx)))
-            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.menu_move(-1, cx)))
-            .on_action(cx.listener(|this, _: &OpenItem, w, cx| {
-                if let Some(item) = this.menu.as_ref().map(|m| m.items[m.selected]) {
-                    this.choose(item, w, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.close_menu(w, cx)))
-            .on_mouse_down_out(cx.listener(|this, _, w, cx| this.close_menu(w, cx)))
-            .occlude()
-            .w(px(260.0))
-            .p_1()
-            .flex()
-            .flex_col()
-            .rounded_md()
-            .border_1()
-            .border_color(hsla(t.border))
-            .bg(hsla(t.raised))
-            .shadow_md();
-        for (i, item) in items.iter().enumerate() {
-            let label = match item {
-                MenuItem::Ask => format!("Ask {agent} about this"),
-                MenuItem::Change => format!("Have {agent} change this"),
-                MenuItem::History => "History".to_string(),
-                MenuItem::Category => "Change category…".to_string(),
-                MenuItem::Act(a) => a.label(v.edit_words).to_string(),
-            };
-            let destructive = matches!(item, MenuItem::Act(a) if a.destructive());
-            let hint = match item {
-                MenuItem::Act(a) => a.hint(),
-                _ => None,
-            };
-            let item = *item;
-            let sel = i == *selected;
-            if i == 3
-                || (destructive
-                    && !matches!(items.get(i.wrapping_sub(1)), Some(MenuItem::Act(a)) if a.destructive()))
-            {
-                list = list.child(div().h(px(1.0)).my_1().bg(hsla(t.border)));
-            }
-            let key = match item {
-                MenuItem::Act(a) => a.key().to_string(),
-                other => format!("{other:?}").to_lowercase(),
-            };
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("menu-{key}")))
-                    .debug_selector(move || format!("menu-{key}"))
-                    .role(Role::MenuItem)
-                    .aria_label(label.clone())
-                    .aria_selected(sel)
-                    .when(sel, |d| d.aria_active_descendant())
-                    .when_some(hint, |d, h| d.aria_description(h))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(hsla(if destructive { t.negative } else { t.text }))
-                    .when(sel, |d| d.bg(hsla(t.selected_row)))
-                    .on_click(cx.listener(move |this, _, w, cx| this.choose(item, w, cx)))
-                    .on_a11y_action(AccessibleAction::Click, {
-                        let this = cx.entity().downgrade();
-                        move |_, window, cx| {
-                            this.update(cx, |this, cx| this.choose(item, window, cx))
-                                .ok();
-                        }
-                    })
-                    .child(label),
-            );
-        }
-        Some(
-            deferred(
-                anchored()
-                    .position(point(x, y))
-                    .snap_to_window()
-                    .child(list),
-            )
-            .with_priority(1)
-            .into_any_element(),
-        )
+    fn menu_popover(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let m = self.menu.as_ref()?;
+        Some(m.list.render(
+            window,
+            cx,
+            |this: &mut Self, item, w, cx| this.choose(item, w, cx),
+            |this, w, cx| this.close_menu(w, cx),
+            |this| this.menu.as_mut().map(|m| &mut m.list),
+        ))
     }
 
-    pub(crate) fn menu_move(&mut self, by: isize, cx: &mut Context<Self>) {
-        if let Some(m) = &mut self.menu {
-            let n = m.items.len() as isize;
-            m.selected = ((m.selected as isize + by).rem_euclid(n)) as usize;
-            cx.notify();
-        }
-    }
-
+    /// Unlink, Skip and Delete ask first (`kit::dialog`): the web's words, Cancel focused, the
+    /// action's own name on its button.
     fn confirm_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (_, _, words) = self.confirm.as_ref()?;
-        let t = tokens(cx);
-        let words = words.to_string();
+        let (_, action, words) = self.confirm.as_ref()?;
+        let label = action.label("Edit…").trim_end_matches('…').to_string();
         Some(
-            div()
-                .id("register-confirm-scrim")
-                .absolute()
-                .inset_0()
-                .flex()
-                .justify_center()
-                .items_start()
-                .pt(px(120.0))
-                .bg(gpui::hsla(0.0, 0.0, 0.0, 0.35))
-                .on_click(cx.listener(|this, _, w, cx| this.confirmed(false, w, cx)))
-                .child(
-                    div()
-                        .id("register-confirm")
-                        .debug_selector(|| "register-confirm".to_string())
-                        .role(Role::AlertDialog)
-                        .aria_label(words.clone())
-                        .on_action(
-                            cx.listener(|this, _: &Dismiss, w, cx| this.confirmed(false, w, cx)),
-                        )
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .w(px(420.0))
-                        .p_4()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(hsla(t.border))
-                        .bg(hsla(t.raised))
-                        .child(div().child(words))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .justify_end()
-                                .child(tag(
-                                    "register-confirm-cancel",
-                                    ui::button("register-confirm-cancel", "Cancel")
-                                        .track_focus(&self.confirm_cancel)
-                                        .on_click(cx.listener(|this, _, w, cx| {
-                                            this.confirmed(false, w, cx)
-                                        })),
-                                ))
-                                .child(tag(
-                                    "register-confirm-ok",
-                                    ui::button("register-confirm-ok", "OK")
-                                        .track_focus(&self.confirm_ok)
-                                        .danger()
-                                        .on_click(cx.listener(|this, _, w, cx| {
-                                            this.confirmed(true, w, cx)
-                                        })),
-                                )),
-                        ),
-                )
-                .into_any_element(),
+            crate::kit::dialog::Confirm::new("register-confirm", words.to_string())
+                .action(label, action.destructive())
+                .cancel_focus(&self.confirm_cancel)
+                .on_answer(cx, |this, yes, w, cx| this.confirmed(yes, w, cx))
+                .render(cx),
         )
     }
 
@@ -1544,7 +1487,7 @@ impl AccountPage {
                 match lines {
                     None => body = body.child(note("Loading…", cx)),
                     Some(Err(e)) => body = body.child(error("history-error", e.clone(), cx)),
-                    Some(Ok((lines, incomplete))) => {
+                    Some(Ok(history)) => {
                         let mut l = div()
                             .id("history-list")
                             .debug_selector(|| "history-list".to_string())
@@ -1553,7 +1496,7 @@ impl AccountPage {
                             .flex()
                             .flex_col()
                             .gap_2();
-                        for (i, h) in lines.iter().enumerate() {
+                        for (i, (h, request)) in history.lines.iter().enumerate() {
                             let spoken = format!(
                                 "{}{}. {}. {}",
                                 h.what,
@@ -1564,39 +1507,148 @@ impl AccountPage {
                                 h.by,
                                 h.when
                             );
-                            l = l.child(
-                                div()
-                                    .id(("history-line", i))
-                                    .role(Role::ListItem)
-                                    .aria_label(spoken)
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .child(h.what.clone()),
-                                    )
-                                    .when_some(h.detail.clone(), |d, x| d.child(note(x, cx)))
-                                    .child(note(format!("{} · {}", h.by, h.when), cx).text_xs()),
-                            );
+                            l =
+                                l.child(
+                                    div()
+                                        .id(("history-line", i))
+                                        .role(Role::ListItem)
+                                        .aria_label(spoken)
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .child(h.what.clone()),
+                                        )
+                                        .when_some(h.detail.clone(), |d, x| d.child(note(x, cx)))
+                                        .child(note(format!("{} · {}", h.by, h.when), cx).text_xs())
+                                        .when_some(request.clone(), |d, id| {
+                                            d.child(
+                                                ui::button(
+                                                    format!("history-audit-{i}"),
+                                                    "Open in audit log",
+                                                )
+                                                .on_press(ui::pressed(cx, move |_, w, cx| {
+                                                    crate::shell::navigate(
+                                                        Route::Settings {
+                                                            section: format!("audit/{id}"),
+                                                        },
+                                                        w,
+                                                        cx,
+                                                    )
+                                                })),
+                                            )
+                                        }),
+                                );
                         }
                         body = body.child(l);
-                        if let Some(n) = incomplete {
+                        if history.cursor.is_some() {
+                            body = body.child(
+                                ui::button(
+                                    "history-older",
+                                    if history.loading {
+                                        "Loading…"
+                                    } else {
+                                        "Older changes"
+                                    },
+                                )
+                                .disabled(history.loading)
+                                .on_press(ui::pressed(cx, |this, _, cx| this.older_history(cx))),
+                            );
+                        }
+                        if let Some(n) = &history.incomplete {
                             body = body.child(note(n.clone(), cx));
                         }
                     }
                 }
             }
-            Sheet::Edit { inputs } => {
+            Sheet::Posted {
+                original,
+                inputs,
+                payee,
+                date,
+                picker,
+            } => {
                 body = body
-                    .child(text_input("edit-date", "Date", &inputs[0]))
-                    .child(text_input("edit-payee", "Payee", &inputs[1]))
-                    .child(text_input("edit-memo", "Memo", &inputs[2]))
-                    .child(text_input(
-                        "edit-amount",
-                        "Amount (negative is money out)",
-                        &inputs[3],
-                    ))
+                    .child(
+                        Field::new("edit-date-field", "Date")
+                            .help(crate::kit::date_field::KEYS_HELP)
+                            .child(tag("edit-date", date.clone()).w_full()),
+                    )
+                    .child(Field::new("edit-payee-field", "Payee").child(payee.element(
+                        "edit-payee",
+                        "Payee",
+                        cx,
+                    )))
+                    .child(
+                        Field::new("edit-memo-field", "Memo")
+                            .optional()
+                            .child(text_input("edit-memo", "Memo", &inputs[2])),
+                    );
+                if original.split_lines == 0 {
+                    body = body
+                        .child(Field::new("edit-amount-field", "Amount").child(text_input(
+                            "edit-amount",
+                            "Amount",
+                            &inputs[3],
+                        )))
+                        .child(
+                            Field::new("edit-category-field", "Category or transfer account")
+                                .child(
+                                    picker.element("edit-category", "Category or transfer account"),
+                                ),
+                        );
+                }
+                body = body.child(note(
+                    "Ledger changes open a review. A memo on its own saves immediately.",
+                    cx,
+                ));
+                save = Some(("Review edit or save memo", true));
+            }
+            Sheet::Review { review, .. } => {
+                for line in &review.lines {
+                    body = body.child(note(line.clone(), cx));
+                }
+                body = body.child(
+                    ui::button("back-to-edit", "Back to edit")
+                        .disabled(self.sheet_busy)
+                        .on_press(ui::pressed(cx, |this, w, cx| this.back_to_edit(w, cx))),
+                );
+                save = Some((
+                    if review.remove {
+                        "Remove matches and save edit"
+                    } else {
+                        "Save edit"
+                    },
+                    true,
+                ));
+            }
+            Sheet::Edit {
+                inputs,
+                payee,
+                date,
+            } => {
+                body = body
+                    .child(
+                        Field::new("edit-date-field", "Date")
+                            .help(crate::kit::date_field::KEYS_HELP)
+                            .child(tag("edit-date", date.clone()).w_full()),
+                    )
+                    .child(Field::new("edit-payee-field", "Payee").child(payee.element(
+                        "edit-payee",
+                        "Payee",
+                        cx,
+                    )))
+                    .child(
+                        Field::new("edit-memo-field", "Memo")
+                            .optional()
+                            .child(text_input("edit-memo", "Memo", &inputs[2])),
+                    )
+                    .child(
+                        Field::new("edit-amount-field", "Amount")
+                            .help("Negative is money out.")
+                            .child(text_input("edit-amount", "Amount", &inputs[3])),
+                    )
                     .child(note("The category changes from the row's category.", cx));
             }
             Sheet::Memo { input } => {
@@ -1605,27 +1657,28 @@ impl AccountPage {
                         "Your own note on this row: the line under its payee. The bank's text stays in its History.",
                         cx,
                     ))
-                    .child(text_input("memo-input", "Memo", input));
+                    .child(
+                        Field::new("memo-field", "Memo")
+                            .child(text_input("memo-input", "Memo", input)),
+                    );
             }
-            Sheet::Override { inputs } => {
+            Sheet::Override { inputs, date } => {
                 body = body
                     .child(note("This occurrence only:", cx))
-                    .child(text_input("override-amount", "Amount", &inputs[0]))
-                    .child(text_input("override-date", "Date", &inputs[1]));
+                    .child(
+                        Field::new("override-amount-field", "Amount").child(text_input(
+                            "override-amount",
+                            "Amount",
+                            &inputs[0],
+                        )),
+                    )
+                    .child(
+                        Field::new("override-date-field", "Date")
+                            .help(crate::kit::date_field::KEYS_HELP)
+                            .child(tag("override-date", date.clone()).w_full()),
+                    );
             }
-            Sheet::Void {
-                draft,
-                reason,
-                duplicate,
-                note: n,
-                candidates,
-            } => {
-                let ready = {
-                    let mut d = draft.clone();
-                    d.note = n.read(cx).value().to_string();
-                    d.ready()
-                };
-                save = Some(("Void", ready));
+            Sheet::Void { note: n } => {
                 body = body
                     .child(note(
                         crate::register::forms::void_question(
@@ -1635,27 +1688,11 @@ impl AccountPage {
                         cx,
                     ))
                     .child(
-                        tag(
-                            "void-reason",
-                            reason.element("void-reason", "Why it should not count", false),
-                        )
-                        .w_full(),
+                        Field::new("void-note-field", "Note")
+                            .optional()
+                            .child(text_input("void-note", "Note (optional)", n)),
                     );
-                if draft.reason == "duplicate" {
-                    let placeholder = match candidates {
-                        None => "Loading…",
-                        Some(c) if c.is_empty() => "No row of this amount within 7 days",
-                        Some(_) => "Pick the row it repeats",
-                    };
-                    body = body.child(note(placeholder, cx)).child(
-                        tag(
-                            "void-duplicate",
-                            duplicate.element("void-duplicate", "The row it duplicates", false),
-                        )
-                        .w_full(),
-                    );
-                }
-                body = body.child(text_input("void-note", draft.note_label(), n));
+                save = Some(("Void", true));
             }
             Sheet::Accept { note: n } => {
                 body = body
@@ -1672,20 +1709,26 @@ impl AccountPage {
                     ));
                 save = Some(("Accept adjustment", true));
             }
+            Sheet::Suggested {
+                card,
+                detail,
+                rejecting,
+            } => {
+                save = None;
+                body = body.child(self.recommended_view(id, card, detail.as_ref(), *rejecting, cx));
+            }
             Sheet::Split { editor } => {
                 save = None;
                 body = body.child(editor.clone());
             }
             Sheet::MarkPaid {
+                by,
+                pay,
                 candidates,
                 picked,
-                transfer,
             } => {
-                let no_feed = self
-                    .detail
-                    .as_ref()
-                    .is_some_and(|d| d.connection_id.is_none());
-                if no_feed && !transfer {
+                let transfer = *pay == Pay::TransferRow;
+                if *pay == Pay::AsEntered {
                     body = body.child(note(
                         format!(
                             "This account has no bank feed, so there is no bank row to match. Paid posts this as entered, {} on {}, and it counts in the balance now.",
@@ -1697,13 +1740,26 @@ impl AccountPage {
                     save = Some(("Paid", true));
                 } else {
                     body = body.child(note(
-                        "Pick the bank's row that paid it (two weeks either side):",
+                        if transfer {
+                            "Which bank transfer matches this transaction?"
+                        } else {
+                            "Which bank row paid this? (±10 days)"
+                        },
                         cx,
                     ));
                     match candidates {
                         None => body = body.child(note("Loading…", cx)),
                         Some(c) if c.is_empty() => {
-                            body = body.child(note("No bank row within two weeks.", cx))
+                            if self.sheet_error.is_none() {
+                                body = body.child(note(
+                                    if transfer {
+                                        "No matching bank transfers near that date."
+                                    } else {
+                                        "No posted rows near that date."
+                                    },
+                                    cx,
+                                ));
+                            }
                         }
                         Some(c) => {
                             let mut l = div()
@@ -1720,12 +1776,13 @@ impl AccountPage {
                                     r.payee
                                         .clone()
                                         .or(r.description.clone())
-                                        .unwrap_or_else(|| "no description".into()),
+                                        .unwrap_or_else(|| "—".into()),
                                     money(r.amount.as_deref())
                                 );
                                 l = l.child(tag(
                                     format!("paid-{i}"),
                                     ui::button(format!("paid-{i}"), words)
+                                        .selected(i == *picked)
                                         .toggled(i == *picked)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some((_, Sheet::MarkPaid { picked, .. })) =
@@ -1741,32 +1798,23 @@ impl AccountPage {
                         }
                     }
                     save = Some((
-                        if *transfer { "Link" } else { "Mark paid" },
+                        // The button carries the name of the command the person chose.
+                        if *by == Action::FindTransfer {
+                            "Link"
+                        } else {
+                            "Mark paid"
+                        },
                         candidates.as_ref().is_some_and(|c| !c.is_empty()),
                     ));
                 }
             }
-            Sheet::LinkTransfer { auto } => {
-                if let Some(r) = v
-                    .as_ref()
-                    .and_then(|v| v.recommendation(RecKind::Transfer).cloned())
-                {
-                    body = body
-                        .child(div().child(r.preview.sub.clone().unwrap_or_default()))
-                        .child(note(r.words.clone(), cx));
-                }
-                body = body.child(tag(
-                    "link-auto",
-                    ui::button("link-auto", "Link these automatically from now on")
-                        .toggled(*auto)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some((_, Sheet::LinkTransfer { auto })) = &mut this.sheet {
-                                *auto = !*auto;
-                            }
-                            cx.notify();
-                        })),
-                ));
-                save = Some(("Link transfer", true));
+            Sheet::Partners { target, rows } => {
+                body = body.child(self.partners_view(id, target, rows.as_deref(), cx));
+                save = None;
+            }
+            Sheet::LinkTransfer(link) => {
+                body = body.child(self.link_view(id, link, cx));
+                save = Some(("Link transfer", link.body().is_some()));
             }
             // Find transfer… (purser#1491): the row's pairs over its whole history, each with
             // what it is and its decisions.
@@ -1838,77 +1886,50 @@ impl AccountPage {
             }
         }
         let title = sheet.title();
-        Some(
-            div()
-                .id("row-sheet")
-                .debug_selector(|| "row-sheet".to_string())
-                .role(Role::Dialog)
-                .aria_label(format!("{title}: {row_words}"))
-                .track_focus(&self.sheet_focus)
-                .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.close_sheet(w, cx)))
-                .on_action(cx.listener(|this, _: &Send, w, cx| this.sheet_save(w, cx)))
-                .occlude()
-                // Over the page's right side, as the Bills & income form (L35, L47): the
-                // register keeps its width beneath.
-                .absolute()
-                .top_0()
-                .right_0()
-                .bottom_0()
-                .w(px(380.0))
-                .shadow_lg()
-                .p_4()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .border_l_1()
-                .border_color(hsla(t.border))
-                .bg(hsla(t.raised))
-                .child(ui::heading("sheet-title", 2, title).font_weight(gpui::FontWeight::BOLD))
-                .child(note(row_words, cx))
-                // The body scrolls; the title and the buttons stay in view.
-                .child(
-                    div()
-                        .id("row-sheet-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(body),
-                )
-                .children(
-                    self.sheet_error
-                        .clone()
-                        .map(|e| error("sheet-error", e, cx)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .when_some(save, |d, (label, ok)| {
-                            let sid = if ok { "sheet-save" } else { "sheet-save-off" };
-                            d.child(tag(
-                                sid,
-                                ui::button(sid, label)
-                                    .primary()
-                                    .disabled(!ok || self.sheet_busy)
-                                    .on_click(cx.listener(|this, _, w, cx| this.sheet_save(w, cx))),
-                            ))
-                        })
-                        .child(tag(
-                            "sheet-cancel",
-                            ui::button(
-                                "sheet-cancel",
-                                if save.is_some() { "Cancel" } else { "Close" },
-                            )
-                            .on_click(cx.listener(|this, _, w, cx| this.close_sheet(w, cx))),
-                        )),
-                )
-                .into_any_element(),
-        )
+        // The shared sheet (issue #81) over the page's right side, as the Bills & income form
+        // (L35, L47): the register keeps its width beneath.
+        let mut side = SideSheet::new("row-sheet", title)
+            .buttons("sheet")
+            .subtitle(row_words)
+            .focus(&self.sheet_focus)
+            .child(body)
+            .error(self.sheet_error.clone())
+            .on_save(ui::pressed(cx, |this, w, cx| this.sheet_save(w, cx)))
+            .on_cancel(ui::pressed(cx, |this, w, cx| this.close_sheet(w, cx)))
+            .width(px(380.0))
+            .over_page();
+        side = match save {
+            Some((label, ok)) => side
+                .save(label, ok, self.sheet_busy)
+                .destructive(matches!(sheet, Sheet::Void { .. })),
+            None => side.cancel_label("Close"),
+        };
+        Some(side.render(cx).into_any_element())
     }
 }
 
 impl Render for AccountPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.hosted {
+            return self.hosted_layer(window, cx);
+        }
+        self.open_investments(window, cx);
+        // A row whose History was asked for, once it is read.
+        if let Some(id) = self.pending_history.clone()
+            && let Some(t) = self.tx(&id)
+        {
+            self.pending_history = None;
+            self.select_id(&id, cx);
+            self.open_history(&t, cx);
+        }
+        if self.forecast.is_none() && !self.today.is_empty() {
+            // "Upcoming and estimate details" at the foot of the chart's card.
+            self.attach_forecast(cx);
+        }
+        if self.add_requested && self.detail.is_some() {
+            self.open_add_from_transactions(window, cx);
+        }
+        self.check_pending_edit(window, cx);
         self.bench_frame(window);
         if std::mem::take(&mut self.refocus) {
             window.focus(&self.focus, cx);
@@ -1923,6 +1944,23 @@ impl Render for AccountPage {
         if self.glows.prune(now) && !reduced_motion {
             window.request_animation_frame();
         }
+        // The short chart's figures sit beside its plot where the page is wide enough for both
+        // (measured on the last frame), above it otherwise.
+        let wide = self.register_box.bounds().size.width.as_f32() >= TILES_BESIDE_WIDTH;
+        if let Some(chart) = &self.chart
+            && chart.read(cx).tiles_beside() != wide
+        {
+            chart.update(cx, |c, cx| c.set_tiles_beside(wide, cx));
+        }
+        // A loan with terms shows its payoff chart in its cards, not the balance chart (the web).
+        self.payoff_instead = self
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.account_type == "loan")
+            && self
+                .options
+                .as_ref()
+                .is_some_and(|c| c.read(cx).has_loan_terms());
         // The chart folds in a short window (#50, L55), measured on the last frame's layout.
         self.fit_chart(window, cx);
         let show_chart = self.chart_shown();
@@ -1962,43 +2000,70 @@ impl Render for AccountPage {
                 })
             })
             .flatten();
+        let options_button = self.account_options_button(window, cx);
+        let star = self.favorite_star(window, cx);
         let summary = div()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(self.header(window, cx))
+            .gap_2()
+            .child(self.header(window, options_button, star, cx))
+            // Between the header and the register: a loan's or an asset's cards (`cards.rs`).
+            .children(self.account_cards(window, cx))
             .children(self.band(cx));
         let controls = div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .child(self.tabs(cx))
             .child(self.filters_row(cx))
             .children(self.search_help(cx))
-            .children(self.add_form(cx))
+            .when(self.last_edit.is_some(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(note("Transaction edit saved.", cx))
+                        .child(
+                            ui::button("undo-posted", "Undo edit")
+                                .on_press(ui::pressed(cx, |this, _, cx| this.undo_posted(cx))),
+                        ),
+                )
+            })
+            // The result of the person's last action, and a failure, as notices where they are
+            // looking (§17.4 "Feedback"); each closes with its ×.
             .children(self.saved.clone().map(|s| {
                 let trade = s == words::TRADE_RULE;
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(status("register-saved", s, cx))
-                    .when(trade, |d| {
-                        d.child(tag(
-                            "register-saved-attention",
-                            ui::button("register-saved-attention", "Needs attention").on_press(
-                                // The proposed rule waits under Category rules.
-                                |w, cx| {
-                                    let route = Route::NeedsAttention {
-                                        type_key: Some("category_rules".into()),
-                                    };
-                                    crate::shell::navigate(route, w, cx)
-                                },
-                            ),
-                        ))
+                let this = cx.entity().downgrade();
+                let mut n = Notice::success("register-saved", s).dismissible(move |_, cx| {
+                    this.update(cx, |p, cx| {
+                        p.saved = None;
+                        cx.notify()
                     })
+                    .ok();
+                });
+                if trade {
+                    // The proposed rule waits under Category rules.
+                    n = n.action("Needs attention", |w, cx| {
+                        let route = Route::NeedsAttention {
+                            type_key: Some("category_rules".into()),
+                        };
+                        crate::shell::navigate(route, w, cx)
+                    });
+                }
+                n
             }))
-            .children(self.error.clone().map(|e| error("register-error", e, cx)))
+            .children(self.offer_field(window, cx))
+            .children(self.error.clone().map(|e| {
+                let this = cx.entity().downgrade();
+                Notice::error("register-error", e).dismissible(move |_, cx| {
+                    this.update(cx, |p, cx| {
+                        p.error = None;
+                        cx.notify()
+                    })
+                    .ok();
+                })
+            }))
             .when_some(nc_note, |d, n| d.child(note(n, cx)))
             .when_some(filter, |d, day| {
                 d.child(
@@ -2015,24 +2080,50 @@ impl Render for AccountPage {
                         )),
                 )
             });
+        // A brokerage account's tabs (the web's account tabs): Holdings, Performance,
+        // Allocation and Tax are the Investments views scoped to the account; Register is the
+        // register with its views and filters.
+        let parts = self.investments.is_some().then(|| {
+            div()
+                .debug_selector(|| "account-parts".to_string())
+                .min_w_0()
+                .child(controls::tabs(
+                    "account-parts",
+                    &Part::BROKERAGE,
+                    self.part,
+                    controls::chosen(cx, |this: &mut Self, part: Part, w, cx| {
+                        this.choose_part(part, w, cx)
+                    }),
+                ))
+        });
+        let investments = match self.part {
+            Part::Investments(_) => self.investments.clone(),
+            Part::Register => None,
+        };
         // A window too short for these and three register rows scrolls them on their own,
-        // beside the register (never around it), so every control stays reachable.
+        // beside the register (never around it), so every control stays reachable. A loan's or
+        // an asset's page scrolls as one instead (`page_scrolls`): these parts take their height.
+        let whole = self.page_scrolls();
         let top = div()
             .id("account-top")
             .debug_selector(|| "account-top".to_string())
-            .flex_shrink(1.0)
-            .min_h_0()
-            .overflow_x_hidden()
-            .overflow_y_scroll()
-            .track_scroll(&self.top_scroll)
+            .when(!whole, |d| {
+                d.flex_shrink(1.0)
+                    .min_h_0()
+                    .overflow_x_hidden()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.top_scroll)
+            })
+            .when(whole, |d| d.flex_none())
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             // Its items: the header and band, the chart while it shows, the controls
             // (`AccountPage::top_part` names them).
             .child(summary)
             .children(chart)
-            .child(controls);
+            .children(parts)
+            .when(investments.is_none(), |d| d.child(controls));
         // Fixed at the bottom: Not cleared's total and the footer.
         let bottom = div()
             .flex_none()
@@ -2053,19 +2144,52 @@ impl Render for AccountPage {
             })
             .child(self.footer(cx));
         // One scroll region, the register, between the fixed parts (#50, L55).
+        // A loan's or an asset's page: the register keeps the window's height, below the cards,
+        // and the page scrolls as one to reach it.
+        let list = if whole {
+            // As tall as its rows (two at least, for the empty line), at most the window.
+            let window_tall = (window.viewport_size().height.as_f32() - 160.0)
+                .max(REGISTER_CHROME + 8.0 * ROW_HEIGHT);
+            let rows = self.paged.len().max(2) as f32;
+            let tall = (REGISTER_CHROME + rows * ROW_HEIGHT + 4.0).min(window_tall);
+            div()
+                .id("account-register-box")
+                .flex_none()
+                .h(px(tall))
+                .flex()
+                .flex_col()
+                .child(list)
+                .into_any_element()
+        } else {
+            list.into_any_element()
+        };
         let content = div()
             .id("account-content")
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_hidden()
+            .when(!whole, |d| d.overflow_hidden())
+            .when(whole, |d| {
+                d.overflow_y_scroll().track_scroll(&self.top_scroll)
+            })
             .flex()
             .flex_col()
             .gap_3()
             .p_4()
             .child(top)
-            .child(list)
-            .child(bottom);
+            .map(|d| match investments {
+                // An Investments view fills what the parts above leave.
+                Some(inv) => d.child(
+                    div()
+                        .id("account-investments")
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(inv),
+                ),
+                None => d.child(list).child(bottom),
+            });
         div()
             .id("page")
             .role(Role::Main)
@@ -2075,7 +2199,13 @@ impl Render for AccountPage {
             .flex()
             .on_action(cx.listener(|this, _: &Dismiss, w, cx| {
                 let kb = this.keyboard_split(w, cx);
-                if this.sheet.is_some() {
+                if this.menu.is_some() {
+                    // Wherever the focus went, Esc closes the open menu first.
+                    this.close_menu(w, cx);
+                } else if this.close_evidence(w, cx) {
+                } else if this.dismiss_options(w, cx) {
+                    // The Account options menu or its sheet.
+                } else if this.sheet.is_some() {
                     this.close_sheet(w, cx);
                 } else if this.split_cards.dismiss(kb.as_deref()) {
                     // Esc closes the open split card first, as the web's tooltip does.
@@ -2093,8 +2223,50 @@ impl Render for AccountPage {
             }))
             .child(content)
             .children(self.sheet_view(cx))
-            .children(self.menu_popover(cx))
+            .children(self.add_sheet(cx))
+            .children(self.evidence_sheet(cx))
+            .children(self.menu_popover(window, cx))
             .children(self.confirm_dialog(cx))
+    }
+}
+
+/// The page width (the register's, logical pixels) from which the chart's figures sit beside
+/// its plot: 14 rem of figures leave the plot about two thirds of the card.
+const TILES_BESIDE_WIDTH: f32 = 760.0;
+/// The cleared mark's column: room for its header with the arrow ("✓↑").
+const CLEARED_WIDTH: f32 = 24.0;
+
+impl AccountPage {
+    /// A hosted page draws only what opens over the list that hosts it: the row's menu, its
+    /// sheets, Add transaction and the confirmation dialog. With nothing open it is an empty
+    /// layer the list's pointer events pass through.
+    fn hosted_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        if self.add_requested && self.detail.is_some() {
+            self.open_add_from_transactions(window, cx);
+        }
+        let open = self.host_busy();
+        div()
+            .id("hosted-account")
+            .absolute()
+            .top_0()
+            .left_0()
+            .when(open, |d| d.size_full())
+            .on_action(cx.listener(|this, _: &Dismiss, w, cx| {
+                if this.menu.is_some() {
+                    this.close_menu(w, cx);
+                } else if this.sheet.is_some() {
+                    this.close_sheet(w, cx);
+                } else if this.adding.is_some() {
+                    this.close_add(w, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .children(self.sheet_view(cx))
+            .children(self.add_sheet(cx))
+            .children(self.menu_popover(window, cx))
+            .children(self.confirm_dialog(cx))
+            .children(self.account_overlays(window, cx))
     }
 }
 
@@ -2108,24 +2280,24 @@ const CATEGORY_MIN: f32 = 80.0;
 
 /// The width a whole register row needs with columns `cols` (L47, L52): the padding, the gaps,
 /// the cleared mark (when `clearing`), the measured date, amount and balance, the payee's least
-/// width, the category and History with ⋯.
+/// width, the category and ⋯ (History is in the row's menu, L78).
 fn full_row_width(cols: crate::pages::columns::RowWidths, clearing: bool) -> gpui::Pixels {
-    let mark = if clearing { 18.0 + 8.0 } else { 0.0 };
-    px(24.0 + 5.0 * 8.0 + mark + row_draw::PAYEE_MIN + category_width(false) + 96.0)
+    let mark = if clearing { CLEARED_WIDTH + 8.0 } else { 0.0 };
+    px(24.0 + 5.0 * 8.0 + mark + row_draw::PAYEE_MIN + row_draw::category_width(false) + 36.0)
         + cols.date
         + cols.amount
         + cols.balance
 }
 
 /// The width the register's narrowest complete row needs (L52): the compact row, without the
-/// balance and History, its category given way to its least width, so the date, the payee's
+/// balance, its category given way to its least width, so the date, the payee's
 /// least width, the amount and ⋯ are all whole. The agent panel docks while it leaves this much
 /// (L55).
 pub(crate) fn compact_row_width(
     cols: crate::pages::columns::RowWidths,
     clearing: bool,
 ) -> gpui::Pixels {
-    let mark = if clearing { 18.0 + 4.0 } else { 0.0 };
+    let mark = if clearing { CLEARED_WIDTH + 4.0 } else { 0.0 };
     px(24.0 + 4.0 * 4.0 + mark + row_draw::PAYEE_MIN + CATEGORY_MIN + 36.0)
         + cols.date
         + cols.amount
@@ -2137,33 +2309,19 @@ pub(crate) fn register_inset(rem: gpui::Pixels) -> gpui::Pixels {
     rem * 2.0 + px(2.0)
 }
 
-/// The category column's width: it clips its words, so it keeps fixed pixels (L52).
-fn category_width(compact: bool) -> f32 {
-    if compact { 170.0 } else { 260.0 }
-}
-
-/// One labelled fact in the header (purser#1489): a small label over its value, as the web's
-/// `Field`; a screen reader hears "Synced through: SimpleFIN".
+/// One labelled fact in the header's facts line (purser#1489): "Synced through SimpleFIN", the
+/// label quieter than its value; "Entered by hand" alone (its label, Transactions, says no
+/// more). A screen reader hears "Synced through: SimpleFIN".
 fn field(i: usize, label: String, value: String, cx: &gpui::App) -> Stateful<Div> {
     let t = tokens(cx);
     div()
         .id(SharedString::from(format!("account-field-{i}")))
+        .debug_selector(move || format!("account-field-{i}"))
         .role(Role::ListItem)
         .aria_label(format!("{label}: {value}"))
         .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(hsla(t.text_secondary))
-                .child(label.to_uppercase()),
-        )
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .child(value),
-        )
+        .items_baseline()
+        .gap_1()
+        .when(label != "Transactions", |d| d.child(label))
+        .child(div().text_color(hsla(t.text)).child(value))
 }

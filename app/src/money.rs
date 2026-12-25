@@ -1,4 +1,4 @@
-//! Money as decimal strings, end to end: the server sends amounts such as
+//! Money as decimal strings, end to end (CLAUDE.md): the server sends amounts such as
 //! `"-83.1200"`; this module formats them for display and speech without ever turning them
 //! into a binary float.
 
@@ -114,6 +114,32 @@ impl Amount {
         format!("{sign}${}.{frac}", group_thousands(&int))
     }
 
+    /// `-$1,235` style: rounded to whole units, half away from zero (only the first dropped
+    /// digit decides, as for cents).
+    fn display_whole(&self) -> String {
+        let mut digits: Vec<u8> = self.int.bytes().map(|b| b - b'0').collect();
+        if self.frac.as_bytes().first().is_some_and(|d| *d >= b'5') {
+            let mut i = digits.len();
+            loop {
+                if i == 0 {
+                    digits.insert(0, 1);
+                    break;
+                }
+                i -= 1;
+                if digits[i] == 9 {
+                    digits[i] = 0;
+                } else {
+                    digits[i] += 1;
+                    break;
+                }
+            }
+        }
+        let int: String = digits.iter().map(|d| char::from(b'0' + d)).collect();
+        let zero = int.bytes().all(|b| b == b'0');
+        let sign = if self.negative && !zero { "-" } else { "" };
+        format!("{sign}${}", group_thousands(&int))
+    }
+
     /// The words a screen reader should hear for the amount's direction.
     pub fn spoken(&self) -> String {
         spoken(self.display())
@@ -135,7 +161,12 @@ impl Amount {
             "MXN" => "MX$".into(),
             _ => format!("{code}\u{a0}"),
         };
-        let shown = self.display();
+        // A currency without minor units (the web reads them from `Intl`) shows whole units.
+        let shown = if ZERO_DECIMAL.contains(&code.as_str()) {
+            self.display_whole()
+        } else {
+            self.display()
+        };
         match shown.strip_prefix("-$") {
             Some(rest) => format!("-{symbol}{rest}"),
             None => format!("{symbol}{}", &shown[1..]),
@@ -147,6 +178,9 @@ impl Amount {
         spoken(self.display_in(currency))
     }
 }
+
+/// Currencies with no minor units, shown in whole units as the web shows them.
+const ZERO_DECIMAL: [&str; 5] = ["JPY", "KRW", "VND", "CLP", "ISK"];
 
 pub fn spoken(shown: String) -> String {
     match shown.strip_prefix('-') {

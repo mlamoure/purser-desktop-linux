@@ -3,14 +3,24 @@
 //! page sends to Purser, so the page has one code path. It is not Purser: occurrences are simple
 //! steps from the start date, enough to exercise every control. All names are made up.
 
-use super::api::{Account, Instance, Schedule};
+use super::api::{Account, BankText, Instance, Schedule};
 use super::cadence::{param, rrule_params};
 use super::dates;
+use super::form::{from_units, to_units};
 use serde_json::{Value, json};
 
 /// The synthetic data's today (the desktop suite's seed date), so screenshots and tests are
 /// stable.
 pub const TODAY: &str = "2026-12-13";
+
+/// The bank transactions the match preview compares: (date, bank text, amount).
+const PREVIEW_ROWS: [(&str, &str, &str); 5] = [
+    ("2026-12-12", "NORTHWIND GROCERS 0042", "-64.20"),
+    ("2026-12-03", "EXAMPLE STREAMING", "-15.99"),
+    ("2026-11-18", "LUCERNE UTIL ONLINE PMT", "-86.00"),
+    ("2026-11-02", "LUCERNE UTIL ONLINE PMT", "-86.00"),
+    ("2026-10-18", "LUCERNE UTIL ONLINE PMT", "-91.40"),
+];
 
 pub struct Synthetic {
     accounts: Vec<Account>,
@@ -18,6 +28,8 @@ pub struct Synthetic {
     schedules: Vec<(Schedule, Vec<Instance>)>,
     next_id: u64,
     pub suggestions: i64,
+    /// A server of the release before the list of bank texts and its preview.
+    pub one_text: bool,
 }
 
 /// A refused request: the status and the server's `detail`.
@@ -94,6 +106,7 @@ impl Synthetic {
             schedules: Vec::new(),
             next_id: 1,
             suggestions: 2,
+            one_text: false,
         };
         let seed = [
             json!({"account": "assets.everyday_checking", "payee": "Example Property Co", "category": "expenses.housing.rent",
@@ -153,18 +166,16 @@ impl Synthetic {
             ("GET", ["categories"]) => {
                 Ok(serde_json::to_value(&self.categories).unwrap_or_default())
             }
+            ("GET", ["payees"]) => Ok(crate::payees::synthetic(query)),
             ("GET", ["suggestions", "counts"]) => Ok(json!({"total": self.suggestions})),
             ("POST", ["schedules", "detect"]) => {
                 let refreshed = self.schedules.len();
                 Ok(json!({"created": 0, "refreshed": refreshed, "suggestions": []}))
             }
-            ("GET", ["schedules", "payee-match-preview"]) => Ok(self.preview(
-                qv("mode")
-                    .first()
-                    .map(String::as_str)
-                    .unwrap_or("automatic"),
-                qv("text").first().map(String::as_str).unwrap_or(""),
-            )),
+            ("POST", ["schedules", "match-preview"]) if self.one_text => {
+                Err((405, "Method Not Allowed".into()))
+            }
+            ("POST", ["schedules", "match-preview"]) => self.preview(body),
             ("GET", ["schedules"]) => {
                 let wanted = qv("status");
                 let list: Vec<&Schedule> = self
@@ -313,33 +324,116 @@ impl Synthetic {
         Ok(serde_json::to_value(&*s).unwrap_or_default())
     }
 
-    fn preview(&self, mode: &str, text: &str) -> Value {
-        let rows = [
-            ("LUCERNE UTIL ONLINE PMT", "2026-11-18", 1),
-            ("EXAMPLE STREAMING", "2026-11-09", 12),
-            ("NORTHWIND GROCERS 0042", "2026-12-12", 40),
-        ];
-        let rule = mode != "automatic" && !text.trim().is_empty();
-        let t = text.trim().to_ascii_uppercase();
+    /// The account's recent bank transactions held to the form's three criteria, a small stand-in
+    /// for the server's reading: whole words, exact figures, and the days from the day of month
+    /// in the rule.
+    fn preview(&self, b: &Value) -> Result<Value, Refused> {
+        let units = |v: &Value| v.as_str().and_then(to_units);
+        if b["account"].as_str().is_none() || (b["rrule"].is_null() && b["once"] != true) {
+            return Err((
+                422,
+                "send rrule, or once=true for a one-time schedule".into(),
+            ));
+        }
+        let other = b["counterparty_account"]
+            .as_str()
+            .and_then(|p| self.account_by_path(p))
+            .map(|a| a.name.clone());
+        let payee = b["payee"].as_str().or(b["memo"].as_str());
+        let expected = units(&b["amount"]);
+        let allowed = match b["amount_match"].as_str() {
+            Some("within") => {
+                let share = expected.unwrap_or(0).abs() * units(&b["within_percent"]).unwrap_or(0)
+                    / 1_000_000;
+                Some(units(&b["within_amount"]).unwrap_or(0).max(share))
+            }
+            Some("any") => None,
+            _ => Some(0),
+        };
+        let range = expected.zip(allowed).map(|(e, a)| {
+            if e < 0 {
+                (e - a, (e + a).min(0))
+            } else {
+                ((e - a).max(0), e + a)
+            }
+        });
+        let rule = b["rrule"].as_str().unwrap_or_default();
+        let due: Option<i64> = rule
+            .split_once("BYMONTHDAY=")
+            .and_then(|(_, d)| d.split([';', '\n', ',']).next()?.parse().ok());
+        let days = b["match_days"].as_i64().unwrap_or(3);
+        let words = |t: &str| -> Vec<String> {
+            t.to_uppercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        let has = |row: &str, text: &str, anywhere: bool| {
+            let (row, text) = (words(row), words(text));
+            if text.is_empty() {
+                false
+            } else if anywhere {
+                row.join(" ").contains(&text.join(" "))
+            } else {
+                row.windows(text.len()).any(|w| w == text)
+            }
+        };
+        let agrees = |row: &str| match b["payee_match"].as_str() {
+            Some("contains") => b["payee_match_texts"].as_array().is_some_and(|l| {
+                l.iter().any(|t| {
+                    has(
+                        row,
+                        t["text"].as_str().unwrap_or_default(),
+                        t["anywhere"] == true,
+                    )
+                })
+            }),
+            Some("equals") => {
+                words(row)
+                    == words(
+                        b["payee_match_texts"][0]["text"]
+                            .as_str()
+                            .unwrap_or_default(),
+                    )
+            }
+            _ => match (payee, &other) {
+                (Some(p), _) => has(row, p, false),
+                (None, Some(name)) => has(row, name, false),
+                (None, None) => false,
+            },
+        };
         let mut matched = 0;
-        let out: Vec<Value> = rows
+        let rows: Vec<Value> = PREVIEW_ROWS
             .iter()
-            .map(|(p, d, n)| {
-                let m = rule.then(|| {
-                    if mode == "equals" {
-                        *p == t
-                    } else {
-                        p.split_whitespace()
-                            .any(|w| t.split_whitespace().any(|x| x == w))
-                    }
-                });
-                if m == Some(true) {
-                    matched += 1;
-                }
-                json!({"payee": p, "description": null, "last_date": d, "count": n, "matches": m})
+            .enumerate()
+            .map(|(ix, (date, text, amount))| {
+                let paid = to_units(amount).unwrap_or(0);
+                let day: i64 = date[8..].parse().unwrap_or(0);
+                let bank_text = agrees(text);
+                let amount_ok = match (expected, range) {
+                    (None, _) => true,
+                    (Some(e), None) => e.signum() == paid.signum(),
+                    (Some(_), Some((low, high))) => (low..=high).contains(&paid),
+                };
+                let date_ok = due.is_none_or(|d| (day - d).abs() <= days);
+                let matches = bank_text && amount_ok && date_ok;
+                matched += i64::from(matches);
+                json!({"transaction_id": format!("preview-{ix}"), "date": date, "payee": null,
+                       "description": text, "amount": amount, "bank_text_agrees": bank_text,
+                       "amount_agrees": amount_ok, "date_agrees": date_ok, "matches": matches})
             })
             .collect();
-        json!({"rows": out, "matched": matched, "scanned": rows.len()})
+        Ok(json!({
+            "rows": rows, "matched": matched, "scanned": PREVIEW_ROWS.len(),
+            "expected_amount": expected.map(from_units),
+            "expected_basis": expected.map(|_| "fixed"),
+            "amount_low": range.map(|r| from_units(r.0)),
+            "amount_high": range.map(|r| from_units(r.1)),
+            "transfer_text": other.filter(|_| payee.is_none()).map(|name| {
+                json!({"account_name": name, "transfer_words": expected.is_some_and(|e| e > 0)})
+            }),
+        }))
     }
 
     fn create(&mut self, b: &Value) -> Result<Value, Refused> {
@@ -410,7 +504,6 @@ impl Synthetic {
             ("estimate_basis", &mut s.estimate_basis),
             ("within_amount", &mut s.within_amount),
             ("within_percent", &mut s.within_percent),
-            ("payee_match_text", &mut s.payee_match_text),
             ("payment_amount", &mut s.payment_amount),
             ("later_estimate", &mut s.later_estimate),
             ("ends_on", &mut s.ends_on),
@@ -433,6 +526,23 @@ impl Synthetic {
         }
         if let Some(Some(v)) = text("payee_match") {
             s.payee_match = Some(v);
+        }
+        if self.one_text && b.get("payee_match_texts").is_some() {
+            return Err((
+                422,
+                "payee_match_texts: Extra inputs are not permitted".into(),
+            ));
+        }
+        if let Some(texts) = b.get("payee_match_texts") {
+            s.payee_match_texts =
+                serde_json::from_value(texts.clone()).map_err(|e| (422, e.to_string()))?;
+        }
+        if let Some(Some(t)) = text("add_payee_match_text") {
+            s.payee_match = Some("contains".into());
+            s.payee_match_texts.push(BankText {
+                text: t,
+                anywhere: false,
+            });
         }
         if let Some(n) = b.get("match_days").and_then(Value::as_i64) {
             s.match_days = Some(n);
@@ -559,6 +669,7 @@ fn estimated_certainty() -> super::api::Certainty {
         evidence_value: None,
     };
     super::api::Certainty {
+        slot: None,
         status: "estimated".into(),
         amount_estimated: true,
         date_estimated: false,

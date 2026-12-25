@@ -76,7 +76,7 @@ impl Cadence {
             Cadence::Monthly => "Monthly",
             Cadence::Quarterly => "Every 3 months",
             Cadence::Yearly => "Yearly",
-            Cadence::Custom => "Custom rule (advanced)",
+            Cadence::Custom => "Custom rule",
         }
     }
 

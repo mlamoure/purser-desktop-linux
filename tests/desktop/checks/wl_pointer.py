@@ -114,6 +114,16 @@ def main() -> int:
             wl.send(pointer, 4)  # frame
             wl.roundtrip()
             print("scrolled", flush=True)
+        elif len(parts) == 2 and parts[0] == "button":
+            # A click where the pointer is: 272 is the left button, 273 the right.
+            ms = int((time.monotonic() - start) * 1000) & 0xFFFFFFFF
+            for state in (1, 0):
+                wl.send(pointer, 2, struct.pack("<III", ms, int(parts[1]), state))  # button
+                wl.send(pointer, 4)  # frame
+                wl.roundtrip()
+                time.sleep(0.08)
+                ms += 80
+            print("clicked", flush=True)
     wl.send(pointer, 8)  # destroy
     wl.roundtrip()
     return 0

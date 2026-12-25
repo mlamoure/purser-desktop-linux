@@ -24,6 +24,7 @@ pub enum Request {
         start: Day,
         end: Day,
         limit: u32,
+        accounts: Vec<(String, String)>,
         previous: Option<(Day, Day)>,
     },
     Budget {
@@ -42,6 +43,7 @@ impl Request {
             start: today.month_start(),
             end: today.clone(),
             limit: 5,
+            accounts: vec![],
             previous: Some((ps, pe)),
         }
     }
@@ -55,7 +57,20 @@ impl Request {
                 end,
                 limit,
                 previous,
-            } => read::spending_path(start, end, *limit, previous.as_ref().map(|(a, b)| (a, b))),
+                accounts,
+            } => {
+                let mut path =
+                    read::spending_path(start, end, *limit, previous.as_ref().map(|(a, b)| (a, b)));
+                if !accounts.is_empty() {
+                    path.push('&');
+                    path.push_str(
+                        &url::form_urlencoded::Serializer::new(String::new())
+                            .extend_pairs(accounts.iter().map(|(k, v)| (k, v)))
+                            .finish(),
+                    );
+                }
+                path
+            }
             Request::Budget { budget_id, period } => {
                 read::budget_path(budget_id, period.as_deref())
             }
@@ -111,6 +126,8 @@ impl Request {
                 let owed = account_id.contains("card") || account_id.contains("loan");
                 Chart::Balance(parse(if owed {
                     SYNTHETIC_BALANCE_OWED
+                } else if account_id.contains("brokerage") {
+                    SYNTHETIC_BALANCE_BROKERAGE
                 } else {
                     SYNTHETIC_BALANCE
                 }))
@@ -134,6 +151,8 @@ impl Request {
 
 pub const SYNTHETIC_BALANCE: &str = include_str!("synthetic/balance.json");
 pub const SYNTHETIC_BALANCE_OWED: &str = include_str!("synthetic/balance-card.json");
+/// A brokerage account's year, with its "Starting value plus money added" (#1344).
+pub const SYNTHETIC_BALANCE_BROKERAGE: &str = include_str!("synthetic/balance-brokerage.json");
 pub const SYNTHETIC_NET_WORTH: &str = include_str!("synthetic/net-worth.json");
 pub const SYNTHETIC_SPENDING: &str = include_str!("synthetic/spending.json");
 pub const SYNTHETIC_BUDGET: &str = include_str!("synthetic/budget.json");

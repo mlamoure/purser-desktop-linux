@@ -69,23 +69,10 @@ enum Form {
     Evidence,
 }
 
-const SOURCES: [&str; 8] = [
-    "history",
-    "statement",
-    "payroll",
-    "invoice",
-    "approval",
-    "user",
-    "agent",
-    "other",
-];
-
 pub(super) struct Panel {
     /// The row it is open under (`account:schedule`).
     pub key: String,
     pub schedule_id: String,
-    /// The schedule's name for anchors (its payee, else its name).
-    pub name: String,
     card_payment: bool,
     detail: Option<ScheduleDetail>,
     error: Option<String>,
@@ -167,7 +154,6 @@ impl BillsPage {
         self.panel = Some(Panel {
             key: key.to_string(),
             schedule_id: s.id.clone(),
-            name: s.payee.clone().unwrap_or_else(|| s.name.clone()),
             card_payment,
             detail: None,
             error: None,
@@ -550,7 +536,7 @@ impl BillsPage {
             },
         );
         let source_choice = Choice::new(
-            SOURCES.iter().map(|s| Opt::new(*s, *s)).collect(),
+            super::widgets::evidence_sources(),
             "user",
             false,
             window,
@@ -586,7 +572,7 @@ impl BillsPage {
         cx.notify();
     }
 
-    fn save_evidence(&mut self, cx: &mut Context<Self>) {
+    fn save_evidence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(e) = self.panel.as_ref().and_then(|p| p.evidence.as_ref()) else {
             return;
         };
@@ -606,6 +592,7 @@ impl BillsPage {
         let Some(b) = self.backend.clone() else {
             return;
         };
+        let (handle, focus) = (window.window_handle(), self.focus.clone());
         send(
             self,
             b,
@@ -614,8 +601,18 @@ impl BillsPage {
             Some(body),
             cx,
             move |this, r, cx| {
-                if let Some(e) = this.panel.as_mut().and_then(|p| p.evidence.as_mut()) {
-                    e.saved = r.is_ok();
+                if r.is_ok() {
+                    // Saved: the form closes and the focus goes back to the occurrence, as the
+                    // web closes it (B5). A failure keeps it open with the server's words.
+                    if let Some(p) = this.panel.as_mut() {
+                        p.evidence = None;
+                    }
+                    this.select_key(&Item::Occurrence { tx: tx.clone() }, cx);
+                    cx.defer(move |cx| {
+                        handle.update(cx, |_, w, cx| w.focus(&focus, cx)).ok();
+                    });
+                } else if let Some(e) = this.panel.as_mut().and_then(|p| p.evidence.as_mut()) {
+                    e.saved = false;
                     e.error = r.as_ref().err().map(|f| f.words.clone());
                 }
                 report::event(
@@ -644,7 +641,7 @@ impl BillsPage {
         let mut col = div()
             .id(SharedString::from(format!("bills-panel-{}", p.key)))
             .role(Role::Group)
-            .aria_label(format!("Occurrences of {}", p.name))
+            .aria_label(format!("Occurrences of {}", self.who(&p.key)))
             .ml_4()
             .mt_1()
             .p_2()
@@ -711,20 +708,52 @@ impl BillsPage {
                 })),
             ));
             if open {
-                col = col.children(d.matched_instances.iter().map(|m| {
-                    note(
-                        format!(
-                            "{} · {}{}",
+                // Each matched occurrence: its date and amount, and its certainty as the same
+                // disclosure the upcoming ones have (the original estimate beside the actual).
+                for m in &d.matched_instances {
+                    let tx = m.transaction_id.clone();
+                    let shown = p.details.contains(&tx);
+                    let mut line = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .child(format!(
+                            "{} · {}",
                             format_date(Some(&m.date)),
-                            money(m.amount.as_deref()),
-                            m.certainty
-                                .as_ref()
-                                .map(|c| format!(" · {}", certainty_label(c)))
-                                .unwrap_or_default()
-                        ),
-                        cx,
-                    )
-                }));
+                            money(m.amount.as_deref())
+                        ));
+                    if let Some(c) = &m.certainty {
+                        let label = certainty_label(c);
+                        let t9 = tx.clone();
+                        line = line.child(tag(
+                            format!("bills-matched-details-{tx}"),
+                            ui::button(
+                                format!("bills-matched-details-{tx}"),
+                                format!("{} {label}", if shown { "▾" } else { "▸" }),
+                            )
+                            .xsmall()
+                            .outline()
+                            .accessibility_label(format!(
+                                "{label}, {}",
+                                if shown { "expanded" } else { "collapsed" }
+                            ))
+                            .on_press(ui::pressed(cx, move |this, _, cx| {
+                                this.toggle_details(t9.clone(), cx)
+                            })),
+                        ));
+                    }
+                    let mut block = div().flex().flex_col().gap_1().child(line);
+                    if shown && let Some(c) = &m.certainty {
+                        block = block.children(
+                            certainty_details(c)
+                                .into_iter()
+                                .map(|l| note(l, cx).text_xs()),
+                        );
+                    }
+                    col = col.child(block);
+                }
             }
         }
         if let Some(e) = &p.error {
@@ -762,7 +791,7 @@ impl BillsPage {
         let more = expected.then(|| {
             self.more_button(
                 Item::Occurrence { tx: tx.clone() },
-                &format!("{}, {}", p.name, format_date(Some(&i.date))),
+                &format!("{}, {}", self.who(&p.key), format_date(Some(&i.date))),
                 cx,
             )
         });
@@ -1107,22 +1136,35 @@ impl BillsPage {
                         cx,
                     ))
                     .child(note("Only this dimension of this occurrence changes. Confirmation does not post a transaction.", cx).text_xs())
-                    .child(tag(
-                        "bills-evidence-save",
-                        ui::button(
-                            // A new element when it becomes enabled (see the form's Save).
-                            if ready { "bills-evidence-save" } else { "bills-evidence-save-off" },
-                            "Save evidence",
-                        )
-                            .primary()
-                            .disabled(!ready)
-                            .on_press(ui::pressed(cx, move |this, _, cx| {
-                                if ready {
-                                    this.save_evidence(cx)
-                                }
-                            })),
-
-                    ))
+                    // Save evidence and Cancel side by side (B5).
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(tag(
+                                "bills-evidence-save",
+                                ui::button(
+                                    // A new element when it becomes enabled (see the form's Save).
+                                    if ready { "bills-evidence-save" } else { "bills-evidence-save-off" },
+                                    "Save evidence",
+                                )
+                                .primary()
+                                .disabled(!ready)
+                                .on_press(ui::pressed(cx, move |this, w, cx| {
+                                    if ready {
+                                        this.save_evidence(w, cx)
+                                    }
+                                })),
+                            ))
+                            .child(tag(
+                                "bills-evidence-cancel",
+                                ui::button("bills-evidence-cancel", "Cancel").on_press(
+                                    ui::pressed(cx, |this, w, cx| {
+                                        this.cancel_form(Form::Evidence, w, cx)
+                                    }),
+                                ),
+                            )),
+                    )
                     .when_some(e.error.clone(), |d, err| d.child(error("bills-evidence-error", err, cx)))
                     .when(e.saved, |d| d.child(status("bills-evidence-saved", "Evidence saved.", cx))),
             );

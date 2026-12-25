@@ -70,10 +70,7 @@ pub fn month_name(day: &str) -> String {
 
 /// "2026-12-01" → "Dec 1": a day in a short list where the year is plain (`shortDay`).
 pub fn short_day(day: &str) -> String {
-    parts(day).map_or_else(
-        || day.to_string(),
-        |(_, m, d)| format!("{} {d}", &MONTHS[m - 1][..3]),
-    )
+    crate::kit::values::short_day(day)
 }
 
 /// "2026-11-17" → "Nov 17, 2026" (`formatDate`).
@@ -85,29 +82,7 @@ pub fn format_date(day: &str) -> String {
 /// "14 minutes ago", "1 hour ago", "yesterday", "last week", "3 months ago". An instant ahead
 /// of `now` reads as "just now".
 pub fn relative_time(unix: i64, now: i64) -> String {
-    const UNITS: [(&str, i64, &str); 6] = [
-        ("year", 365 * 24 * 3600, "last year"),
-        ("month", 30 * 24 * 3600, "last month"),
-        ("week", 7 * 24 * 3600, "last week"),
-        ("day", 24 * 3600, "yesterday"),
-        ("hour", 3600, ""),
-        ("minute", 60, ""),
-    ];
-    let seconds = now - unix;
-    if seconds < 60 {
-        return "just now".into();
-    }
-    for (unit, size, last) in UNITS {
-        if seconds >= size {
-            let n = seconds / size;
-            return match n {
-                1 if !last.is_empty() => last.to_string(),
-                1 => format!("1 {unit} ago"),
-                n => format!("{n} {unit}s ago"),
-            };
-        }
-    }
-    "just now".into()
+    crate::kit::values::relative_time(unix, now)
 }
 
 /// The Overview header's bank feed line: "Bank feed synced 2 minutes ago" from the newest
@@ -232,6 +207,7 @@ fn split_lines(t: &Txn) -> Vec<crate::splits::Line<'_>> {
             target: &l.target,
             amount: &l.amount,
             unbacked: l.unbacked,
+            change: None,
         })
         .collect()
 }

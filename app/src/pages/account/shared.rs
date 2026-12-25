@@ -13,6 +13,7 @@
 
 use super::send;
 use crate::accounts::ApiConnection;
+use crate::net::NetError;
 use crate::reads::{self, Body, Watch};
 use crate::register::Backend;
 use crate::register::window::Paged;
@@ -184,7 +185,7 @@ impl Shared {
             cx,
             move |this, r, cx| {
                 if this.epoch == epoch {
-                    this.apply(list, r.map_err(|f| f.words), cx);
+                    this.apply(list, r.map_err(|f| NetError::Other(f.words)), cx);
                 }
             },
         );

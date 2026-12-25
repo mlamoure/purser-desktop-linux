@@ -19,16 +19,18 @@
 use crate::agent::api::ApiAnchor;
 use crate::appearance::{hsla, tokens};
 use crate::attention::model::{
-    Act, ActId, AnchorOf, Card, CardKind, Chip, Effect, Model, PanelView, ReadKey, Sort, Style,
-    Then, Tone,
+    Act, ActId, AnchorOf, Card, CardKind, Chip, Effect, Model, OfferKey, OfferView, PanelView,
+    ReadKey, Sort, Style, Then, Tone,
 };
 use crate::attention::{Backend, synthetic};
 use crate::commands::{
     CommandId, Dismiss, ItemAction, LIST, OpenItem, SelectFirst, SelectLast, SelectNext, SelectPrev,
 };
+use crate::kit::page_header::PageHeader;
 use crate::live::{self, LiveEvent};
 use crate::nav::Route;
 use crate::pages::Page;
+use crate::pages::bank_text_offer::{OfferEvent, OfferField};
 use crate::report;
 use crate::shell::state::AppState;
 use crate::shell::{
@@ -69,7 +71,12 @@ impl SearchableListItem for AccountChoice {
 /// A read's path and query.
 type Request = (String, Vec<(String, String)>);
 
+mod editor;
+
 pub struct AttentionPage {
+    editor: Option<editor::Editor>,
+    /// Where the focus goes back to when the editor's sheet closes.
+    edit_return: crate::kit::sheet::Return,
     state: Entity<AppState>,
     focus: FocusHandle,
     panel_focus: FocusHandle,
@@ -83,6 +90,8 @@ pub struct AttentionPage {
     sort_select: Entity<SelectState<Vec<SharedString>>>,
     accounts_shown: Vec<String>,
     fields: HashMap<&'static str, Entity<InputState>>,
+    /// The bank texts offered on the cards.
+    offers: HashMap<OfferKey, Entity<OfferField>>,
     fields_for: Option<String>,
     /// Bumped when the page closes or the filter changes, so a late answer is dropped.
     generation: u64,
@@ -90,6 +99,19 @@ pub struct AttentionPage {
     opened: Option<String>,
     /// Set when this is the Overview's Needs attention card rather than the page.
     preview: Option<Preview>,
+    /// The scroll position a restored view (history, §17.4) brings back once the cards are
+    /// there.
+    pending_scroll: Option<gpui::Point<gpui::Pixels>>,
+}
+
+/// What Back and Forward bring back (`Page::save_view`): the filters, the focused card and the
+/// scroll position.
+struct AttentionView {
+    selected_type: Option<String>,
+    account: String,
+    sort: Sort,
+    card: Option<String>,
+    scroll: gpui::Point<gpui::Pixels>,
 }
 
 /// The Overview card's selection before it has a tab: a level no type is in, so the model
@@ -182,6 +204,8 @@ impl AttentionPage {
         })
         .detach();
         let mut this = AttentionPage {
+            editor: None,
+            edit_return: Default::default(),
             state,
             focus: cx.focus_handle().tab_stop(true),
             panel_focus: cx.focus_handle().tab_stop(true),
@@ -194,10 +218,12 @@ impl AttentionPage {
             sort_select,
             accounts_shown: Vec::new(),
             fields: HashMap::new(),
+            offers: HashMap::new(),
             fields_for: None,
             generation: 0,
             opened: opened.clone(),
             preview,
+            pending_scroll: None,
         };
         // Opened on one type: its chip is pressed and only its reads are made. The Overview's
         // card reads nothing but the summary until it has a tab.
@@ -328,9 +354,22 @@ impl AttentionPage {
                         self.write(method, path, body, then, window, cx);
                     }
                 }
+                Effect::FeedSettings(route) => shell::feed_settings(route, window, cx),
                 Effect::Navigate(route) => shell::navigate(route, window, cx),
+                Effect::OpenRow(route, row) => shell::open_transaction(route, &row, window, cx),
                 Effect::FocusPanel => window.focus(&self.panel_focus, cx),
                 Effect::FocusList => window.focus(&self.focus, cx),
+            }
+        }
+        if let Some(editor) = &self.editor {
+            let key = format!("s:{}", editor.suggestion.id);
+            if editor.saving && !self.model.busy.contains(&key) {
+                if !self.model.errors.contains_key(&key) {
+                    self.editor = None;
+                    self.edit_return.restore(&self.focus, window, cx);
+                } else if let Some(editor) = &mut self.editor {
+                    editor.saving = false;
+                }
             }
         }
         self.after_change(window, cx);
@@ -349,7 +388,9 @@ impl AttentionPage {
             return;
         };
         let generation = self.generation;
-        let rx = crate::net::spawn(async move { backend.read(path, query, body).await });
+        let rx = backend
+            .clone()
+            .run(async move { backend.read(path, query, body).await });
         cx.spawn_in(window, async move |this, cx| {
             let result = rx
                 .recv()
@@ -364,7 +405,10 @@ impl AttentionPage {
                     Err(e) => {
                         // A revoked grant or a changed identity is the app's to handle.
                         this.state.update(cx, |s, cx| s.request_failed(&e, cx));
-                        Err(e.to_string())
+                        // The card says it as a sentence (§17.4), never the server's raw text.
+                        let (sentence, raw) = crate::kit::notice::error_sentence(&e);
+                        log::warn!("attention read failed: {raw}");
+                        Err(sentence)
                     }
                 };
                 this.read_landed(&key, &r, cx);
@@ -389,7 +433,9 @@ impl AttentionPage {
             return;
         };
         let p = path.clone();
-        let rx = crate::net::spawn(async move { backend.write(method, p, body).await });
+        let rx = backend
+            .clone()
+            .run(async move { backend.write(method, p, body).await });
         cx.spawn_in(window, async move |this, cx| {
             let result = rx
                 .recv()
@@ -400,7 +446,9 @@ impl AttentionPage {
                     Ok(a) => Ok(a),
                     Err(e) => {
                         this.state.update(cx, |s, cx| s.request_failed(&e, cx));
-                        Err(e.to_string())
+                        let (sentence, raw) = crate::kit::notice::error_sentence(&e);
+                        log::warn!("attention write failed: {raw}");
+                        Err(sentence)
                     }
                 };
                 this.call_landed(
@@ -497,9 +545,13 @@ impl AttentionPage {
         if !keep {
             self.selected = cards.first().map(|c| c.key.clone());
         }
+        if keep && let Some(offset) = self.pending_scroll.take() {
+            self.scroll.set_offset(offset);
+        }
         self.sync_live(cx);
         self.sync_accounts(window, cx);
         self.sync_fields(window, cx);
+        self.sync_offers(window, cx);
         cx.notify();
     }
 
@@ -613,6 +665,66 @@ impl AttentionPage {
             s.set_items(items, window, cx);
             s.set_selected_index(Some(IndexPath::new(current)), window, cx);
         });
+    }
+
+    /// The fields of the bank texts the cards offer: made with the offer, gone with it.
+    fn sync_offers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let views: Vec<OfferView> = self
+            .model
+            .cards()
+            .into_iter()
+            .flat_map(|c| c.offers)
+            .collect();
+        self.offers.retain(|k, f| {
+            views
+                .iter()
+                .any(|v| v.key == *k && v.offer == f.read(cx).offer)
+        });
+        // A decided card changes its place in the list: the one that now has an offer is brought
+        // back into view.
+        let new = views.iter().find(|v| !self.offers.contains_key(&v.key));
+        if let Some(host) = new.map(|v| v.key.host.clone())
+            && let Some(ix) = self
+                .view_cards()
+                .iter()
+                .position(|c| c.offers.iter().any(|o| o.key.host == host))
+        {
+            self.scroll.scroll_to_item(ix);
+        }
+        for v in views {
+            let k = v.key.clone();
+            let field = self.offers.entry(k.clone()).or_insert_with(|| {
+                let mut id = format!("offer {} {}", k.host, k.schedule);
+                if !k.expected.is_empty() {
+                    id = format!("{id} {}", k.expected);
+                }
+                let offer = v.offer.clone();
+                let field = cx.new(|cx| OfferField::new(id, offer, v.named, false, window, cx));
+                cx.subscribe_in(&field, window, move |this, _, ev, window, cx| {
+                    let e = match ev {
+                        // The keyboard stays in the field.
+                        OfferEvent::Edited => return this.model.offer_edited(&k),
+                        OfferEvent::Add(text) => {
+                            report::event(
+                                cx,
+                                "bank_text_added",
+                                serde_json::json!({"schedule": k.schedule}),
+                            );
+                            this.model.also_match(&k, text)
+                        }
+                        OfferEvent::Close => {
+                            this.model.drop_offer(&k);
+                            Vec::new()
+                        }
+                    };
+                    window.focus(&this.focus, cx);
+                    this.run(e, window, cx);
+                })
+                .detach();
+                field
+            });
+            field.update(cx, |f, cx| f.set_state(v.busy, v.error, cx));
+        }
     }
 
     /// The open panel's text fields: made when it opens, filled from the model.
@@ -751,6 +863,10 @@ impl AttentionPage {
         if let Some(ix) = self.view_cards().iter().position(|c| c.key == key) {
             self.scroll.scroll_to_item(ix);
         }
+        if matches!(a.id, ActId::EditSuggestion) {
+            self.start_edit(&key, window, cx);
+            return;
+        }
         let e = if matches!(a.id, ActId::Retry)
             && key.starts_with("x:")
             && self.model.summary.ready().is_none()
@@ -798,8 +914,8 @@ impl AttentionPage {
             "item_opened",
             serde_json::json!({"page": "needs-attention", "item": card.key, "route": card.open.as_ref().map(Route::kind)}),
         );
-        if let Some(route) = card.open {
-            shell::navigate(route, window, cx);
+        if let Some(e) = card.open_effect() {
+            self.run(vec![e], window, cx);
         }
     }
 }
@@ -865,6 +981,52 @@ impl Page for AttentionPage {
         ]
     }
 
+    fn draws_header(&self) -> bool {
+        self.preview.is_none()
+    }
+
+    fn save_view(&self, _window: &Window, _cx: &App) -> Option<crate::pages::ViewState> {
+        if self.preview.is_some() {
+            return None;
+        }
+        Some(crate::pages::ViewState::new(AttentionView {
+            selected_type: self.model.selected.clone(),
+            account: self.model.account.clone(),
+            sort: self.model.sort,
+            card: self.selected.clone(),
+            scroll: self.scroll.offset(),
+        }))
+    }
+
+    fn restore_view(
+        &mut self,
+        view: crate::pages::ViewState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = view.take::<AttentionView>() else {
+            return;
+        };
+        if v.sort != self.model.sort {
+            if let Some(ix) = Sort::ALL.iter().position(|s| *s == v.sort) {
+                self.sort_select.update(cx, |s, cx| {
+                    s.set_selected_index(Some(IndexPath::new(ix)), window, cx)
+                });
+            }
+            self.set_sort(v.sort, window, cx);
+        }
+        if v.account != self.model.account {
+            self.accounts_shown.clear();
+            self.set_account(v.account, window, cx);
+        }
+        if v.selected_type != self.model.selected {
+            self.select_type(v.selected_type, window, cx);
+        }
+        self.selected = v.card;
+        self.pending_scroll = Some(v.scroll);
+        self.after_change(window, cx);
+    }
+
     fn anchor(&self, window: &Window, cx: &App) -> Option<Anchor> {
         if !(self.focus.contains_focused(window, cx)
             || self.panel_focus.contains_focused(window, cx))
@@ -894,12 +1056,15 @@ fn tone_colour(tone: Tone, t: &crate::theme::Tokens) -> gpui::Hsla {
     }
 }
 
+/// A card's button in the kit's looks (§17.4 "Controls"): a link goes somewhere.
 fn styled(b: Button, style: Style) -> Button {
+    use crate::kit::controls::{Kind, styled as kit};
     match style {
-        Style::Primary => b.primary(),
-        Style::Outline => b.outline(),
-        Style::Ghost => b.ghost(),
-        Style::Danger => b.danger(),
+        Style::Primary => kit(b, Kind::Main),
+        Style::Outline => kit(b, Kind::Standard),
+        Style::Ghost => kit(b, Kind::Quiet),
+        Style::Danger => kit(b, Kind::Destructive),
+        Style::Link => b.link().role(Role::Link),
     }
 }
 
@@ -981,7 +1146,10 @@ impl AttentionPage {
         }
     }
 
+    /// A type chip: a toggle chip with the type's count; a problem type carries the warning dot
+    /// (the web's marker), so problems read as problems before their words do.
     fn chip_el(&self, chip: &Chip, ix: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
         let label = match chip.count {
             Some(n) => format!("{}  {n}", chip.title),
             None => chip.title.clone(),
@@ -993,20 +1161,81 @@ impl AttentionPage {
             chip.count.map(|n| format!(", {n}")).unwrap_or_default()
         );
         let key = chip.key.clone();
-        let mut b = Button::new(("attention-chip", ix))
-            .label(label)
-            .accessibility_label(name)
-            .with_size(Size::Small)
-            .selected(chip.pressed)
-            .toggled(chip.pressed)
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.select_type(key.clone(), window, cx)),
-            );
-        b = if chip.quiet { b.ghost() } else { b.outline() };
+        let b = crate::kit::controls::styled(
+            Button::new(("attention-chip", ix))
+                .with_size(Size::Small)
+                .accessibility_label(name),
+            crate::kit::controls::Kind::Standard,
+        )
+        .rounded(gpui_component::button::ButtonRounded::Large)
+        .selected(chip.pressed)
+        .toggled(chip.pressed)
+        .when(chip.problem, |b| {
+            b.child(div().size(px(7.0)).rounded_full().bg(hsla(t.warning)))
+        })
+        .child(
+            div()
+                .when(chip.quiet && !chip.pressed, |d| {
+                    d.text_color(hsla(t.text_secondary))
+                })
+                .child(label),
+        )
+        .on_click(
+            cx.listener(move |this, _, window, cx| this.select_type(key.clone(), window, cx)),
+        );
         div()
             .debug_selector(move || format!("attention-chip-{ix}"))
             .flex_shrink_0()
             .child(b)
+    }
+
+    /// The type chips, one row per level: All with the problems and decisions, then
+    /// Recommendations and Done for you each on its own row behind its title (the web's rows).
+    fn chips_el(&self, chips: &[Chip], cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let mut rows: Vec<(Option<String>, Vec<gpui::AnyElement>)> = Vec::new();
+        for (i, c) in chips.iter().enumerate() {
+            if c.level.is_some() || rows.is_empty() {
+                rows.push((c.level.clone(), Vec::new()));
+            }
+            let el = self.chip_el(c, i, cx).into_any_element();
+            if let Some(row) = rows.last_mut() {
+                row.1.push(el);
+            }
+        }
+        div()
+            .id("attention-chips")
+            .role(Role::Group)
+            .aria_label("Filter by type")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(rows.into_iter().map(|(level, row)| {
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .when_some(level, |d, level| {
+                        d.child(
+                            div()
+                                .w(gpui::rems(9.0))
+                                .flex_shrink_0()
+                                .pt_1()
+                                .text_sm()
+                                .text_color(hsla(t.text_secondary))
+                                .child(level),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(row),
+                    )
+            }))
     }
 
     fn panel_el(
@@ -1256,6 +1485,31 @@ impl AttentionPage {
                 } else {
                     hsla(t.text)
                 })
+        } else if card.kind == CardKind::Item
+            && (card.type_key == "late_bills" || card.open_row.is_some())
+            && card.open.is_some()
+        {
+            // A late bill's (or an unmatched entry's) name is a link that opens its row, as
+            // Enter does (N6).
+            let id = format!("attention-open-{ix}");
+            let selector = id.clone();
+            let link = ui::button(id.clone(), card.title.clone())
+                .link()
+                .accessibility_label(format!("Open {}", card.title));
+            let link = ui::on_press(
+                link,
+                Self::pressed(cx, move |this, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.select(ix, cx);
+                    this.open_selected(window, cx);
+                }),
+            );
+            div()
+                .id(gpui::ElementId::Name(format!("{id}-cell").into()))
+                .debug_selector(move || selector.clone())
+                .flex()
+                .min_w_0()
+                .child(link)
         } else {
             div()
                 .id(gpui::ElementId::Name(
@@ -1276,13 +1530,103 @@ impl AttentionPage {
                 .child(card.title.clone())
         };
         let k2 = key.clone();
+        // A heading keeps its Dismiss all or Confirm N beside its title, as the web does.
+        let compact = card.compact || heading;
+        let header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .when(heading && card.problem, |d| {
+                d.child(div().size(px(8.0)).rounded_full().bg(hsla(t.warning)))
+            })
+            .child(title_el)
+            .when_some(card.count, |d, c| {
+                d.child(
+                    div()
+                        .px_2()
+                        .rounded_full()
+                        .text_xs()
+                        .border_1()
+                        .border_color(if card.problem {
+                            hsla(t.warning)
+                        } else {
+                            hsla(t.border)
+                        })
+                        .child(c.to_string()),
+                )
+            })
+            .children(
+                card.badges
+                    .iter()
+                    .filter(|(b, _)| !(heading && card.problem && b == "Problems"))
+                    .map(|(b, tone)| {
+                        div()
+                            .px_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(hsla(t.border))
+                            .text_xs()
+                            .text_color(tone_colour(*tone, &t))
+                            .child(b.clone())
+                    }),
+            );
+        let lines = card.lines.iter().map(|l| {
+            div()
+                .text_sm()
+                .text_color(tone_colour(l.tone, &t))
+                .child(l.text.clone())
+        });
+        let buttons = (!card.actions.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .when(!compact, |d| d.justify_end())
+                .children(card.actions.iter().enumerate().map(|(i, a)| {
+                    let id = format!("act {} {}", card.key, a.label);
+                    let sel = id.clone();
+                    let (k, a2) = (card.key.clone(), a.clone());
+                    div()
+                        .debug_selector(move || sel.clone())
+                        .flex_shrink_0()
+                        .child(ui::on_press(
+                            action_button(id, a, i + 1, show_keys),
+                            Self::pressed(cx, move |this, window, cx| {
+                                if a2.enabled {
+                                    window.focus(&this.focus, cx);
+                                    this.act(k.clone(), a2.clone(), window, cx)
+                                }
+                            }),
+                        ))
+                }))
+        });
+        let status = card.status.clone().map(|s| {
+            div()
+                .id(("attention-status", ix))
+                .role(Role::Status)
+                .aria_label(s.clone())
+                .text_sm()
+                .child(s)
+        });
+        let error = card.error.clone().map(|e| {
+            div()
+                .id(("attention-error", ix))
+                .role(Role::Alert)
+                .aria_label(e.clone())
+                .text_sm()
+                .text_color(hsla(t.negative))
+                .child(e)
+        });
         div()
             .id(("attention-card", ix))
             .role(Role::ListBoxOption)
             .aria_label(card.label())
             .aria_position_in_set(ix + 1)
             .aria_size_of_set(n)
-            .aria_selected(selected)
+            // Only while the list has the focus, as the Overview's lists.
+            .aria_selected(focused)
             .when(selected, |d| d.aria_active_descendant())
             .debug_selector(move || format!("attention-card {k2}"))
             .flex()
@@ -1334,98 +1678,63 @@ impl AttentionPage {
                         .child(c),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .when(heading && card.problem, |d| {
-                        d.child(div().size(px(8.0)).rounded_full().bg(hsla(t.warning)))
-                    })
-                    .child(title_el)
-                    .when_some(card.count, |d, c| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .rounded_full()
-                                .text_xs()
-                                .border_1()
-                                .border_color(if card.problem {
-                                    hsla(t.warning)
-                                } else {
-                                    hsla(t.border)
-                                })
-                                .child(c.to_string()),
-                        )
-                    })
-                    .children(
-                        card.badges
-                            .iter()
-                            .filter(|(b, _)| !(heading && card.problem && b == "Problems"))
-                            .map(|(b, tone)| {
-                                div()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(hsla(t.border))
-                                    .text_xs()
-                                    .text_color(tone_colour(*tone, &t))
-                                    .child(b.clone())
-                            }),
-                    ),
-            )
-            .children(card.lines.iter().map(|l| {
-                div()
-                    .text_sm()
-                    .text_color(tone_colour(l.tone, &t))
-                    .child(l.text.clone())
-            }))
-            .when_some(card.table.as_ref(), |d, tb| {
-                d.child(table_el(tb, &t, window, cx).mt_1())
-            })
-            .when_some(card.status.clone(), |d, s| {
-                d.child(
-                    div()
-                        .id(("attention-status", ix))
-                        .role(Role::Status)
-                        .aria_label(s.clone())
-                        .text_sm()
-                        .child(s),
-                )
-            })
-            .when_some(card.error.clone(), |d, e| {
-                d.child(
-                    div()
-                        .id(("attention-error", ix))
-                        .role(Role::Alert)
-                        .aria_label(e.clone())
-                        .text_sm()
-                        .text_color(hsla(t.negative))
-                        .child(e),
-                )
-            })
-            .when(!card.actions.is_empty(), |d| {
-                d.child(div().flex().flex_wrap().justify_end().gap_2().children(
-                    card.actions.iter().enumerate().map(|(i, a)| {
-                        let id = format!("act {} {}", card.key, a.label);
-                        let sel = id.clone();
-                        let (k, a2) = (card.key.clone(), a.clone());
+            .map(|d| {
+                if compact {
+                    // One row: the name and its facts, then its buttons at the end; the buttons
+                    // wrap under the facts where the window is narrow.
+                    d.child(
                         div()
-                            .debug_selector(move || sel.clone())
-                            .flex_shrink_0()
-                            .child(ui::on_press(
-                                action_button(id, a, i + 1, show_keys),
-                                Self::pressed(cx, move |this, window, cx| {
-                                    if a2.enabled {
-                                        window.focus(&this.focus, cx);
-                                        this.act(k.clone(), a2.clone(), window, cx)
-                                    }
-                                }),
-                            ))
-                    }),
-                ))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_x_4()
+                            .gap_y_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(220.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child(header)
+                                    .children(lines),
+                            )
+                            .children(buttons),
+                    )
+                } else {
+                    d.child(header)
+                        .children(lines)
+                        .when_some(card.table.as_ref(), |d, tb| {
+                            d.child(table_el(tb, &t, window, cx).mt_1())
+                        })
+                        .when_some(card.recorded.as_ref(), |d, r| {
+                            let ground = if selected { t.selected_row } else { t.raised };
+                            d.aria_description(r.recorded_words.clone()).children(
+                                crate::pages::split_card::recorded_lines(r, "USD", ground, cx).map(
+                                    |lines| {
+                                        lines
+                                            .debug_selector(|| "attention-recorded".into())
+                                            .mt_2()
+                                            // The tint of a changed line reaches past the
+                                            // words, which start at the table's edge.
+                                            .px_2()
+                                            .ml(px(-8.0))
+                                            .max_w(px(420.0))
+                                            .text_sm()
+                                    },
+                                ),
+                            )
+                        })
+                        .children(buttons.map(|b| b.mt_1()))
+                }
             })
+            .children(status)
+            .children(error)
+            .children(
+                card.offers
+                    .iter()
+                    .filter_map(|v| Some(div().mt_1().child(self.offers.get(&v.key)?.clone()))),
+            )
             .when_some(card.panel.as_ref(), |d, p| {
                 d.child(self.panel_el(&card.key, p, cx, window))
             })
@@ -1455,7 +1764,8 @@ impl AttentionPage {
             )
             .aria_position_in_set(ix + 1)
             .aria_size_of_set(n)
-            .aria_selected(selected)
+            // Only while the list has the focus, as the Overview's lists.
+            .aria_selected(focused)
             .when(selected, |d| d.aria_active_descendant())
             .debug_selector(move || format!("attention-card {k2}"))
             .flex()
@@ -1747,45 +2057,14 @@ impl Render for AttentionPage {
             .gap_3()
             .p_4()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(ui::heading("page-title", 1, "Needs attention").text_xl().font_weight(gpui::FontWeight::BOLD))
-                            .child(div().text_sm().text_color(hsla(t.text_secondary)).child(
-                                "Problems to check, decisions to make, and optional recommendations, by type.",
-                            )),
-                    )
-                    .child(ui::tagged(
-                        "attention-bills",
-                        ui::button("attention-bills", "Bills & income").on_click(cx.listener(|_, _, window, cx| {
-                            shell::navigate(Route::BillsAndIncome, window, cx)
-                        })),
+                PageHeader::new("Needs attention")
+                    .fact("Problems to check, decisions to make, and optional recommendations, by type.")
+                    .menu(ui::on_press(
+                        crate::kit::controls::link("attention-bills", "Bills & income"),
+                        |window, cx| shell::navigate(Route::BillsAndIncome, window, cx),
                     )),
             )
-            .when(!chips.is_empty(), |d| {
-                d.child(
-                    div()
-                        .id("attention-chips")
-                        .role(Role::Group)
-                        .aria_label("Filter by type")
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .children(chips.iter().enumerate().flat_map(|(i, c)| {
-                            let caption = c.level.clone().map(|l| {
-                                div().ml_2().text_sm().text_color(hsla(t.text_secondary)).child(l).into_any_element()
-                            });
-                            caption.into_iter().chain(std::iter::once(self.chip_el(c, i, cx).into_any_element()))
-                        })),
-                )
-            })
+            .when(!chips.is_empty(), |d| d.child(self.chips_el(&chips, cx)))
             .child(
                 div()
                     .flex()
@@ -1846,6 +2125,7 @@ impl Render for AttentionPage {
                 d.child(div().id("attention-clear").role(Role::Status).aria_label(c).text_sm().child(c))
             })
             .child(list)
+            .when(self.editor.is_some(), |d| d.relative().child(self.edit_sheet(cx)))
             .into_any_element()
     }
 }

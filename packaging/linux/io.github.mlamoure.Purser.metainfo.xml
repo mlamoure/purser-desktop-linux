@@ -38,6 +38,11 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="2026.12.8" date="2026-12-25">
+      <description>
+        <p>Supports Purser 2026.12.8.</p>
+      </description>
+    </release>
     <release version="2026.12.6" date="2026-12-19">
       <description>
         <p>Supports Purser 2026.12.6.</p>

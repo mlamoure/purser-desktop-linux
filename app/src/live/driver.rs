@@ -31,6 +31,10 @@ pub enum Command {
     Unsubscribe {
         id: String,
     },
+    /// Stop reading it until it is subscribed to again, keeping its last ETag.
+    Pause {
+        id: String,
+    },
     /// A fresh access token: sent in an `auth` frame (no sooner than 2 s after the last one),
     /// or used to reconnect after a 4401.
     SetToken(String),
@@ -223,6 +227,9 @@ impl Driver {
             }
             Command::Unsubscribe { id } => {
                 self.registry.unsubscribe(&id);
+            }
+            Command::Pause { id } => {
+                self.registry.pause(&id);
             }
             Command::SetToken(t) => {
                 self.token = t;
@@ -504,6 +511,7 @@ impl Driver {
                             f
                         }
                         Command::Unsubscribe { id } => self.registry.unsubscribe(&id),
+                        Command::Pause { id } => self.registry.pause(&id),
                         Command::SetToken(t) => {
                             let soon = self.last_auth.is_some_and(|l| l.elapsed() < AUTH_INTERVAL);
                             let same = t == self.token;

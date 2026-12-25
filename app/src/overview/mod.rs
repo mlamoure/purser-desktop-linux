@@ -6,6 +6,7 @@
 //! the same reads, in the same words. The charts' figures come from the chart reads through the
 //! chart kit; the Needs attention card is the Needs attention page's model in its preview form.
 
+pub mod checklist;
 pub mod synthetic;
 pub mod wire;
 pub mod words;

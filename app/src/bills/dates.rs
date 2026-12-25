@@ -3,11 +3,7 @@
 
 /// `2026-11-17` → `Nov 17, 2026`; `None` or "" → "—"; anything else as it is.
 pub fn format_date(day: Option<&str>) -> String {
-    match day {
-        None | Some("") => "—".into(),
-        Some(d) if is_day(d) => crate::data::date_words(d, true).unwrap_or_else(|| d.to_string()),
-        Some(d) => d.to_string(),
-    }
+    crate::kit::values::date_opt(day)
 }
 
 /// `YYYY-MM-DD`.

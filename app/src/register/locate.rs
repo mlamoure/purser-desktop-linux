@@ -136,6 +136,7 @@ mod tests {
             limit: PAGE,
             offset: start,
             did_you_mean: None,
+            sorts: false,
         };
         let g = paged.generation();
         paged.start(page);

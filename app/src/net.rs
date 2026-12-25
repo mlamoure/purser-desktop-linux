@@ -4,6 +4,7 @@
 //!
 //! Requests that carry an access token go through [`crate::grant::Grant`], which refreshes it.
 
+pub(crate) mod bootstrap;
 use crate::auth::{CLIENT_ID, ConnectLink, Trust};
 use crate::tls::PinProbe;
 use serde::Deserialize;
@@ -450,7 +451,8 @@ impl Server {
         Ok((status, json))
     }
 
-    /// `GET` a JSON read with this access token; 401 is [`NetError::Unauthorized`].
+    /// `GET` a JSON read with this access token; 401 is [`NetError::Unauthorized`]. A refused
+    /// read carries the server's own `detail`, as a write does ([`Server::send_json`]).
     pub async fn get_json<T: for<'de> Deserialize<'de>>(
         &self,
         token: &str,
@@ -472,9 +474,12 @@ impl Server {
             return Err(NetError::Unauthorized);
         }
         if !status.is_success() {
-            return Err(NetError::Status(
-                status.as_u16(),
-                format!("GET {path_and_query}"),
+            let bytes = resp.bytes().await.map_err(|e| self.failed(e))?;
+            return Err(refused(
+                status,
+                &bytes,
+                &reqwest::Method::GET,
+                path_and_query,
             ));
         }
         resp.json()
@@ -499,6 +504,43 @@ impl Server {
         if let Some(b) = body {
             req = req.json(b);
         }
+        self.json_response(req, method, path_and_query).await
+    }
+
+    /// Quicken SQLite data travels only to the paired server's import endpoints.
+    pub(crate) async fn upload_quicken(
+        &self,
+        token: &str,
+        file: &[u8],
+        request: &str,
+        commit: bool,
+    ) -> NetResult<serde_json::Value> {
+        let path = if commit {
+            "/import/quicken"
+        } else {
+            "/import/quicken/preview"
+        };
+        let url = self
+            .base
+            .join(path)
+            .map_err(|e| NetError::Other(e.to_string()))?;
+        let (content_type, body) = quicken_form(file, request);
+        let req = self
+            .client
+            .post(url)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .timeout(std::time::Duration::from_secs(900))
+            .body(body);
+        self.json_response(req, reqwest::Method::POST, path).await
+    }
+
+    async fn json_response(
+        &self,
+        req: reqwest::RequestBuilder,
+        method: reqwest::Method,
+        path_and_query: &str,
+    ) -> NetResult<serde_json::Value> {
         let resp = req.send().await.map_err(|e| self.failed(e))?;
         let status = resp.status();
         if status.as_u16() == 401 {
@@ -506,20 +548,69 @@ impl Server {
         }
         let bytes = resp.bytes().await.map_err(|e| self.failed(e))?;
         if !status.is_success() {
-            let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|v| match v.get("detail") {
-                    Some(serde_json::Value::String(s)) => Some(s.clone()),
-                    Some(other) => Some(other.to_string()),
-                    None => None,
-                })
-                .unwrap_or_else(|| format!("{method} {path_and_query}"));
-            return Err(NetError::Status(status.as_u16(), detail));
+            return Err(refused(status, &bytes, &method, path_and_query));
         }
         if bytes.is_empty() {
             return Ok(serde_json::Value::Null);
         }
         serde_json::from_slice(&bytes)
             .map_err(|e| NetError::Other(format!("{method} {path_and_query}: {e}")))
+    }
+}
+
+/// An error answer's `detail` as [`NetError::Status`] carries it: its text, or its JSON when the
+/// server sent more than text (read with [`crate::kit::notice::server_detail`]).
+pub fn error_detail(body: &serde_json::Value) -> Option<String> {
+    match body.get("detail")? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+/// The error for a refused request: the server's `detail`, else which request it was.
+fn refused(
+    status: reqwest::StatusCode,
+    answer: &[u8],
+    method: &reqwest::Method,
+    path_and_query: &str,
+) -> NetError {
+    let detail = serde_json::from_slice::<serde_json::Value>(answer)
+        .ok()
+        .and_then(|v| error_detail(&v))
+        .unwrap_or_else(|| format!("{method} {path_and_query}"));
+    NetError::Status(status.as_u16(), detail)
+}
+
+/// Whether a [`NetError::Status`]'s text only names the request ([`refused`] had no words from
+/// the server to carry): "GET /accounts".
+pub fn names_the_request(text: &str) -> bool {
+    text.split_once(' ').is_some_and(|(method, path)| {
+        !method.is_empty()
+            && method.bytes().all(|b| b.is_ascii_uppercase())
+            && path.starts_with('/')
+    })
+}
+
+/// Neither the local path nor the original file name is part of the upload.
+fn quicken_form(file: &[u8], request: &str) -> (String, Vec<u8>) {
+    let boundary = format!("purser-{:032x}", rand::random::<u128>());
+    let mut bytes=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"request\"\r\n\r\n{request}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"data\"\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
+    bytes.reserve(file.len() + boundary.len() + 8);
+    bytes.extend_from_slice(file);
+    bytes.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), bytes)
+}
+
+#[cfg(test)]
+mod import_tests {
+    #[test]
+    fn quicken_form_preserves_binary_bytes_and_json() {
+        let file = b"SQLite format 3\0\xff\r\n";
+        let (kind, body) = super::quicken_form(file, "{}");
+        let boundary = kind.split_once("boundary=").unwrap().1;
+        assert!(body.starts_with(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"request\"\r\n\r\n{{}}\r\n").as_bytes()));
+        let mut suffix = file.to_vec();
+        suffix.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        assert!(body.ends_with(&suffix));
     }
 }

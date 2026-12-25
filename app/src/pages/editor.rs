@@ -13,6 +13,7 @@
 //! The recurrence input those forms need is the Bills & income form's (`pages/bills/sheet`):
 //! a recommended schedule's "Edit first" opens that form prefilled.
 
+mod backing;
 use crate::appearance::{hsla, tokens};
 use crate::commands::{Dismiss, Send};
 use crate::pages::bills::widgets::{Choice, Opt, note, tag, text_input};
@@ -62,6 +63,16 @@ impl CategoryPicker {
         self.choice.value(cx)
     }
 
+    /// Whether the list has `value`.
+    pub fn offers(&self, value: &str) -> bool {
+        self.choice.offers(value)
+    }
+
+    /// Show `value` as chosen, without telling the form.
+    pub fn show(&self, value: &str, window: &mut Window, cx: &mut App) {
+        self.choice.show(value, window, cx);
+    }
+
     pub fn element(&self, id: impl Into<gpui::SharedString>, label: &str) -> impl IntoElement {
         self.choice.element(id, label, false)
     }
@@ -73,6 +84,7 @@ pub enum SplitEditorEvent {
     Save(SplitDraft),
     /// Remove the split: the row goes back to one category.
     Unsplit,
+    Release(&'static str, String),
     Cancel,
 }
 
@@ -85,6 +97,7 @@ struct LineWidgets {
 /// A split's lines (the web's `SplitEditor`).
 pub struct SplitEditor {
     draft: SplitDraft,
+    backing: backing::Backing,
     /// The row was a split already (Remove the split is offered).
     was_split: bool,
     categories: Vec<Named>,
@@ -94,6 +107,9 @@ pub struct SplitEditor {
     lines: Vec<LineWidgets>,
     focus: FocusHandle,
     pub busy: bool,
+    /// Remove the split asks first (A11): `Some` while the question is shown, with the focus
+    /// on its Keep split.
+    confirming_remove: Option<FocusHandle>,
 }
 
 impl EventEmitter<SplitEditorEvent> for SplitEditor {}
@@ -111,6 +127,7 @@ impl SplitEditor {
         let was_split = false;
         let mut this = SplitEditor {
             draft: SplitDraft::default(),
+            backing: Default::default(),
             was_split,
             categories,
             accounts,
@@ -119,6 +136,7 @@ impl SplitEditor {
             lines: Vec::new(),
             focus: cx.focus_handle(),
             busy: false,
+            confirming_remove: None,
         };
         this.load(draft, window, cx);
         this
@@ -163,8 +181,11 @@ impl SplitEditor {
             window,
             cx,
             move |this: &mut Self, v, _, cx| {
-                if let Some(l) = this.draft.lines.get_mut(i) {
+                if let Some(l) = this.draft.lines.get_mut(i)
+                    && l.category != v
+                {
                     l.category = v;
+                    this.reset_leg(i, true);
                 }
                 cx.notify();
             },
@@ -184,8 +205,11 @@ impl SplitEditor {
             move |this, input, ev: &InputEvent, _, cx| {
                 if let InputEvent::Change = ev {
                     let v = input.read(cx).value().to_string();
-                    if let Some(l) = this.draft.lines.get_mut(i) {
+                    if let Some(l) = this.draft.lines.get_mut(i)
+                        && l.amount != v
+                    {
                         l.amount = v;
+                        this.reset_leg(i, false);
                     }
                     cx.notify();
                 }
@@ -217,15 +241,36 @@ impl SplitEditor {
 
     fn add_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.draft.add_line();
+        self.backing.lines.push(Default::default());
         let i = self.draft.lines.len() - 1;
         let w = self.widgets(i, window, cx);
         self.lines.push(w);
         cx.notify();
     }
 
+    /// "Put the rest on Uncategorized": the line that has it takes what is left, or a new one.
+    fn put_rest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.draft.lines.len();
+        let mut d = self.draft.clone();
+        if !d.put_rest() {
+            return;
+        }
+        if d.lines.len() > before {
+            self.backing.lines.push(Default::default());
+        } else if d.lines.len() < before
+            && let Some(i) = self.draft.lines.iter().position(|l| !d.lines.contains(l))
+        {
+            self.remove_leg(i);
+        }
+        self.load(d, window, cx);
+    }
+
     fn remove_line(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let mut d = self.draft.clone();
         d.remove_line(i);
+        if d.lines.len() != self.draft.lines.len() {
+            self.remove_leg(i);
+        }
         self.load(d, window, cx);
     }
 
@@ -263,6 +308,10 @@ impl Render for SplitEditor {
             let d = self.draft.clone();
             self.load(d, window, cx);
         }
+        self.total_input(window, cx);
+        // An account line's bank rows load as soon as it has an account and an amount, as the
+        // web's (finding A13); a new amount or account reads them again.
+        self.load_bank_rows(cx);
         let t = tokens(cx);
         let problem = self.draft.problem();
         let left = self.draft.left_words(&self.currency);
@@ -282,37 +331,64 @@ impl Render for SplitEditor {
                     .rounded_md()
                     .border_1()
                     .border_color(hsla(t.border))
+                    // Labelled fields (§17.4 "Forms"): the amount and the memo share a line,
+                    // each with its share of the sheet's width.
                     .child(
-                        tag(
-                            format!("split-line-{i}-category"),
-                            w.category.element(
-                                format!("split-line-{i}-category"),
-                                &format!("Line {n} category or account"),
-                            ),
+                        crate::kit::field::Field::new(
+                            format!("split-line-{i}-category-field"),
+                            "Category or account",
                         )
-                        .w_full(),
+                        .child(
+                            tag(
+                                format!("split-line-{i}-category"),
+                                w.category.element(
+                                    format!("split-line-{i}-category"),
+                                    &format!("Line {n} category or account"),
+                                ),
+                            )
+                            .w_full(),
+                        ),
                     )
                     .child(
                         div()
                             .flex()
                             .gap_2()
-                            .child(text_input(
-                                format!("split-line-{i}-amount"),
-                                &format!("Line {n} amount"),
-                                &w.amount,
-                            ))
-                            .child(text_input(
-                                format!("split-line-{i}-memo"),
-                                &format!("Line {n} memo"),
-                                &w.memo,
-                            )),
+                            .child(
+                                div().w(gpui::relative(0.4)).flex_shrink_0().child(
+                                    crate::kit::field::Field::new(
+                                        format!("split-line-{i}-amount-field"),
+                                        "Amount",
+                                    )
+                                    .child(text_input(
+                                        format!("split-line-{i}-amount"),
+                                        &format!("Line {n} amount"),
+                                        &w.amount,
+                                    )),
+                                ),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    crate::kit::field::Field::new(
+                                        format!("split-line-{i}-memo-field"),
+                                        "Memo",
+                                    )
+                                    .optional()
+                                    .child(text_input(
+                                        format!("split-line-{i}-memo"),
+                                        &format!("Line {n} memo"),
+                                        &w.memo,
+                                    )),
+                                ),
+                            ),
                     )
+                    .child(self.leg(i, cx))
                     .when(self.draft.lines.len() > 2, |d| {
                         d.child(tag(
                             format!("split-line-{i}-remove"),
-                            ui::button(
+                            crate::kit::controls::button(
                                 format!("split-line-{i}-remove"),
                                 format!("Remove line {n}"),
+                                crate::kit::controls::Kind::Quiet,
                             )
                             .on_click(
                                 cx.listener(move |this, _, w, cx| this.remove_line(i, w, cx)),
@@ -327,7 +403,14 @@ impl Render for SplitEditor {
             .aria_label("Split")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Send, _, cx| this.save(cx)))
-            .on_action(cx.listener(|_, _: &Dismiss, _, cx| cx.emit(SplitEditorEvent::Cancel)))
+            .on_action(cx.listener(|this, _: &Dismiss, w, cx| {
+                // Esc on the question keeps the split, as the web's does.
+                if this.confirming_remove.is_some() {
+                    this.keep_split(w, cx);
+                } else {
+                    cx.emit(SplitEditorEvent::Cancel)
+                }
+            }))
             .flex()
             .flex_col()
             .gap_3()
@@ -335,6 +418,7 @@ impl Render for SplitEditor {
                 "One bank amount across categories and accounts. The lines must add up to the transaction's amount.",
                 cx,
             ))
+            .when_some(self.backing.total.as_ref(),|d,total|d.child(note("Transaction amount",cx)).child(text_input("split-total","Transaction amount",total)))
             .child(rows)
             .child(
                 div()
@@ -356,18 +440,30 @@ impl Render for SplitEditor {
                         ui::button("split-add-line", "Add line")
                             .on_click(cx.listener(|this, _, w, cx| this.add_line(w, cx))),
                     ))
-                    .when(self.was_split, |d| {
+                    .when(self.draft.left().is_some_and(|u| u != 0), |d| {
+                        d.child(tag(
+                            "split-put-rest",
+                            crate::kit::controls::button(
+                                "split-put-rest",
+                                "Put the rest on Uncategorized",
+                                crate::kit::controls::Kind::Quiet,
+                            )
+                            .on_click(cx.listener(|this, _, w, cx| this.put_rest(w, cx))),
+                        ))
+                    })
+                    .when(self.was_split && self.confirming_remove.is_none(), |d| {
                         d.child(tag(
                             "split-remove",
                             ui::button("split-remove", "Remove the split")
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(SplitEditorEvent::Unsplit))),
+                                .tooltip("Back to one category; the bank rows that backed account lines come back")
+                                .on_click(cx.listener(|this, _, w, cx| this.ask_remove(w, cx))),
                         ))
                     })
                     .child(tag(
                         if problem.is_none() { "split-save" } else { "split-save-off" },
                         ui::button(
                             if problem.is_none() { "split-save" } else { "split-save-off" },
-                            "Save",
+                            if self.backing.original_total.is_some(){"Review split edit"}else{"Save"},
                         )
                         .primary()
                         .disabled(problem.is_some() || self.busy)
@@ -379,5 +475,72 @@ impl Render for SplitEditor {
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(SplitEditorEvent::Cancel))),
                     )),
             )
+            .when_some(self.confirming_remove.clone(), |d, keep| {
+                d.child(
+                    div()
+                        .id("split-remove-question")
+                        .debug_selector(|| "split-remove-question".to_string())
+                        .role(Role::AlertDialog)
+                        .aria_label(REMOVE_SPLIT_QUESTION)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(hsla(t.negative))
+                        .child(div().text_sm().child(REMOVE_SPLIT_QUESTION))
+                        // The desktop's order (§17.5): the action's name on its button, Keep
+                        // split as the Cancel that has the focus.
+                        .child(crate::kit::dialog::buttons(
+                            Some(
+                                tag(
+                                    "split-remove-confirm",
+                                    ui::button("split-remove-confirm", "Remove split")
+                                        .danger()
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirming_remove = None;
+                                            cx.emit(SplitEditorEvent::Unsplit)
+                                        })),
+                                )
+                                .into_any_element(),
+                            ),
+                            tag(
+                                "split-keep",
+                                ui::button("split-keep", "Keep split")
+                                    .outline()
+                                    .track_focus(&keep)
+                                    .on_click(cx.listener(|this, _, w, cx| this.keep_split(w, cx))),
+                            )
+                            .into_any_element(),
+                        ))
+                )
+            })
+    }
+}
+
+/// The web's question before Remove split (`SplitEditor.tsx`, `confirmingRemove`).
+pub const REMOVE_SPLIT_QUESTION: &str = "Remove this split? The row goes back to one category, Uncategorized, and the bank rows that backed its account lines come back as they were.";
+
+impl SplitEditor {
+    /// Remove the split: ask first, the focus on Keep split (A11).
+    fn ask_remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let keep = cx.focus_handle();
+        window.focus(&keep, cx);
+        self.confirming_remove = Some(keep);
+        cx.notify();
+    }
+
+    /// Keep the split: the question goes, the focus back on the editor.
+    fn keep_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirming_remove = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Whether Remove split's question is shown.
+    pub fn confirming_remove(&self) -> bool {
+        self.confirming_remove.is_some()
     }
 }

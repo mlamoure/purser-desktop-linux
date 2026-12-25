@@ -106,6 +106,14 @@ impl Model {
     pub fn act(&mut self, key: &str, id: &ActId) -> Vec<Effect> {
         let (prefix, rest) = key.split_once(':').unwrap_or((key, ""));
         match id {
+            ActId::FeedSettings(id, name) => vec![Effect::FeedSettings(Route::Account {
+                id: id.clone(),
+                name: name.clone(),
+            })],
+            ActId::Selection(ids) => vec![Effect::Navigate(Route::Selection {
+                ids: ids.clone(),
+                note: String::new(),
+            })],
             ActId::Retry => {
                 // The failed read of the card's type, again.
                 let ty = rest.split(':').next().unwrap_or_default().to_string();
@@ -127,7 +135,25 @@ impl Model {
             })],
             ActId::DismissNotice(nid) => {
                 self.notices.retain(|(_, i, _)| i != nid);
+                self.bank_texts.retain(|h| h.key.host != *nid);
                 Vec::new()
+            }
+            ActId::RecordPrice(symbol) => {
+                let Some(portfolio) = self.portfolio.ready() else {
+                    return vec![];
+                };
+                if self.busy.contains(key) {
+                    return vec![];
+                }
+                self.open(
+                    Panel::Price {
+                        key: key.into(),
+                        symbol: symbol.clone(),
+                        date: portfolio.as_of.clone(),
+                        close: String::new(),
+                    },
+                    vec![],
+                )
             }
             ActId::DismissAllAsk => {
                 let count = self
@@ -239,9 +265,10 @@ impl Model {
                 .cards()
                 .into_iter()
                 .find(|c| c.key == key)
-                .and_then(|c| c.open)
-                .map(|r| vec![Effect::Navigate(r)])
-                .unwrap_or_default(),
+                .and_then(Card::open_effect)
+                .into_iter()
+                .collect(),
+            ActId::Go(route) => vec![Effect::Navigate(route.clone())],
             ActId::Decide(decision, scope) => {
                 let Some(s) = self.find_suggestion(rest).cloned() else {
                     return Vec::new();
@@ -503,6 +530,7 @@ impl Model {
             ReadKey::Attached => matches!(self.attached, Load::Failed(_)),
             ReadKey::Logins => matches!(self.logins, Load::Failed(_)),
             ReadKey::Rules => matches!(self.rules, Load::Failed(_)),
+            ReadKey::Portfolio => matches!(self.portfolio, Load::Failed(_)),
             ReadKey::Merges => matches!(self.merges, Load::Failed(_)),
             ReadKey::Kind(k) => self
                 .kinds
@@ -568,6 +596,27 @@ impl Model {
             return Vec::new();
         };
         match (id, panel) {
+            (ActId::Selection(_), _) => self.act("", id),
+            (
+                ActId::SavePrice,
+                Panel::Price {
+                    key,
+                    symbol,
+                    date,
+                    close,
+                },
+            ) => {
+                if !self.can_record_price(&date, &close) || !self.busy.insert(key.clone()) {
+                    return vec![];
+                }
+                self.errors.remove(&key);
+                vec![Self::call(
+                    "POST",
+                    "/prices",
+                    Some(json!({"symbol": symbol, "date": date.trim(), "close": close.trim()})),
+                    Then::RecordPrice { key, symbol },
+                )]
+            }
             (ActId::PanelCancel, _) => self.close_panel(),
             (
                 ActId::PanelRetry,
@@ -882,6 +931,42 @@ impl Model {
         )]
     }
 
+    /// "Also match this bank text next time": the schedule of the offer `key` takes `text`, what
+    /// the person left in its field.
+    pub fn also_match(&mut self, key: &OfferKey, text: &str) -> Vec<Effect> {
+        let Some(h) = self
+            .bank_texts
+            .iter_mut()
+            .find(|h| h.key == *key && h.added.is_none() && !h.busy)
+        else {
+            return Vec::new();
+        };
+        h.busy = true;
+        h.error = None;
+        let (path, body) = h.offer.request(text);
+        vec![Self::call(
+            "PATCH",
+            path,
+            Some(body),
+            Then::AlsoMatch {
+                key: key.clone(),
+                text: text.to_string(),
+            },
+        )]
+    }
+
+    /// No thanks: the offer goes, and the match stays.
+    pub fn drop_offer(&mut self, key: &OfferKey) {
+        self.bank_texts.retain(|h| h.key != *key);
+    }
+
+    /// The person typed after a refusal: its words no longer say anything about the field.
+    pub fn offer_edited(&mut self, key: &OfferKey) {
+        for h in self.bank_texts.iter_mut().filter(|h| h.key == *key) {
+            h.error = None;
+        }
+    }
+
     // ---- answers -------------------------------------------------------------------------------
 
     /// A write's answer. Returns what to do next (read again, the next bulk confirm, focus).
@@ -896,6 +981,32 @@ impl Model {
         let mut refresh = ok;
         let mut out = Vec::new();
         match then {
+            Then::RecordPrice { key, symbol } => {
+                self.busy.remove(&key);
+                if ok {
+                    self.notices.push((
+                        "stale_prices".into(),
+                        key.clone(),
+                        format!("Recorded price for {symbol}."),
+                    ));
+                    if matches!(&self.panel, Some(Panel::Price {key:k, symbol:s,..}) if *k==key && *s==symbol)
+                    {
+                        out.extend(self.close_panel());
+                    }
+                } else {
+                    self.errors.insert(key, error);
+                }
+            }
+            Then::AlsoMatch { key, text } => {
+                if let Some(h) = self.bank_texts.iter_mut().find(|h| h.key == key) {
+                    h.busy = false;
+                    if ok {
+                        h.added = Some(text);
+                    } else {
+                        h.error = Some(error);
+                    }
+                }
+            }
             Then::Pair { id, undo } => self.pair_done(id, undo, ok, body, error),
             Then::Bill {
                 id,
@@ -913,6 +1024,7 @@ impl Model {
                     "late_bills"
                 };
                 if ok {
+                    let answer = body.clone();
                     let extra = if kind == "remind" {
                         serde_json::from_value::<ActionOut>(body)
                             .ok()
@@ -926,6 +1038,8 @@ impl Model {
                         out.push(Effect::FocusList);
                     }
                     self.notice(ty, &id, words::done_text(kind, &name, recurring, &extra));
+                    // Find payment: the bank text it offers the schedule goes with the notice.
+                    self.keep_offer(&id, &name, &answer);
                 } else if let Some((_, resolution)) = settled_detail(&body) {
                     // Settled by something else: nothing was changed; say what settled it.
                     if matches!(&self.panel, Some(p) if p.card_key() == key) {
@@ -950,6 +1064,7 @@ impl Model {
                 self.busy.remove(&key);
                 if ok {
                     self.rejecting.remove(&id);
+                    self.keep_offer(&key, &self.match_name(&id), &body["match"]);
                     let d: DecisionOut = serde_json::from_value(body).unwrap_or_default();
                     if matches!(&self.panel, Some(p) if p.card_key() == key) {
                         self.panel = None;
@@ -1008,6 +1123,7 @@ impl Model {
                 self.busy.remove(&key);
                 if ok {
                     self.outcomes.remove(&id);
+                    self.bank_texts.retain(|h| h.key.host != key);
                     if matches!(&self.panel, Some(p) if p.card_key() == key) {
                         self.panel = None;
                     }
@@ -1020,6 +1136,7 @@ impl Model {
                 self.busy.remove(&key);
                 if ok {
                     self.outcomes.insert(id.clone(), Outcome::Picked);
+                    self.keep_offer(&key, &self.match_name(&id), &body);
                     self.panel = None;
                     out.push(Effect::FocusList);
                 } else {
@@ -1118,6 +1235,8 @@ impl Model {
             } => {
                 if ok {
                     self.keep_card(&ids[index]);
+                    let (host, name) = (format!("s:{}", ids[index]), self.match_name(&ids[index]));
+                    self.keep_offer(&host, &name, &body["match"]);
                     self.outcomes.insert(
                         ids[index].clone(),
                         Outcome::Confirmed {

@@ -93,6 +93,11 @@ pub fn entry_mode(here_fed: bool, other_fed: Option<bool>) -> EntryMode {
     }
 }
 
+/// A loan or property feed reports balances, not individual transfer rows (decision 406).
+fn sends_own_rows(connected: bool, account_type: &str) -> bool {
+    connected && !matches!(account_type, "loan" | "property")
+}
+
 /// The Add transaction form.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AddDraft {
@@ -128,10 +133,12 @@ impl AddDraft {
         let here = account.connection_id.is_some();
         match self.transfer_to() {
             None => Some(entry_mode(here, None)),
-            Some(p) => accounts
-                .iter()
-                .find(|a| a.path == p)
-                .map(|o| entry_mode(here, Some(o.connection_id.is_some()))),
+            Some(p) => accounts.iter().find(|a| a.path == p).map(|o| {
+                entry_mode(
+                    sends_own_rows(here, &account.account_type),
+                    Some(sends_own_rows(o.connection_id.is_some(), &o.account_type)),
+                )
+            }),
         }
     }
 
@@ -150,7 +157,7 @@ impl AddDraft {
     /// The help line under the form.
     pub fn help(&self, account: &AccountDetail, accounts: &[Named]) -> String {
         let transfer = self.transfer_to().is_some();
-        let fed_name = if account.connection_id.is_some() {
+        let fed_name = if sends_own_rows(account.connection_id.is_some(), &account.account_type) {
             account.name.clone()
         } else {
             self.transfer_to()
@@ -161,8 +168,8 @@ impl AddDraft {
         let mut s = match self.mode(account, accounts) {
             Some(EntryMode::Waits) if transfer => "Both accounts have a bank feed, so the transfer waits for both bank rows before it counts.".to_string(),
             Some(EntryMode::Waits) => "The manual transaction counts from its date. When the bank’s row matches, it takes the entry’s place.".into(),
-            Some(EntryMode::OneSide) => format!("Only {fed_name} has a bank feed, so the transfer counts on both accounts now; {fed_name}'s bank row joins it when it arrives."),
-            Some(EntryMode::Posts) if transfer => "Neither account has a bank feed, so the transfer is posted and counts in both balances now.".into(),
+            Some(EntryMode::OneSide) => format!("Only {fed_name}'s bank sends a row for this transfer, so it counts on both accounts now; {fed_name}'s bank row joins it when it arrives."),
+            Some(EntryMode::Posts) if transfer => "Neither account's bank sends a row for this transfer, so it is posted and counts in both balances now.".into(),
             Some(EntryMode::Posts) => "The manual transaction counts from its date.".into(),
             None => String::new(),
         };
@@ -307,15 +314,6 @@ pub fn override_request(t: &Tx, amount: &str, date: &str, account_path: &str) ->
 
 // ---- Void ---------------------------------------------------------------------------------------
 
-pub const VOID_REASONS: [(&str, &str); 3] = [
-    ("duplicate", "Duplicate of another row"),
-    (
-        "information_only",
-        "Information only (already counted in another row)",
-    ),
-    ("other", "Other reason"),
-];
-
 /// The Void… panel's question.
 pub fn void_question(amount: &str, date: &str) -> String {
     format!(
@@ -323,73 +321,14 @@ pub fn void_question(amount: &str, date: &str) -> String {
     )
 }
 
-/// The rows a duplicate may repeat: the read (same account, 7 days either side).
-pub fn void_candidates_path(t: &Tx, account_path: &str) -> String {
-    let day = crate::bills::dates::parse(&t.date).unwrap_or(0);
-    let start = crate::bills::dates::iso(day - 7);
-    let end = crate::bills::dates::iso(day + 7);
-    crate::bills::with_query(
-        "/transactions",
-        &[
-            ("account", account_path),
-            ("status", "pending"),
-            ("status", "posted"),
-            ("start", &start),
-            ("end", &end),
-            ("limit", "50"),
-        ],
-    )
-}
-
-/// Of those, the rows of the same amount (not this one, not voided).
-pub fn void_candidates(t: &Tx, rows: Vec<Tx>) -> Vec<Tx> {
-    rows.into_iter()
-        .filter(|r| r.id != t.id && r.amount == t.amount && r.void.is_none())
-        .collect()
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct VoidDraft {
-    pub reason: String,
-    pub duplicate_of: String,
-    pub note: String,
-}
-
-impl VoidDraft {
-    pub fn new() -> Self {
-        VoidDraft {
-            reason: "duplicate".into(),
-            ..VoidDraft::default()
-        }
+/// Void a row, with the person's note when there is one (server decision 427).
+pub fn void_request(t: &Tx, note: &str) -> Request {
+    let mut body = json!({"dry_run": false});
+    let note = note.trim();
+    if !note.is_empty() {
+        body["note"] = json!(note);
     }
-
-    pub fn ready(&self) -> bool {
-        match self.reason.as_str() {
-            "duplicate" => !self.duplicate_of.is_empty(),
-            "other" => !self.note.trim().is_empty(),
-            _ => true,
-        }
-    }
-
-    pub fn note_label(&self) -> &'static str {
-        if self.reason == "other" {
-            "Why (required)"
-        } else {
-            "Note (optional)"
-        }
-    }
-
-    pub fn request(&self, t: &Tx) -> Request {
-        let mut body = json!({"reason": self.reason, "dry_run": false});
-        let o = body.as_object_mut().expect("object");
-        if self.reason == "duplicate" {
-            o.insert("duplicate_of".into(), json!(self.duplicate_of));
-        }
-        if !self.note.trim().is_empty() {
-            o.insert("note".into(), json!(self.note.trim()));
-        }
-        Request::post(format!("/transactions/{}/void", t.id), Some(body))
-    }
+    Request::post(format!("/transactions/{}/void", t.id), Some(body))
 }
 
 /// Accept a reconciliation adjustment as it is, with an optional note.
@@ -423,14 +362,38 @@ pub fn action_request(t: &Tx, action: super::rows::Action) -> Option<Request> {
     Some(match action {
         A::Post => Request::post(format!("/transactions/{id}/post"), None),
         A::Restore => Request::post(format!("/transactions/{id}/restore"), None),
+        A::Unmerge => {
+            let merge_id = t.merge.as_ref()?["merge_id"].as_str()?;
+            if merge_id.is_empty()
+                || !merge_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return None;
+            }
+            Request {
+                method: "DELETE",
+                path: format!("/merges/{merge_id}"),
+                body: None,
+            }
+        }
         A::Unlink => Request::post(format!("/transactions/{id}/unlink-transfer"), None),
         A::Enter => Request::post(format!("/expected/{id}/enter"), None),
         A::Skip => Request::post(format!("/expected/{id}/skip"), None),
+        A::ReverseValue => Request::post(format!("/value-changes/{id}/reverse"), None),
         A::Delete => Request::post(format!("/transactions/{id}/void"), None),
         A::ConfirmCategory => return None,
         A::RecategorizeWithAi => ask_ai_request(id),
         _ => return None,
     })
+}
+
+/// Use the register account to identify the correct side of transfers and splits.
+pub fn clearing_request(id: &str, account: &str, cleared: bool) -> Request {
+    Request::put(
+        format!("/transactions/{id}/cleared"),
+        json!({"account": account, "cleared": cleared}),
+    )
 }
 
 /// Ask the AI model about one row (`POST /categorize/ask`).
@@ -614,6 +577,36 @@ impl SplitDraft {
         });
     }
 
+    /// "Put the rest on Uncategorized" (the web's `putRest`): what is left goes to
+    /// Uncategorized (spending's for money out, income's for money in), added to a line that
+    /// already has it, which goes when it comes to zero. False when nothing is left.
+    pub fn put_rest(&mut self) -> bool {
+        let Some(left) = self.left().filter(|u| *u != 0) else {
+            return false;
+        };
+        let category = if left < 0 {
+            "expenses.uncategorized"
+        } else {
+            "income.uncategorized"
+        };
+        match self.lines.iter().position(|l| l.category == category) {
+            None => self.lines.push(SplitLine {
+                category: category.into(),
+                amount: from_units(left),
+                memo: String::new(),
+            }),
+            Some(i) => {
+                let next = to_units(&self.lines[i].amount).unwrap_or(0) + left;
+                if next == 0 {
+                    self.lines.remove(i);
+                } else {
+                    self.lines[i].amount = from_units(next);
+                }
+            }
+        }
+        true
+    }
+
     pub fn remove_line(&mut self, i: usize) {
         if self.lines.len() > 2 && i < self.lines.len() {
             self.lines.remove(i);
@@ -784,6 +777,16 @@ mod tests {
     }
 
     #[test]
+    fn marking_names_the_register_side_in_both_directions() {
+        for cleared in [true, false] {
+            let r = clearing_request("tx1", "a1", cleared);
+            assert_eq!(r.method, "PUT");
+            assert_eq!(r.path, "/transactions/tx1/cleared");
+            assert_eq!(r.body, Some(json!({"account":"a1","cleared":cleared})));
+        }
+    }
+
+    #[test]
     fn a_manual_transaction_waits_or_posts() {
         let mut d = AddDraft::new("2026-12-13");
         d.category = "expenses.dining".into();
@@ -815,6 +818,45 @@ mod tests {
     }
 
     #[test]
+    fn transfer_status_and_hint_follow_the_bank_rows_in_either_direction() {
+        let mut draft = AddDraft::new("2026-12-13");
+        draft.category = "[assets.savings]".into();
+        draft.amount = "100".into();
+        for kind in ["loan", "property"] {
+            for (here, there, status, hint) in [
+                (
+                    "checking",
+                    kind,
+                    "pending",
+                    "Only Everyday Checking's bank sends a row",
+                ),
+                (
+                    kind,
+                    "savings",
+                    "pending",
+                    "Only Rainy Day Savings's bank sends a row",
+                ),
+                (kind, kind, "posted", "Neither account's bank sends a row"),
+                (
+                    "checking",
+                    "savings",
+                    "expected",
+                    "Both accounts have a bank feed",
+                ),
+            ] {
+                let mut source = account(true);
+                source.account_type = here.into();
+                let mut other = savings(true);
+                other.account_type = there.into();
+                let accounts = [other];
+                assert!(draft.help(&source, &accounts).starts_with(hint));
+                let request = draft.request(&source, &accounts, "2026-12-13");
+                assert_eq!(request.body.unwrap()["status"], status, "{here} to {there}");
+            }
+        }
+    }
+
+    #[test]
     fn a_transfer_says_how_it_counts() {
         let mut d = AddDraft::new("2026-12-13");
         d.category = "[assets.savings]".into();
@@ -823,7 +865,7 @@ mod tests {
         assert_eq!(d.mode(&account(true), &accts), Some(EntryMode::OneSide));
         assert!(
             d.help(&account(true), &accts)
-                .starts_with("Only Everyday Checking has a bank feed")
+                .starts_with("Only Everyday Checking's bank sends a row for this transfer")
         );
         let b = d
             .request(&account(true), &accts, "2026-12-13")
@@ -871,22 +913,17 @@ mod tests {
     }
 
     #[test]
-    fn void_needs_its_reason() {
+    fn a_void_sends_only_a_note_that_says_something() {
         let t = Tx {
             id: "t1".into(),
             ..Tx::default()
         };
-        let mut v = VoidDraft::new();
-        assert!(!v.ready(), "a duplicate names the row it repeats");
-        v.duplicate_of = "t2".into();
-        assert_eq!(v.request(&t).body.unwrap()["duplicate_of"], "t2");
-        v.reason = "other".into();
-        assert!(!v.ready());
-        v.note = "Bank test row".into();
-        assert!(v.ready());
-        let b = v.request(&t).body.unwrap();
-        assert!(b.get("duplicate_of").is_none());
-        assert_eq!(b["note"], "Bank test row");
+        let sent = |note: &str| void_request(&t, note).body.unwrap();
+        assert_eq!(sent("  "), json!({"dry_run": false}));
+        assert_eq!(
+            sent(" Bank test row "),
+            json!({"dry_run": false, "note": "Bank test row"})
+        );
     }
 
     #[test]
@@ -924,5 +961,40 @@ mod tests {
         assert!(!positive_amount("1.23456"));
         assert!(signed_amount("-12.5"));
         assert!(!signed_amount("abc"));
+    }
+
+    #[test]
+    fn the_rest_goes_on_uncategorized_as_the_webs_put_rest() {
+        let line = |c: &str, a: &str| SplitLine {
+            category: c.into(),
+            amount: a.into(),
+            memo: String::new(),
+        };
+        let mut d = SplitDraft {
+            total: "-100.00".into(),
+            lines: vec![line("expenses.dining", "-60.00"), line("", "")],
+        };
+        assert!(d.put_rest());
+        assert_eq!(d.lines.last().unwrap().category, "expenses.uncategorized");
+        assert_eq!(d.left(), Some(0));
+        assert!(!d.put_rest(), "nothing left");
+        // Added to the line that has it.
+        d.lines[0].amount = "-40.00".into();
+        assert!(d.put_rest());
+        assert_eq!(d.left(), Some(0));
+        assert_eq!(
+            d.lines
+                .iter()
+                .filter(|l| l.category == "expenses.uncategorized")
+                .count(),
+            1
+        );
+        // Money in: income's Uncategorized.
+        let mut d = SplitDraft {
+            total: "50.00".into(),
+            lines: vec![line("income.salary", "20.00")],
+        };
+        assert!(d.put_rest());
+        assert_eq!(d.lines[1].category, "income.uncategorized");
     }
 }

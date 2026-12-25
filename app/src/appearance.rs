@@ -225,6 +225,20 @@ fn apply(cx: &mut App) {
         c.button_hover = hsla(t.selected_row);
         c.button_active = hsla(t.selected_row);
         c.link = hsla(t.accent);
+        // The kit's buttons, tabs and segments (DESIGN.md §17.4, `kit::controls`): the main
+        // action in the accent, its hover moved away from the label's colour so the label keeps
+        // its contrast; the destructive button tinted with the negative colour.
+        c.button_primary = hsla(t.accent);
+        c.button_primary_foreground = hsla(t.on_accent);
+        c.button_primary_hover = hsla(crate::kit::controls::main_hover(&t, 0.12));
+        c.button_primary_active = hsla(crate::kit::controls::main_hover(&t, 0.2));
+        c.button_danger = hsla(t.negative).opacity(0.1);
+        c.button_danger_foreground = hsla(t.negative);
+        c.button_danger_hover = hsla(t.negative).opacity(0.18);
+        c.button_danger_active = hsla(t.negative).opacity(0.26);
+        c.tab_foreground = hsla(t.text_secondary);
+        c.tab_active_foreground = hsla(t.text);
+        c.tab_bar_segmented = hsla(t.border);
     });
     report::event(
         cx,

@@ -7,6 +7,7 @@
 //!   retry), and the synthetic answers used without a server.
 //! - [`model`]: what a chart says, UI-free: keyboard steps, the hover card (one layout for all
 //!   charts), the one-line summary, tiles and notes. [`words`]: the vocabulary as words.
+//! - [`axis`]: the value axis (the read's high and low, and one round step between).
 //! - [`geometry`]: pixel positions on `gpui-component`'s plot scales (exact decimals).
 //! - [`draw`]: the plots on `gpui-component`'s plot layer, with GPUI paths for the dashed
 //!   forecast, the estimate band and the below-zero colouring.
@@ -21,14 +22,19 @@
 //! // render: .child(chart.clone()); anchor: chart.read(cx).anchor(window, cx)
 //! ```
 
+pub mod axis;
 pub mod draw;
+pub mod equity;
 pub mod geometry;
+pub mod investments;
 pub mod model;
+pub mod payoff;
 pub mod read;
 pub mod source;
 pub mod view;
 pub mod words;
 
+pub use investments::allocation_bar;
 pub use model::{Chart, Opened};
 pub use source::Request;
 pub use view::{ChartEvent, ChartView};

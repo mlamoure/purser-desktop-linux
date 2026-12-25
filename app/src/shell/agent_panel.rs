@@ -13,7 +13,7 @@
 //! item a person opens (Enter or click) resolves through [`take_pick`] (L18). Before any agent
 //! was ever heard from, asking shows the connect steps instead.
 
-use crate::agent::api::{ApiAnchor, Entry, EntryKind, Mode, Outcome, Status, Thread};
+use crate::agent::api::{ApiAnchor, Entry, EntryKind, Mode, Outcome, ResolvedRef, Status, Thread};
 use crate::agent::store::{AgentStore, StoreEvent};
 use crate::agent::{time, words};
 use crate::appearance::{hsla, tokens};
@@ -97,6 +97,39 @@ impl Anchor {
 /// every client.
 pub fn web_route(route: &Route) -> (String, Option<Map<String, Value>>) {
     match route {
+        Route::Investments => ("/investments".into(), None),
+        Route::Holding { account_id, symbol } => (
+            format!(
+                "/accounts/{account_id}/holdings/{}",
+                url::form_urlencoded::byte_serialize(symbol.as_bytes())
+                    .collect::<String>()
+                    .replace('+', "%20")
+            ),
+            None,
+        ),
+        Route::Budgets => ("/budgets".into(), None),
+        Route::Import => ("/import".into(), None),
+        Route::Settings { section } if section.starts_with("audit/") => (
+            "/settings/audit".into(),
+            Some(Map::from_iter([(
+                "request_id".into(),
+                Value::String(section["audit/".len()..].into()),
+            )])),
+        ),
+        Route::Settings { section } if section == "security/server" => {
+            ("/settings/security".into(), None)
+        }
+        Route::Settings { section } if section == "setup" => ("/setup".into(), None),
+        Route::Settings { section } => (
+            if section.is_empty() {
+                "/settings".into()
+            } else {
+                format!("/settings/{section}")
+            },
+            None,
+        ),
+        Route::Spending => ("/spending".into(), None),
+        Route::AccountHoldings { account_id } => (format!("/accounts/{account_id}"), None),
         Route::Overview => ("/".into(), None),
         Route::NeedsAttention { type_key: None } => ("/needs-attention".into(), None),
         Route::NeedsAttention {
@@ -113,13 +146,190 @@ pub fn web_route(route: &Route) -> (String, Option<Map<String, Value>>) {
             ("/schedules".into(), Some(f))
         }
         Route::Accounts => ("/accounts".into(), None),
-        Route::Account { id, .. } => (format!("/accounts/{id}"), None),
+        Route::Account { id, .. } | Route::AccountReview { id, .. } => {
+            (format!("/accounts/{id}"), None)
+        }
+        Route::Selection { ids, note } => (
+            "/selection".into(),
+            Some(Map::from_iter([
+                ("id".into(), serde_json::json!(ids)),
+                ("note".into(), Value::String(note.clone())),
+            ])),
+        ),
+        Route::Transactions { query } => {
+            let mut filters = crate::search::Filters::parse(query).agent();
+            crate::register::order::Order::parse(query).describe(&mut filters);
+            ("/transactions".into(), Some(filters))
+        }
         Route::Search { query } => {
             let mut f = Map::new();
             f.insert("q".into(), Value::String(query.clone()));
             ("/transactions".into(), Some(f))
         }
     }
+}
+
+/// A page the web names by its address (a page anchor's `route`), as this app's route: the
+/// inverse of [`web_route`] for the pages the app has.
+pub fn route_from_web(path: &str, filters: Option<&Map<String, Value>>) -> Option<Route> {
+    let text = |k: &str| {
+        filters
+            .and_then(|f| f.get(k))
+            .and_then(Value::as_str)
+            .map(String::from)
+    };
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    Some(match parts.as_slice() {
+        [""] => Route::Overview,
+        ["needs-attention"] => Route::NeedsAttention {
+            type_key: text("type"),
+        },
+        ["schedules"] => match text("edit") {
+            Some(id) => Route::EditSchedule { id },
+            None => Route::BillsAndIncome,
+        },
+        ["transactions"] => {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in filters.into_iter().flatten() {
+                for value in v.as_array().cloned().unwrap_or_else(|| vec![v.clone()]) {
+                    if let Some(value) = value.as_str() {
+                        query.append_pair(k, value);
+                    }
+                }
+            }
+            Route::Transactions {
+                query: query.finish(),
+            }
+        }
+        ["spending"] => Route::Spending,
+        ["investments"] => Route::Investments,
+        ["budgets"] => Route::Budgets,
+        ["import"] => Route::Import,
+        ["setup"] => Route::Settings {
+            section: "setup".into(),
+        },
+        ["settings"] => Route::Settings {
+            section: String::new(),
+        },
+        ["settings", section] => Route::Settings {
+            section: (*section).into(),
+        },
+        ["accounts"] => Route::Accounts,
+        ["accounts", account, "holdings", symbol] => Route::Holding {
+            account_id: (*account).into(),
+            symbol: url::form_urlencoded::parse(format!("s={symbol}").as_bytes())
+                .next()
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default(),
+        },
+        ["selection"] => Route::Selection {
+            ids: filters
+                .and_then(|f| f.get("id"))
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            note: text("note").unwrap_or_default(),
+        },
+        _ => return None,
+    })
+}
+
+/// Open what an anchor is about (R1: an "About" chip of the person's own message): its row,
+/// account, schedule, holding or page, as the web's `targetPath` does.
+pub fn open_anchor(a: &ApiAnchor, window: &mut Window, cx: &mut App) {
+    let field = |fields: &Map<String, Value>, k: &str| {
+        fields.get(k).and_then(Value::as_str).map(String::from)
+    };
+    // An investment item: its holding when it names one, else its account, else Investments.
+    let investment = |fields: &Map<String, Value>, window: &mut Window, cx: &mut App| match (
+        field(fields, "account_id"),
+        field(fields, "symbol"),
+    ) {
+        (Some(account_id), Some(symbol)) => {
+            crate::shell::navigate(Route::Holding { account_id, symbol }, window, cx)
+        }
+        (Some(account), None) => crate::shell::reveal("account", &account, window, cx),
+        _ => crate::shell::navigate(Route::Investments, window, cx),
+    };
+    report::event(
+        cx,
+        "agent_anchor_opened",
+        serde_json::json!({"kind": a.kind()}),
+    );
+    match a {
+        ApiAnchor::Transaction { transaction_id, .. } => {
+            crate::shell::reveal("transaction", transaction_id, window, cx)
+        }
+        ApiAnchor::Account { account_id, .. } => {
+            crate::shell::reveal("account", account_id, window, cx)
+        }
+        ApiAnchor::BudgetLine { .. } => crate::shell::navigate(Route::Budgets, window, cx),
+        ApiAnchor::ScheduleItem { schedule_id, .. } => {
+            crate::shell::reveal("schedule", schedule_id, window, cx)
+        }
+        ApiAnchor::Chart {
+            chart, account_id, ..
+        } => match (chart.as_str(), account_id) {
+            ("net_worth", _) => crate::shell::navigate(Route::Overview, window, cx),
+            ("spending", _) => crate::shell::navigate(Route::Spending, window, cx),
+            ("budget", _) => crate::shell::navigate(Route::Budgets, window, cx),
+            (_, Some(account)) => crate::shell::reveal("account", account, window, cx),
+            _ => crate::shell::navigate(Route::Investments, window, cx),
+        },
+        ApiAnchor::Figure { fields, .. }
+        | ApiAnchor::PerformanceBreakdown { fields, .. }
+        | ApiAnchor::Holding { fields, .. }
+        | ApiAnchor::Lot { fields, .. }
+        | ApiAnchor::Allocation { fields, .. }
+        | ApiAnchor::TaxSummary { fields, .. }
+        | ApiAnchor::Sale { fields, .. } => investment(fields, window, cx),
+        ApiAnchor::SellEstimate { fields, .. } => match field(fields, "position_id") {
+            Some(position) => crate::shell::reveal("holding", &position, window, cx),
+            None => crate::shell::navigate(Route::Investments, window, cx),
+        },
+        ApiAnchor::Page { route, filters, .. } => {
+            // An account's page: the shell knows its name.
+            if let Some(id) = route
+                .strip_prefix("/accounts/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            {
+                crate::shell::reveal("account", id, window, cx);
+                return;
+            }
+            match route_from_web(route, filters.as_ref()) {
+                Some(r) => crate::shell::navigate(r, window, cx),
+                None => crate::shell::notice("This saved page is unavailable.", window, cx),
+            }
+        }
+    }
+}
+
+/// Open what an answer's reference names (R1): a lot opens its holding, as on the web; the
+/// rest go where the shell takes them.
+pub fn open_ref(kind: &str, id: &str, window: &mut Window, cx: &mut App) {
+    if kind != "lot" {
+        crate::shell::reveal(kind, id, window, cx);
+        return;
+    }
+    let Some(store) = crate::agent::store::global(cx) else {
+        return;
+    };
+    let handle = window.window_handle();
+    store.update(cx, |s, cx| {
+        s.lot_position(id, cx, move |position, cx| {
+            handle
+                .update(cx, |_, window, cx| match position {
+                    Some(p) => crate::shell::reveal("holding", &p, window, cx),
+                    None => crate::shell::navigate(Route::Investments, window, cx),
+                })
+                .ok();
+        })
+    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +356,29 @@ impl AskKind {
 pub struct AgentGlobal {
     panel: Option<WeakEntity<AgentPanel>>,
     picking: Option<AskKind>,
+    /// "+ add another item": the request being written, while pick mode finds one more item
+    /// for it (its mode and items; its words stay in the Ask draft).
+    adding: Option<(Mode, Vec<Anchor>)>,
+}
+
+/// "+ add another item" (the web's `addItem`): back to pick mode with the request's mode and
+/// items kept; the next item picked joins them, and Esc goes back to the request as it was.
+pub fn start_adding(mode: Mode, items: Vec<Anchor>, cx: &mut App) {
+    let g = cx.default_global::<AgentGlobal>();
+    g.adding = Some((mode, items));
+    g.picking = Some(if mode == Mode::Change {
+        AskKind::Change
+    } else {
+        AskKind::Ask
+    });
+    report::event(cx, "pick_mode", serde_json::json!({"kind": "add"}));
+    cx.refresh_windows();
+}
+
+/// The request "+ add another item" set aside, taken (pick mode was cancelled: it opens again).
+pub fn take_adding(cx: &mut App) -> Option<(Mode, Vec<Anchor>)> {
+    cx.try_global::<AgentGlobal>()?;
+    cx.global_mut::<AgentGlobal>().adding.take()
 }
 
 impl Global for AgentGlobal {}
@@ -181,6 +414,23 @@ pub fn ask(kind: AskKind, anchors: Vec<Anchor>, window: &mut Window, cx: &mut Ap
         return;
     }
     cx.default_global::<AgentGlobal>().picking = None;
+    // The item picked for "+ add another item" joins the request it was picked for.
+    let (kind, anchors) = match cx.default_global::<AgentGlobal>().adding.take() {
+        Some((mode, mut items)) => {
+            for a in anchors {
+                if items.len() < crate::agent::api::MAX_ANCHORS && !items.contains(&a) {
+                    items.push(a);
+                }
+            }
+            let kind = if mode == Mode::Change {
+                AskKind::Change
+            } else {
+                AskKind::Ask
+            };
+            (kind, items)
+        }
+        None => (kind, anchors),
+    };
     let first = &anchors[0];
     report::event(
         cx,
@@ -588,7 +838,8 @@ impl AgentPanel {
                     .border_color(hsla(t.border))
                     .child(ui::tagged(
                         thread_selector(ix),
-                        ui::button(
+                        // The question reads down the same left edge as its facts under it.
+                        agent_view::wrapping_button(
                             SharedString::from(format!("agent-thread-{ix}")),
                             preview.clone(),
                         )
@@ -683,14 +934,11 @@ impl AgentPanel {
                     .flex_col()
                     .gap_1()
                     .when(e.kind == EntryKind::Question, |d| {
-                        d.child(
-                            div().flex().flex_wrap().gap_1().children(
-                                thread
-                                    .anchors
-                                    .iter()
-                                    .map(|a| agent_view::anchor_chip(a, cx)),
-                            ),
-                        )
+                        d.child(div().flex().flex_wrap().gap_1().children(
+                            thread.anchors.iter().enumerate().map(|(i, a)| {
+                                agent_view::about_chip(format!("agent-about-{}-{i}", e.id), a)
+                            }),
+                        ))
                     })
                     .child(div().child(text))
                     .child(
@@ -745,15 +993,18 @@ impl AgentPanel {
                 }
                 d = d.child(body);
                 if !e.refs.is_empty() {
+                    let store = self.store.read(cx);
+                    let refs: Vec<(ResolvedRef, String)> = e
+                        .refs
+                        .iter()
+                        .map(|r| (r.clone(), store.ref_words(r)))
+                        .collect();
                     d = d.child(div().flex().flex_wrap().gap_1().children(
-                        e.refs.iter().enumerate().map(|(i, r)| {
-                            let r2 = r.clone();
+                        refs.iter().enumerate().map(|(i, (r, words))| {
                             agent_view::ref_chip(
                                 format!("agent-ref-{}-{i}", e.id),
                                 r,
-                                move |window, cx| {
-                                    crate::shell::reveal(&r2.kind, &r2.id, window, cx)
-                                },
+                                words.clone(),
                                 cx,
                             )
                         }),
@@ -770,10 +1021,11 @@ impl AgentPanel {
                 {
                     let anchors = thread.anchors.clone();
                     let suggestion = s.clone();
+                    // The whole suggestion, wrapped: never cut off (R2).
                     d = d.child(ui::tagged(
                         "agent-suggested",
-                        ui::button("agent-suggested", format!("Have {name} {s}")).on_press(
-                            move |window, cx| {
+                        agent_view::wrapping_button("agent-suggested", format!("Have {name} {s}"))
+                            .on_press(move |window, cx| {
                                 let anchors: Vec<Anchor> = anchors
                                     .iter()
                                     .map(|a| Anchor {
@@ -788,8 +1040,7 @@ impl AgentPanel {
                                     window,
                                     cx,
                                 );
-                            },
-                        ),
+                            }),
                     ));
                 }
                 d.into_any_element()

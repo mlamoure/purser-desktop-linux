@@ -3,7 +3,7 @@
 # version in Cargo.toml: change it only with packaging/set-version.py, which also updates
 # .SRCINFO. After any other change here, run packaging/aur/test.sh --update-srcinfo.
 pkgname=purser-desktop
-pkgver=2026.12.6
+pkgver=2026.12.8
 pkgrel=1
 pkgdesc="Purser for Linux: your financial picture, with your own AI agent to ask about it"
 arch=('x86_64' 'aarch64')

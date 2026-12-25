@@ -242,3 +242,28 @@ async fn a_bad_code_is_invalid_grant() {
         .unwrap_err();
     assert!(matches!(err, NetError::InvalidGrant(_)));
 }
+
+/// Issue #99: the refusal's code reaches the pages from a read and a write
+/// alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_keeps_its_code_on_reads_and_writes() {
+    use purser_desktop::kit::notice::{SIGN_IN_AGAIN, error_sentence, must_sign_in_again};
+    let m = common::start().await;
+    let (grant, _) = signed_in(&m).await;
+    let read = grant
+        .get_json::<serde_json::Value>("/config")
+        .await
+        .unwrap_err();
+    let write = grant
+        .send_json(
+            reqwest::Method::PUT,
+            "/config",
+            Some(&serde_json::json!({})),
+        )
+        .await
+        .unwrap_err();
+    for e in [read, write] {
+        assert!(must_sign_in_again(&e), "{e}");
+        assert_eq!(error_sentence(&e).0, SIGN_IN_AGAIN);
+    }
+}

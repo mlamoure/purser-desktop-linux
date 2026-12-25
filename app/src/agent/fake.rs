@@ -359,8 +359,23 @@ impl FakeServer {
                 .collect();
             let segs: Vec<&str> = p.trim_start_matches('/').split('/').collect();
             match (method, segs.as_slice()) {
+                ("GET", ["agent-requests", "questions"]) => Ok(serde_json::json!({
+                    "transaction": {"question": ["Is this usual?"], "change": ["Update the category."]},
+                    "chart": {"question": ["What stands out here?"]},
+                    "many": {"question": ["Compare these."]}
+                })),
                 ("GET", ["agent-requests", "summary"]) => Ok(serde_json::to_value(s.summary())?),
                 ("GET", ["config", "agent-ui"]) => Ok(serde_json::to_value(&s.config)?),
+                ("PUT", ["config"]) => {
+                    if let Some(on) = body
+                        .as_ref()
+                        .and_then(|b| b.get("agent_ui_enabled"))
+                        .and_then(Value::as_bool)
+                    {
+                        s.config.agent_ui_enabled = on;
+                    }
+                    Ok(serde_json::json!({}))
+                }
                 ("GET", ["agent-requests"]) => Ok(Value::Array(s.list(&query))),
                 ("POST", ["agent-requests"]) => {
                     let body: CreateIn = serde_json::from_value(body.unwrap_or(Value::Null))?;
@@ -453,6 +468,10 @@ impl FakeServer {
                     };
                     s.create(body)
                 }
+                // The synthetic person is an administrator (the connect steps' token link).
+                ("GET", ["auth", "me"]) => Ok(serde_json::json!({
+                    "user": {"email": "admin@example.com", "role": "admin"}
+                })),
                 ("GET", ["transactions", id]) => s
                     .transaction(id)
                     .map(|r| data::row_json(&r))
@@ -564,6 +583,7 @@ impl State {
                 .iter()
                 .filter_map(|a| a.transaction_id().map(String::from))
                 .collect(),
+            holdings: t.anchors.iter().filter_map(|a| a.holding()).collect(),
             answered_at: t.answered_at.clone(),
             seen_at: t.seen_at.clone(),
         }
@@ -668,6 +688,11 @@ impl Backend for FakeServer {
 
     fn post(&self, path: &str, body: Option<Value>) -> Fut<Value> {
         let r = self.route("POST", path, body);
+        Box::pin(async move { r })
+    }
+
+    fn put(&self, path: &str, body: Option<Value>) -> Fut<Value> {
+        let r = self.route("PUT", path, body);
         Box::pin(async move { r })
     }
 }

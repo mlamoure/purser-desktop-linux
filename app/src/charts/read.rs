@@ -2,8 +2,7 @@
 //!
 //! Every figure a chart shows is a field here: points, markers, alerts, tiles and footnote facts.
 //! Money stays a decimal string ([`Money`]), validated on arrival; it becomes a
-//! [`rust_decimal::Decimal`] only for the plot's scale (a pixel position), never a float. Fields
-//! the app does not draw (an event's certainty, for instance) are left out; an unknown `kind`
+//! [`rust_decimal::Decimal`] only for the plot's scale (a pixel position), never a float. An unknown `kind`
 //! from a newer server reads as `Other` and is not drawn, rather than failing the read.
 
 use crate::money::Amount;
@@ -194,6 +193,13 @@ pub struct BalancePoint {
     pub value: Money,
     /// A forecast day (drawn dashed); false for history and Today.
     pub forecast: bool,
+    /// A brokerage account's history and Today (#1344): the starting value plus money added,
+    /// drawn as its own dashed line; `None` elsewhere.
+    #[serde(default)]
+    pub put_in: Option<Money>,
+    /// Where `put_in` is given: the gain that day.
+    #[serde(default)]
+    pub gain: Option<Money>,
     #[serde(default)]
     pub low: Option<Money>,
     #[serde(default)]
@@ -208,6 +214,10 @@ pub struct BalancePoint {
 /// `GET /forecast`'s `days[].events[]`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ForecastEvent {
+    #[serde(default)]
+    pub certainty: Option<crate::bills::api::Certainty>,
+    #[serde(default)]
+    pub basis: Option<String>,
     /// The row's description.
     pub label: String,
     /// The account's leg in the ledger's sign, as its register shows it.
@@ -322,6 +332,10 @@ pub struct BalanceTiles {
     pub current: Option<Money>,
     pub lowest: Option<Lowest>,
     pub at_end: Option<DateValue>,
+    /// A brokerage account: the gain over the window, today's value less the starting value
+    /// plus money added (#1344).
+    #[serde(default)]
+    pub gain: Option<Money>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -330,6 +344,7 @@ pub struct Footnote {
     pub flat: bool,
     pub banded: bool,
     pub suggestions_open: u32,
+    /// Bills with a bank row waiting to be confirmed; not shown on the chart (L117).
     pub matches_pending: u32,
     #[serde(default)]
     pub could_dip: Option<DateValue>,
@@ -350,6 +365,12 @@ impl BalanceChart {
     pub fn minimum_balance(&self) -> Option<&Money> {
         self.marker(MarkerKind::MinimumBalance)
             .and_then(|m| m.value.as_ref())
+    }
+
+    /// Whether the chart draws a brokerage account's "Starting value plus money added" line:
+    /// at least two days carry it, as on the web.
+    pub fn has_put_in(&self) -> bool {
+        self.points.iter().filter(|p| p.put_in.is_some()).count() > 1
     }
 
     pub fn today_index(&self) -> Option<usize> {
@@ -409,6 +430,9 @@ pub struct SpendingChart {
 pub struct SpendingBar {
     pub key: String,
     pub name: String,
+    /// The category has sub-categories (Spending's "Where it went" opens it in place).
+    #[serde(default)]
+    pub has_children: bool,
     pub total: Money,
     pub share_pct: Option<u32>,
     pub transaction_count: u32,

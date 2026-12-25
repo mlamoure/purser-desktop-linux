@@ -9,9 +9,10 @@ use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use gpui_component::Root;
 use purser_desktop::commands;
 use purser_desktop::config::{Config, StartPage};
+use purser_desktop::pages::Page as _;
 use purser_desktop::pages::account::AccountPage;
 use purser_desktop::register::rows::{self, Action, Cell, Decision, Names, RecKind};
-use purser_desktop::register::views::View;
+use purser_desktop::register::views::{Shown, View};
 use purser_desktop::register::wire::{ProposedMatch, TransferCandidate, Tx, VoidOut};
 use purser_desktop::shell::{self, Shell};
 use std::cell::RefCell;
@@ -209,9 +210,11 @@ fn changing_the_layout_reads_no_more_pages(cx: &mut TestAppContext) {
         app.cx.update(|window, cx| window.draw(cx).clear(cx));
         app.cx.run_until_parked();
         let drawn = |app: &mut App, s: &'static str| app.cx.debug_bounds(s).is_some();
+        // The heads and the rows agree: a Balance head exactly when the rows show a balance.
+        let id = app.read(|p| p.focused_row().1.expect("a row").id);
         assert_eq!(
             drawn(&mut app, "register-head-balance"),
-            drawn(&mut app, "row-0-history"),
+            row_cells(&app, "register", &id).get("balance").is_some(),
             "the heads and the rows agree at {width}"
         );
         assert_eq!(
@@ -330,7 +333,9 @@ fn an_account_opened_again_shows_its_kept_rows_at_once(cx: &mut TestAppContext) 
     };
     let before = pages(&mut app);
     let page = app.page().downgrade();
+    // Back keeps the page just left (L80); one more page and it is let go.
     app.go(purser_desktop::nav::Route::Overview);
+    app.go(purser_desktop::nav::Route::Budgets);
     assert!(
         app.cx.update(|_, _| page.upgrade().is_none()),
         "the closed page is let go"
@@ -383,7 +388,7 @@ fn an_account_opened_again_shows_its_kept_rows_at_once(cx: &mut TestAppContext) 
 fn the_header_and_the_legend_explain_themselves(cx: &mut TestAppContext) {
     let mut app = open(cx, 40);
     assert!(app.drawn("account-type"), "the type icon");
-    assert!(app.drawn("account-fields"), "the labelled fields");
+    assert!(app.drawn("account-field-0"), "the labelled fields");
     assert!(!app.drawn("account-type-hint"));
     app.click("account-type");
     assert!(
@@ -463,7 +468,7 @@ fn the_keyboard_reaches_every_register_control(cx: &mut TestAppContext) {
     let saved = app.read(|p| p.saved_words()).unwrap();
     assert!(saved.starts_with("Saved."), "{saved}");
     // The new entry waits for the bank: Not cleared lists it.
-    app.click("view-unmatched");
+    app.click("register-views-1");
     assert_eq!(app.read(|p| p.filters().view), View::NotCleared);
     let held = app.read(|p| p.held());
     assert!(held.iter().any(
@@ -524,22 +529,21 @@ fn a_long_category_and_a_large_amount_keep_to_their_columns(cx: &mut TestAppCont
         .find(|t| t.amount.as_deref() == Some("-123456.78"))
         .expect("the large entry");
     // The whole row (at 1800 px the list is about 1090 px), then the narrow layout (at 1280 px
-    // the agent panel leaves it about 560 px: no balance or History, the category giving way).
+    // the agent panel leaves it about 560 px: no balance, the category giving way).
     for width in [1800.0, 1280.0] {
         app.cx
             .simulate_resize(gpui::size(gpui::px(width), gpui::px(1400.0)));
         app.cx.run_until_parked();
-        // The heads follow the rows in the frames the app draws on its own: a Balance head
-        // exactly when the rows show History.
         let drawn = |app: &mut App, s: &'static str| app.cx.debug_bounds(s).is_some();
-        assert_eq!(
-            drawn(&mut app, "register-head-balance"),
-            drawn(&mut app, "row-0-history"),
-            "the heads and the rows agree at {width}"
-        );
         app.cx.update(|window, cx| window.draw(cx).clear(cx));
         app.cx.run_until_parked();
         let cells = row_cells(&app, "register", &t.id);
+        // The heads follow the rows: a Balance head exactly when the rows show a balance.
+        assert_eq!(
+            drawn(&mut app, "register-head-balance"),
+            cells.get("balance").is_some(),
+            "the heads and the rows agree at {width}"
+        );
         assert_eq!(
             cells.get("balance").is_some(),
             width > 1600.0,
@@ -607,18 +611,18 @@ fn assert_cells_fit(cells: &serde_json::Value, order: &[&str]) {
 fn the_pointer_reaches_every_register_control(cx: &mut TestAppContext) {
     let mut app = open(cx, 40);
     // The views, as tabs.
-    app.click("view-upcoming");
+    app.click("register-views-2");
     assert_eq!(
         app.read(|p| p.total()),
         Some(1),
         "the scheduled occurrence is a plan"
     );
-    app.click("view-all");
+    app.click("register-views-0");
     // Status: Pending only.
-    app.click("status-pending");
+    app.click("register-status-1");
     let held = app.read(|p| p.held());
     assert!(held.iter().all(|t| t.status == "pending"));
-    app.click("status-all");
+    app.click("register-status-0");
     // Needs review: the row with no category.
     app.click("needs-review");
     assert_eq!(app.read(|p| p.total()), Some(1));
@@ -636,13 +640,14 @@ fn the_pointer_reaches_every_register_control(cx: &mut TestAppContext) {
     assert!(app.read(|p| p.corrected_from(&t.id)).is_some());
     app.click("needs-review");
 
-    // The row's menu: Void… opens the side sheet with its reason.
+    // The row's menu: Void… asks with an optional note, and nothing else (purser#1574).
     app.click("row-3-more");
     let menu = app.read(|p| p.menu_keys()).unwrap();
     assert_eq!(&menu[..2], ["ask", "change"]);
     app.click("menu-void");
     assert_eq!(app.read(|p| p.sheet_key()), Some("void"));
-    assert!(app.drawn("void-reason"));
+    assert!(app.drawn("void-note"));
+    assert!(!app.drawn("void-reason") && !app.drawn("void-duplicate"));
     app.click("sheet-cancel");
     assert_eq!(app.read(|p| p.sheet_key()), None);
 
@@ -654,7 +659,7 @@ fn the_pointer_reaches_every_register_control(cx: &mut TestAppContext) {
             app.events("row_menu"),
             app.cx.debug_bounds("row-3-more"),
             app.cx.debug_bounds("row-sheet"),
-            app.cx.debug_bounds("void-reason"),
+            app.cx.debug_bounds("void-note"),
         )
     });
     assert!(menu.contains(&"split".to_string()), "{menu:?}");
@@ -694,6 +699,8 @@ fn the_pointer_reaches_every_register_control(cx: &mut TestAppContext) {
         })
     });
     app.cx.run_until_parked();
+    // Nothing is left to assign: no "Put the rest on Uncategorized" (finding A13).
+    assert!(!app.drawn("split-put-rest"));
     app.click("split-save");
     assert_eq!(app.read(|p| p.sheet_key()), None, "the split was saved");
     let split = app.read(|p| p.focused_row().1).unwrap();
@@ -716,7 +723,7 @@ fn the_pointer_reaches_every_register_control(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_manual_entry_is_deleted_after_its_question(cx: &mut TestAppContext) {
     let mut app = open(cx, 40);
-    app.click("view-unmatched");
+    app.click("register-views-1");
     let entry = app.read(|p| p.held()).pop().unwrap();
     assert_eq!(entry.payee.as_deref(), Some("Fourth Coffee"));
     app.click("row-0-more");
@@ -757,8 +764,8 @@ fn marking_a_securities_trade_says_a_rule_waits(cx: &mut TestAppContext) {
         app.read(|p| p.saved_words()).as_deref(),
         Some(purser_desktop::register::words::TRADE_RULE)
     );
-    assert!(app.drawn("register-saved-attention"));
-    app.click("register-saved-attention");
+    assert!(app.drawn("register-saved-action"));
+    app.click("register-saved-action");
     let shell = app.shell.clone();
     let route = app.cx.update(|_, cx| shell.read(cx).route(cx));
     assert_eq!(
@@ -822,7 +829,8 @@ fn a_posted_row_offers_split_and_void_and_says_its_cleared_mark() {
             Action::Split,
             Action::Void,
             Action::FindTransferPair,
-            Action::Memo
+            Action::Memo,
+            Action::Edit
         ]
     );
     assert_eq!(
@@ -925,9 +933,9 @@ fn rows_waiting_for_a_decision_say_so() {
         "{}",
         matched.words
     );
-    assert_eq!(
-        matched.preview.hint,
-        "Match settles it; Not this one leaves the row as it is."
+    assert!(
+        matched.preview.recorded.is_none(),
+        "a server that does not say what is recorded keeps the schedule's own category"
     );
     assert_eq!(
         v.decisions,
@@ -981,14 +989,70 @@ fn scheduled_and_manual_rows_offer_their_own_actions() {
     let voided = view(&tx(|t| {
         t.amount = Some("0".into());
         t.void = Some(VoidOut {
-            reason: Some("duplicate".into()),
             note: None,
             amount: Some("-4.50".into()),
         });
     }));
     assert_eq!(voided.actions, [Action::Restore]);
     assert_eq!(voided.was.as_deref(), Some("was -$4.50"));
-    assert!(matches!(voided.cell, Cell::Fixed(ref t) if t.label == "Voided: duplicate"));
+    assert!(matches!(voided.cell, Cell::Fixed(ref t) if t.label == "Voided"));
+}
+
+/// A voided row says "Voided", its note in the tooltip; the reason an older server still sends
+/// is not shown, and a void without one decodes (purser#1574).
+#[test]
+fn a_voided_row_says_voided_with_its_note() {
+    for (void, name, why) in [
+        (
+            serde_json::json!({"amount": "-4.50", "note": "Bank test row"}),
+            "Note",
+            "Bank test row",
+        ),
+        (
+            serde_json::json!({"amount": "-4.50", "note": null, "reason": "duplicate",
+                "duplicate_of": "t2"}),
+            "Voided",
+            "It counts zero, and no sync brings it back.",
+        ),
+    ] {
+        let row: VoidOut = serde_json::from_value(void).expect("a void decodes");
+        let v = view(&tx(|t| {
+            t.amount = Some("0".into());
+            t.void = Some(row.clone());
+        }));
+        let Cell::Fixed(tag) = &v.cell else {
+            panic!("{:?}", v.cell)
+        };
+        assert_eq!(
+            (tag.label.as_str(), tag.name.as_str(), tag.why.as_str()),
+            ("Voided", name, why)
+        );
+    }
+}
+
+/// Void… is always ready: Ctrl+Enter voids with no note, and one that is typed goes with it.
+#[gpui::test]
+fn void_needs_no_reason(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    for (ix, note) in [(3, None), (4, Some("Bank test row"))] {
+        app.click(format!("row-{ix}-more"));
+        app.click("menu-void");
+        if let Some(note) = note {
+            app.cx.simulate_input(note);
+        }
+        app.keys("ctrl-enter");
+        assert_eq!(app.read(|p| p.sheet_key()), None, "voided");
+        assert_eq!(app.events("row_written").last().unwrap()["ok"], true);
+    }
+    app.click("show-voided");
+    let notes: Vec<_> = app
+        .read(|p| p.held())
+        .into_iter()
+        .filter_map(|t| t.void)
+        .map(|v| v.note)
+        .collect();
+    assert!(notes.contains(&None), "{notes:?}");
+    assert!(notes.contains(&Some("Bank test row".into())), "{notes:?}");
 }
 
 #[test]
@@ -1287,7 +1351,7 @@ fn a_recommended_split_previews_its_lines() {
         Some("Copied from your Dec 1, 2026 split of Example Corp Payroll ($2,400.00)")
     );
     assert_eq!(card.total, "2410.33", "the total is the row");
-    assert_eq!(card.hint, Some("Click to accept, edit or say no."));
+    assert_eq!(card.hint, None, "it ends with its figures (L118)");
     assert!(r.words.starts_with("Lines: "), "{}", r.words);
     assert!(
         r.words
@@ -1296,6 +1360,184 @@ fn a_recommended_split_previews_its_lines() {
         r.words
     );
     assert!(v.actions.contains(&Action::RecommendedSplit));
+}
+
+// ---- a recommended match, as the row will be recorded (purser#1573) ----------------------------
+
+/// The proposed match of a paycheck, as `GET /matching/proposed` sends it, with `over` on top.
+fn paycheck(over: serde_json::Value) -> ProposedMatch {
+    let mut m = serde_json::json!({
+        "id": "m1", "expected_id": "e1", "posted_id": "t1", "schedule_name": "Paycheck",
+        "expected_payee": "Example Payroll", "expected_date": "2026-12-21",
+        "expected_amount": null, "expected_row_amount": "3200.0000", "variance": "-5.2200",
+        "expected_category": null, "expected_lines": [], "recorded_category": null,
+        "recorded_lines": [
+            {"target": "income.salary", "amount": "4994.7800", "difference": "-5.2200",
+             "scheduled_amount": "5000.0000"},
+            {"target": "expenses.taxes", "amount": "-1400.0000", "difference": null,
+             "scheduled_amount": null},
+            {"target": "[assets.savings]", "amount": "-400.0000"},
+        ],
+        "asks_first": false,
+    });
+    for (k, v) in over.as_object().unwrap() {
+        m[k] = v.clone();
+    }
+    serde_json::from_value(m).expect("a proposed match decodes")
+}
+
+fn matched(m: ProposedMatch, amount: &str) -> rows::Recommendation {
+    let n = names();
+    rows::view(
+        &tx(|t| t.amount = Some(amount.into())),
+        &rows::Context {
+            account_path: "assets.checking",
+            currency: "USD",
+            names: Some(&n),
+            proposed: &[m],
+            ..rows::Context::default()
+        },
+    )
+    .recommendation(RecKind::Match)
+    .expect("a recommended match")
+    .clone()
+}
+
+/// Each changed line: its name, its amount, the difference and its scheduled amount.
+fn changed(r: &rows::Recommendation) -> Vec<(String, String, String, Option<String>)> {
+    let card = r.preview.recorded.as_ref().unwrap().lines.as_ref().unwrap();
+    card.groups
+        .iter()
+        .flat_map(|g| &g.lines)
+        .filter_map(|l| {
+            let c = l.changed.as_ref()?;
+            Some((
+                l.name.clone(),
+                l.amount.clone(),
+                c.difference.clone(),
+                c.scheduled.clone(),
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn a_match_places_the_difference_on_its_line() {
+    let r = matched(paycheck(serde_json::json!({})), "3194.7800");
+    let p = r.preview.recorded.as_ref().unwrap();
+    assert_eq!(p.subject, "Paycheck · scheduled Dec 21, 2026");
+    let labels: Vec<_> = p.figures.iter().map(|(l, v)| (*l, v.as_str())).collect();
+    assert_eq!(
+        labels,
+        [
+            ("Scheduled", "3200.0000"),
+            ("This deposit", "3194.7800"),
+            ("Difference", "-5.2200")
+        ]
+    );
+    let card = p.lines.as_ref().unwrap();
+    let groups: Vec<_> = card.groups.iter().map(|g| g.key.title()).collect();
+    assert_eq!(groups, ["Income", "Expenses", "Transfers"]);
+    assert_eq!(card.total_label, "Total · this deposit");
+    assert_eq!(card.total, "3194.7800", "the bank row's amount");
+    assert_eq!(
+        changed(&r),
+        [(
+            "Salary".to_string(),
+            "4994.7800".to_string(),
+            "-5.2200".to_string(),
+            Some("5000.0000".to_string())
+        )]
+    );
+    assert!(!p.asks_first && p.left.is_none());
+    assert_eq!(
+        r.words,
+        "Paycheck · scheduled Dec 21, 2026. Scheduled plus $3,200.00, This deposit plus \
+         $3,194.78, Difference minus $5.22. Recorded as: Salary plus $4,994.78 (difference minus \
+         $5.22, scheduled plus $5,000.00), Taxes minus $1,400.00, To Rainy Day Savings minus \
+         $400.00. Total plus $3,194.78"
+    );
+}
+
+#[test]
+fn a_line_added_for_the_difference_leaves_the_scheduled_lines_alone() {
+    let r = matched(
+        paycheck(serde_json::json!({"recorded_lines": [
+            {"target": "income.salary", "amount": "5000.0000"},
+            {"target": "expenses.taxes", "amount": "-1800.0000"},
+            {"target": "expenses.paycheck_difference", "amount": "-5.2200",
+             "difference": "-5.2200", "scheduled_amount": null},
+        ]})),
+        "3194.7800",
+    );
+    let lines = changed(&r);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].3, None, "an added line has no scheduled amount");
+    assert!(
+        r.words
+            .contains("Paycheck difference minus $5.22 (added line)"),
+        "{}",
+        r.words
+    );
+}
+
+#[test]
+fn a_match_with_no_difference_marks_nothing() {
+    let r = matched(
+        paycheck(serde_json::json!({"variance": "0.0000", "recorded_lines": [
+            {"target": "income.salary", "amount": "3200.0000"},
+        ]})),
+        "3200.0000",
+    );
+    let p = r.preview.recorded.as_ref().unwrap();
+    assert_eq!(p.figures.len(), 2, "{:?}", p.figures);
+    assert!(changed(&r).is_empty());
+    let line = &p.lines.as_ref().unwrap().groups[0].lines[0];
+    assert_eq!(line.share, None, "a share says nothing about a match");
+    assert!(!r.words.to_lowercase().contains("difference"));
+}
+
+#[test]
+fn a_match_of_one_category_on_money_out_of_an_entry() {
+    let r = matched(
+        paycheck(serde_json::json!({
+            "schedule_name": null, "expected_payee": "City Power",
+            "expected_row_amount": "-90.00", "variance": "-6.40",
+            "recorded_category": "expenses.taxes", "recorded_lines": [],
+        })),
+        "-96.40",
+    );
+    let p = r.preview.recorded.as_ref().unwrap();
+    assert!(p.lines.is_none());
+    assert_eq!(p.category.as_deref(), Some("Taxes"));
+    assert_eq!(
+        r.words,
+        "City Power · Dec 21, 2026. Expected minus $90.00, This payment minus $96.40, Difference \
+         minus $6.40. Category Taxes"
+    );
+}
+
+#[test]
+fn a_schedule_that_asks_says_so_and_what_is_left_to_place() {
+    let r = matched(
+        paycheck(
+            serde_json::json!({"asks_first": true, "recorded_category": "income.salary",
+            "recorded_lines": [{"target": "[assets.savings]", "amount": "3200.0000"}]}),
+        ),
+        "3194.7800",
+    );
+    let p = r.preview.recorded.as_ref().unwrap();
+    assert!(p.asks_first);
+    assert_eq!(p.category, None, "lines, not the category");
+    assert_eq!(p.left.as_deref(), Some("-5.22"));
+    assert!(
+        r.words.ends_with(
+            "Recorded as (asks you first): From Rainy Day Savings plus $3,200.00, Left to place \
+             minus $5.22. Total plus $3,194.78"
+        ),
+        "{}",
+        r.words
+    );
 }
 
 /// In the register: a recommended split's chip and its preview on keyboard focus, a match's
@@ -1344,11 +1586,24 @@ fn recommendations_and_the_schedule_icon_in_the_register(cx: &mut TestAppContext
         app.drawn(format!("row-{paid}-schedule")),
         "the calendar icon"
     );
+    // S8: a row merely selected shows no explainer over the row below it; the icon's own
+    // focus does (Tab reaches it).
     assert!(
-        app.drawn(format!("row-{paid}-schedule-card")),
-        "its explainer while the row has the focus"
+        !app.drawn(format!("row-{paid}-schedule-card")),
+        "no explainer while only the row is selected"
     );
-    // The row's menu opens its schedule, as the icon does.
+    let mut tabs = 0;
+    while !app.drawn(format!("row-{paid}-schedule-card")) {
+        tabs += 1;
+        assert!(tabs < 80, "Tab reaches the calendar icon");
+        app.keys("tab");
+    }
+    // Back on the row (Shift+Tab as often): its menu opens its schedule, as the icon does.
+    for _ in 0..tabs {
+        app.keys("shift-tab");
+    }
+    assert_eq!(app.read(|p| p.focused_row().0), paid);
+    assert!(!app.drawn(format!("row-{paid}-schedule-card")));
     app.keys("enter");
     assert!(
         app.read(|p| p.menu_keys())
@@ -1463,6 +1718,235 @@ fn find_transfer_reads_one_rows_pairs(cx: &mut TestAppContext) {
     assert_eq!(app.read(|p| p.focused_row().0), ix);
 }
 
+// ---- Mark paid and the accounts' bank feeds (purser#1609) ------------------------------------------
+
+/// A manual transfer of 55.00 out of `from` that waits for its bank row.
+fn plan_transfer(app: &mut App, from: &str, to: &str) {
+    let body = serde_json::json!({"account": from, "category": format!("[{to}]"),
+        "amount": "-55.00", "payee": "Cedar Pot", "status": "expected"});
+    app.read(|p| p.synthetic_write("POST", "/transactions", body));
+}
+
+/// Choose Mark paid from the menu of the row "Cedar Pot", with the keyboard; its id.
+fn mark_paid(app: &mut App) -> String {
+    let t = app
+        .read(|p| p.held())
+        .into_iter()
+        .find(|t| t.payee.as_deref() == Some("Cedar Pot"))
+        .expect("the planned transfer is listed");
+    let ix = app.read(|p| p.position_of(&t.id)).unwrap();
+    app.keys("home");
+    for _ in 0..ix {
+        app.keys("j");
+    }
+    app.keys("enter");
+    let menu = app.read(|p| p.menu_keys()).unwrap();
+    assert!(!menu.iter().any(|k| k == "post"), "no Post: {menu:?}");
+    let at = menu.iter().position(|k| k == "paid").expect("Mark paid");
+    for _ in 0..at {
+        app.keys("j");
+    }
+    app.keys("enter");
+    assert_eq!(app.read(|p| p.sheet_words()), Some(("Mark paid", None)));
+    t.id
+}
+
+const CHECKING: &str = "assets.checking";
+const SAVINGS: &str = "assets.savings";
+const CARD: &str = "liabilities.northwind_card";
+
+/// Only the other account has a feed: its bank row will come, so Mark paid lists the bank rows
+/// that may be it and links the chosen one. It never posts, which the server refuses.
+#[gpui::test]
+fn mark_paid_finds_the_bank_row_of_a_transfers_fed_side(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    plan_transfer(&mut app, SAVINGS, CHECKING);
+    app.go(account("syn-savings", "Rainy Day Savings"));
+    let id = mark_paid(&mut app);
+    assert_eq!(app.requests(&format!("GET /expected/{id}/candidates")), 1);
+    assert!(
+        app.drawn("paid-0"),
+        "the other account's bank row is listed"
+    );
+    app.click("paid-0");
+    app.click("sheet-save");
+    assert_eq!(app.requests(&format!("POST /expected/{id}/link")), 1);
+    assert_eq!(app.requests("POST /transactions/"), 0, "nothing is posted");
+    assert_eq!(app.read(|p| p.sheet_key()), None, "linked");
+}
+
+/// This account has the feed: the bank row is one of its own, near the date.
+#[gpui::test]
+fn mark_paid_on_a_fed_account_lists_its_own_bank_rows(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    plan_transfer(&mut app, CHECKING, SAVINGS);
+    let bank = serde_json::json!({"account": CHECKING, "amount": "-55.00",
+        "payee": "Online transfer", "status": "posted"});
+    app.read(|p| p.synthetic_write("POST", "/transactions", bank));
+    app.go(account("syn-savings", "Rainy Day Savings"));
+    app.go(account("syn-checking", "Everyday Checking"));
+    let near = "GET /transactions?account=assets.checking&status=posted&status=pending&start=";
+    let before = app.requests(near);
+    let id = mark_paid(&mut app);
+    assert_eq!(app.requests(near), before + 1);
+    assert_eq!(app.requests(&format!("GET /expected/{id}")), 0);
+    assert!(app.drawn("paid-0"));
+    app.click("sheet-save");
+    assert_eq!(app.requests("POST /matching/match"), 1);
+    assert_eq!(app.requests("POST /transactions/"), 0);
+    // The match offers the bank's text to the schedule; the notice's button adds it.
+    assert!(app.drawn("bank-text-offer"));
+    // The text can be changed first: "PMT" is not part of who was paid.
+    app.click("bank-text-offer-text");
+    app.keys("end backspace backspace backspace backspace");
+    app.click("bank-text-offer-add");
+    assert_eq!(app.requests("PATCH /schedules/syn-sched-1"), 1);
+    assert!(!app.drawn("bank-text-offer"));
+    assert!(app.drawn("register-saved"));
+}
+
+/// A planned transfer and the bank row it can be matched to by hand, on the open register.
+fn plan_a_match(app: &mut App) {
+    plan_transfer(app, CHECKING, SAVINGS);
+    let bank = serde_json::json!({"account": CHECKING, "amount": "-55.00",
+        "payee": "Online transfer", "status": "posted"});
+    app.read(|p| p.synthetic_write("POST", "/transactions", bank));
+    app.go(account("syn-savings", "Rainy Day Savings"));
+    app.go(account("syn-checking", "Everyday Checking"));
+}
+
+/// Match it: the answer offers a bank text.
+fn match_by_hand(app: &mut App) {
+    mark_paid(app);
+    app.click("sheet-save");
+    assert!(app.drawn("bank-text-offer"));
+}
+
+/// A standing offer goes only with another match: any other write on the register leaves it, and
+/// what was typed in it (purser#1622).
+#[gpui::test]
+fn another_write_leaves_the_bank_text_offer(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    plan_a_match(&mut app);
+    match_by_hand(&mut app);
+    app.click("bank-text-offer-text");
+    app.keys("end backspace backspace backspace backspace");
+    let row = app
+        .read(|p| p.held())
+        .into_iter()
+        .find(|t| t.status == "posted" && t.payee.as_deref() != Some("Cedar Pot"));
+    let id = row.expect("a posted row").id;
+    app.update(|p, cx| p.annotate_for_test(&id, "for the garden", cx));
+    assert_eq!(
+        app.requests(&format!("PUT /transactions/{id}/memo")),
+        1,
+        "another write"
+    );
+    assert!(app.drawn("bank-text-offer"));
+    app.click("bank-text-offer-add");
+    assert_eq!(
+        app.read(|p| p.synthetic_bank_text(None, None)),
+        [("syn-sched-1".to_string(), "LUCERNE UTIL ONLINE".to_string())],
+        "what was typed is what is sent"
+    );
+}
+
+/// The offer and what it says once added take room only for a while: in a window that just holds
+/// the chart and its eight rows, the chart stays through both, and after (purser#1622).
+#[gpui::test]
+fn a_bank_text_offer_does_not_fold_the_chart(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    plan_a_match(&mut app);
+    // The fold reads the last frame's layout: draw until it rests.
+    let shown = |app: &mut App| {
+        for _ in 0..4 {
+            app.cx.update(|window, cx| window.draw(cx).clear(cx));
+            app.cx.run_until_parked();
+        }
+        app.read(|p| p.chart_shown())
+    };
+    let resize = |app: &mut App, height: f32| {
+        let to = gpui::size(gpui::px(1600.0), gpui::px(height));
+        app.cx.simulate_resize(to);
+        shown(app)
+    };
+    let mut height = 1600.0;
+    assert!(resize(&mut app, height));
+    while resize(&mut app, height - 10.0) {
+        height -= 10.0;
+    }
+    assert!(resize(&mut app, 1600.0) && resize(&mut app, height));
+
+    match_by_hand(&mut app);
+    assert!(shown(&mut app), "beside the offer");
+    app.click("bank-text-offer-close");
+    assert!(!app.drawn("bank-text-offer"));
+    assert!(shown(&mut app), "once it is refused");
+    match_by_hand(&mut app);
+    app.click("bank-text-offer-add");
+    assert!(app.drawn("register-saved"));
+    assert!(shown(&mut app), "beside what was added");
+}
+
+/// The answer to an added text is for its own offer: a match made meanwhile keeps its offer, and
+/// a refusal whose field has gone is said on the page.
+#[gpui::test]
+fn a_late_answer_to_a_bank_text_is_for_its_own_offer(cx: &mut TestAppContext) {
+    let late = std::time::Duration::from_secs(60);
+    let mut app = open(cx, 40);
+    plan_a_match(&mut app);
+    match_by_hand(&mut app);
+    app.read(|p| p.synthetic_bank_text(None, Some(late)));
+    app.click("bank-text-offer-add");
+    match_by_hand(&mut app);
+    app.cx.executor().advance_clock(late);
+    app.cx.run_until_parked();
+    assert_eq!(app.read(|p| p.synthetic_bank_text(None, None)).len(), 1);
+    assert!(app.drawn("register-saved"), "the first text is added");
+    assert!(app.drawn("bank-text-offer"), "the second offer stands");
+
+    let words = "a schedule holds at most 10 bank texts";
+    app.read(|p| p.synthetic_bank_text(Some(words), Some(late)));
+    app.click("bank-text-offer-add");
+    match_by_hand(&mut app);
+    app.cx.executor().advance_clock(late);
+    app.cx.run_until_parked();
+    assert!(app.drawn("register-error"), "the refusal is said");
+    assert!(!app.drawn("bank-text-offer-error"), "not on the new offer");
+}
+
+/// Neither account has a feed: Paid posts it as entered. Where the server refuses (the row
+/// changed since it was read), the sheet stays open and says why in the server's words.
+#[gpui::test]
+fn mark_paid_posts_a_transfer_no_bank_feeds(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    plan_transfer(&mut app, SAVINGS, CARD);
+    app.go(account("syn-savings", "Rainy Day Savings"));
+    let id = mark_paid(&mut app);
+    assert!(!app.drawn("paid-0"), "there is no bank row to choose");
+    assert_eq!(app.requests("GET /expected/"), 0);
+
+    let to = |path: &str| serde_json::json!({"category": format!("[{path}]")});
+    let row = format!("/transactions/{id}");
+    app.read(|p| p.synthetic_write("PATCH", &row, to(CHECKING)));
+    app.click("sheet-save");
+    assert_eq!(
+        app.read(|p| p.sheet_words()),
+        Some((
+            "Mark paid",
+            Some(
+                "One of this entry's accounts has a bank feed; find and link its payment instead."
+                    .into()
+            )
+        ))
+    );
+
+    app.read(|p| p.synthetic_write("PATCH", &row, to(CARD)));
+    app.click("sheet-save");
+    assert_eq!(app.requests(&format!("POST /transactions/{id}/post")), 2);
+    assert_eq!(app.read(|p| p.sheet_key()), None, "posted");
+}
+
 // ---- Memo (purser#1487) --------------------------------------------------------------------------
 
 #[test]
@@ -1555,4 +2039,1107 @@ fn a_bank_row_takes_a_memo_from_its_menu(cx: &mut TestAppContext) {
     let after = app.read(|p| p.tx_for_test(&t.id)).unwrap();
     assert_eq!(after.memo.as_deref(), Some("Birthday present"));
     assert_eq!(app.read(|p| p.focused_row().0), ix);
+}
+
+#[gpui::test]
+fn personal_clearing_mark_round_trips_through_the_register(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    app.click("register-status-2");
+    app.click("row-0-mark");
+    assert_eq!(app.events("row_written").last().unwrap()["ok"], true);
+    app.click("band-not-cleared");
+    assert_eq!(app.read(|p| p.total()), Some(2));
+    app.click("register-views-0");
+    app.click("register-status-2");
+    app.click("row-0-more");
+    assert!(
+        app.read(|p| p.menu_keys())
+            .unwrap()
+            .contains(&"mark-cleared".to_string())
+    );
+    app.click("menu-mark-cleared");
+    assert_eq!(app.events("row_written").len(), 2);
+    app.click("band-not-cleared");
+    assert_eq!(app.read(|p| p.total()), Some(1));
+}
+
+#[gpui::test]
+fn recommended_split_opens_its_own_card_and_editor(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    let id = app.read(|p| {
+        p.held()
+            .into_iter()
+            .find(|t| t.split_card.is_some())
+            .unwrap()
+            .id
+            .clone()
+    });
+    let ix = app.read(|p| p.position_of(&id)).unwrap();
+    app.keys("home");
+    for _ in 0..ix {
+        app.keys("j");
+    }
+    app.keys("enter");
+    app.click("menu-recommended-split");
+    assert_eq!(app.read(|p| p.sheet_key()), Some("recommended-split"));
+    assert!(app.drawn("recommend-accept-exact"));
+    app.click("recommend-edit-");
+    assert_eq!(app.read(|p| p.sheet_key()), Some("split"));
+    app.click("split-save");
+    assert_eq!(app.read(|p| p.sheet_key()), None);
+    assert_eq!(app.requests("POST /suggestions/syn-split-card/decide"), 1);
+}
+
+#[test]
+fn only_a_live_asset_change_offers_a_confirmed_reversal() {
+    let mut change = tx(|t| t.value_change = true);
+    assert!(view(&change).actions.contains(&Action::ReverseValue));
+    assert!(Action::ReverseValue.confirm().is_some());
+    let request =
+        purser_desktop::register::forms::action_request(&change, Action::ReverseValue).unwrap();
+    assert_eq!(request.method, "POST");
+    assert_eq!(
+        request.path,
+        format!("/value-changes/{}/reverse", change.id)
+    );
+    change.has_linked_originals = true;
+    assert!(!view(&change).actions.contains(&Action::ReverseValue));
+    change.has_linked_originals = false;
+    change.amount = Some("0.00".into());
+    assert!(!view(&change).actions.contains(&Action::ReverseValue));
+}
+
+#[test]
+fn merged_record_explains_coverage_and_unmerges_the_record_after_confirmation() {
+    let row = tx(|t| {
+        t.merge = Some(serde_json::json!({"merge_id":"m-42","automatic":true,
+            "covers":[{"payee":"Payroll","date":"2026-10-20","amount":"50.00"}]}));
+    });
+    let v = view(&row);
+    assert!(v.actions.contains(&Action::Unmerge));
+    let Cell::Fixed(tag) = v.cell else {
+        panic!("expected a merge record")
+    };
+    assert_eq!(tag.label, "Merged");
+    assert!(tag.why.contains("Payroll") && tag.why.contains("automatically"));
+    assert!(Action::Unmerge.confirm().is_some());
+    let w = purser_desktop::register::forms::action_request(&row, Action::Unmerge).unwrap();
+    assert_eq!(w.method, "DELETE");
+    assert_eq!(w.path, "/merges/m-42");
+    assert!(w.body.is_none());
+    assert!(
+        purser_desktop::register::forms::action_request(&tx(|_| {}), Action::Unmerge).is_none()
+    );
+}
+
+/// A6: a recommendation's decisions are whole on the category cell's second line, at the
+/// wide and at the compact row: the chip's words give way, the buttons do not.
+#[gpui::test]
+fn a_recommendations_decisions_fit_the_category_cell(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    let matched = app.read(|p| p.proposed_row()).expect("a proposed match");
+    let matched = app.read(|p| p.position_of(&matched)).unwrap();
+    // The chart shows by default now (#81); folded, the register has room for the row at both
+    // widths, which is what this checks.
+    if app.read(|p| p.chart_shown()) {
+        app.keys("g");
+    }
+    app.keys("home");
+    for _ in 0..matched {
+        app.keys("j");
+    }
+    for width in [2400.0, 900.0] {
+        app.cx
+            .simulate_resize(gpui::size(gpui::px(width), gpui::px(1400.0)));
+        app.cx.run_until_parked();
+        // The focused row back in view after the window changed.
+        app.keys("k j");
+        assert!(
+            app.drawn(format!("row-{matched}-not-this-one")),
+            "at {width}"
+        );
+        let bounds = |app: &mut App, s: String| {
+            let s: &'static str = Box::leak(s.into_boxed_str());
+            app.cx.debug_bounds(s).unwrap()
+        };
+        let cell = bounds(&mut app, format!("row-{matched}-category-cell"));
+        for button in ["match", "not-this-one"] {
+            let b = bounds(&mut app, format!("row-{matched}-{button}"));
+            assert!(
+                b.left() >= cell.left() && b.right() <= cell.right(),
+                "{button} inside the category cell at {width}: {b:?} in {cell:?}"
+            );
+        }
+    }
+}
+
+/// A11: Remove the split asks first, in the web's words; Esc and Keep split keep it, and only
+/// Remove split writes.
+#[gpui::test]
+fn removing_a_split_asks_first(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    split_income_and_expense(&mut app, 3);
+    let id = app
+        .read(|p| p.held())
+        .into_iter()
+        .find(|t| t.split_lines == 2)
+        .expect("the split row")
+        .id;
+    let ix = app.read(|p| p.position_of(&id)).unwrap();
+    // The split's category cell opens its lines.
+    let open_editor = |app: &mut App| {
+        app.click(format!("row-{ix}-split"));
+        assert!(app.read(|p| p.split_editor()).is_some(), "the split editor");
+    };
+    open_editor(&mut app);
+    app.click("split-remove");
+    assert!(app.drawn("split-remove-question"), "it asks first");
+    assert!(!app.drawn("split-remove"));
+    app.keys("escape");
+    assert!(!app.drawn("split-remove-question"), "Esc keeps the split");
+    assert!(
+        app.read(|p| p.split_editor()).is_some(),
+        "the editor stays open"
+    );
+    app.click("split-remove");
+    app.click("split-keep");
+    assert!(!app.drawn("split-remove-question"), "Keep split keeps it");
+    let held = |app: &mut App| {
+        app.read(|p| p.held())
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .split_lines
+    };
+    assert_eq!(held(&mut app), 2, "nothing written");
+    let unsplit = |app: &App| {
+        app.events("row_write")
+            .iter()
+            .filter(|w| w["method"] == "DELETE" && w["path"] == format!("/transactions/{id}/split"))
+            .count()
+    };
+    assert_eq!(unsplit(&app), 0, "no write before the answer");
+    app.click("split-remove");
+    app.click("split-remove-confirm");
+    assert_eq!(unsplit(&app), 1, "Remove split writes");
+}
+
+// ---- the kit's sheet, date field, menu and selection (issue #81) -------------------------------
+
+impl App<'_> {
+    fn register_focused(&mut self) -> bool {
+        let page = self.page();
+        self.cx
+            .update(|window, cx| page.read(cx).register_focused(window))
+    }
+
+    fn right_click(&mut self, selector: &'static str) {
+        self.cx.update(|window, cx| window.draw(cx).clear(cx));
+        let b = self
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("nothing drawn as {selector:?}"));
+        self.cx
+            .simulate_mouse_down(b.center(), gpui::MouseButton::Right, Modifiers::none());
+        self.cx
+            .simulate_mouse_up(b.center(), gpui::MouseButton::Right, Modifiers::none());
+        self.cx.run_until_parked();
+    }
+
+    /// Click row `ix` on its date (the row itself, not one of its buttons).
+    fn click_row(&mut self, ix: usize, modifiers: Modifiers) {
+        self.cx.update(|window, cx| window.draw(cx).clear(cx));
+        let more: &'static str = Box::leak(format!("row-{ix}-more").into_boxed_str());
+        let row = self.cx.debug_bounds(more).expect("the row is drawn");
+        let list = self.cx.debug_bounds("register").expect("the register");
+        let at = gpui::point(list.left() + gpui::px(40.0), row.center().y);
+        self.cx
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        self.cx.simulate_click(at, modifiers);
+        self.cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn add_transaction_opens_in_the_sheet_with_labelled_fields(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    app.keys("n");
+    assert!(app.drawn("add-form"), "n opens the sheet");
+    for field in [
+        "add-date-field",
+        "add-payee-field",
+        "add-category-field",
+        "add-amount-field",
+        "add-memo-field",
+        "add-direction",
+    ] {
+        assert!(app.drawn(field), "{field} is in the sheet");
+    }
+    assert!(
+        app.drawn("register"),
+        "the register stays in view behind it"
+    );
+    assert!(
+        app.drawn("add-save-off"),
+        "Save waits for a category and amount"
+    );
+    // The focus starts in the payee (the date has today's): typing goes there.
+    app.type_text("Fourth Coffee");
+    let page = app.page();
+    let typed = app
+        .cx
+        .update(|_, cx| page.read(cx).add_form(cx).map(|d| d.payee));
+    assert_eq!(typed.as_deref(), Some("Fourth Coffee"));
+    // Enter in a text field moves on (§17.4): what is typed next does not land in the payee.
+    app.keys("enter");
+    app.type_text("x");
+    let typed = app
+        .cx
+        .update(|_, cx| page.read(cx).add_form(cx).map(|d| d.payee));
+    assert_eq!(typed.as_deref(), Some("Fourth Coffee"));
+    // The direction is a segmented choice.
+    app.click("add-direction-in");
+    // An amount that is not one says so under its field.
+    app.fill("add-amount", "4.2.5");
+    assert!(app.drawn("add-amount-field-error"));
+    app.fill("add-amount", "4.25");
+    assert!(!app.drawn("add-amount-field-error"));
+    // Esc cancels; the focus goes back to the register.
+    app.keys("escape");
+    assert!(!app.drawn("add-form"));
+    assert!(app.register_focused(), "the focus is back on the register");
+}
+
+#[gpui::test]
+fn the_date_field_takes_typing_today_and_steps(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    app.keys("n");
+    let page = app.page();
+    let date_now = |app: &mut App| {
+        app.cx
+            .update(|_, cx| page.read(cx).add_form(cx).map(|d| d.date))
+    };
+    let today = date_now(&mut app);
+    assert!(
+        today.as_deref().is_some_and(|d| d.len() == 10),
+        "today's date to start"
+    );
+    app.fill("add-date", "12/24/26");
+    app.keys("tab");
+    let date = date_now(&mut app);
+    assert_eq!(date.as_deref(), Some("2026-12-24"));
+    // `+` and `-` step a day while the field holds a whole date; `t` is today.
+    app.click("add-date");
+    app.type_text("+");
+    let date = date_now(&mut app);
+    assert_eq!(date.as_deref(), Some("2026-12-25"));
+    app.type_text("-");
+    app.type_text("-");
+    let date = date_now(&mut app);
+    assert_eq!(date.as_deref(), Some("2026-12-23"));
+    app.type_text("t");
+    let date = date_now(&mut app);
+    assert_eq!(date, today);
+    // Words people write: a month name.
+    app.fill("add-date", "Mar 3 2026");
+    let date = date_now(&mut app);
+    assert_eq!(date.as_deref(), Some("2026-03-03"));
+}
+
+#[gpui::test]
+fn the_register_dates_are_one_any_date_control(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    // "Any date" opens its presets and two date fields (`kit::filters::DateRange`).
+    app.click("register-dates-button");
+    assert!(app.drawn("register-dates-panel"));
+    app.click("register-dates-preset-0");
+    let (start, end) = app.read(|p| (p.filters().start, p.filters().end));
+    assert!(
+        start.ends_with("-01"),
+        "This month starts on the 1st: {start:?}"
+    );
+    assert!(end > start, "{start:?} to {end:?}");
+    assert!(!app.drawn("register-dates-panel"), "choosing closes it");
+    // Clear goes back to any date.
+    app.click("register-dates-button");
+    app.click("register-dates-clear");
+    assert_eq!(app.read(|p| p.filters().start), "");
+    assert_eq!(app.read(|p| p.filters().end), "");
+}
+
+#[gpui::test]
+fn the_row_menu_opens_from_every_path_and_esc_returns_to_the_row(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    // History is in the menu only (finding A7).
+    assert!(!app.drawn("row-0-history"));
+    assert!(app.drawn("row-0-more"));
+    // The ⋯ button: under the row.
+    app.click("row-0-more");
+    assert!(matches!(
+        app.read(|p| p.menu_at()),
+        Some(purser_desktop::kit::menu::At::Below(_))
+    ));
+    let shown = app.read(|p| p.menu_shown_keys()).unwrap();
+    assert_eq!(
+        shown[0],
+        ("ask".into(), Some("a".into())),
+        "each item shows its key"
+    );
+    assert!(shown.iter().any(|(n, _)| n == "history"));
+    assert!(
+        shown
+            .iter()
+            .any(|(n, k)| n == "copy" && k.as_deref() == Some("Ctrl+C"))
+    );
+    // Esc closes a menu the pointer opened, and the register has the focus again.
+    app.keys("escape");
+    assert!(app.read(|p| p.menu_keys()).is_none());
+    assert!(app.register_focused());
+    // A right-click: the same items, at the pointer.
+    app.right_click("row-2-more");
+    let at = app.read(|p| p.menu_at());
+    assert!(
+        matches!(at, Some(purser_desktop::kit::menu::At::Pointer(_))),
+        "{at:?}"
+    );
+    assert_eq!(app.read(|p| p.focused_row().0), 2);
+    app.keys("escape");
+    // The Menu key and Shift+F10 open the focused row's menu.
+    app.keys("j");
+    app.keys("menu");
+    assert!(app.read(|p| p.menu_keys()).is_some(), "the Menu key");
+    app.keys("escape");
+    app.keys("shift-f10");
+    assert!(app.read(|p| p.menu_keys()).is_some(), "Shift+F10");
+    app.keys("escape");
+    assert!(app.register_focused());
+}
+
+#[gpui::test]
+fn a_menu_near_the_bottom_stays_inside_the_window(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    app.cx
+        .simulate_resize(gpui::size(gpui::px(1600.0), gpui::px(900.0)));
+    app.cx.run_until_parked();
+    // The lowest row whose ⋯ is wholly in view (a row cut by the register's edge is drawn too).
+    app.cx.update(|window, cx| window.draw(cx).clear(cx));
+    let list = app.cx.debug_bounds("register").expect("the register");
+    let last = (0..40)
+        .rev()
+        .find(|i| {
+            let sel: &'static str = Box::leak(format!("row-{i}-more").into_boxed_str());
+            app.cx
+                .debug_bounds(sel)
+                .is_some_and(|b| b.bottom() <= list.bottom() && b.top() >= list.top())
+        })
+        .expect("a row in view");
+    let sel: &'static str = Box::leak(format!("row-{last}-more").into_boxed_str());
+    app.click(sel);
+    app.cx.update(|window, cx| window.draw(cx).clear(cx));
+    let menu = app.cx.debug_bounds("row-menu").expect("the menu");
+    let window = app.cx.update(|window, _| window.viewport_size());
+    assert!(
+        menu.bottom() <= window.height && menu.top() >= gpui::px(0.0),
+        "{menu:?} inside {window:?}"
+    );
+    let last_item = app.read(|p| p.menu_keys()).unwrap().pop().unwrap();
+    let item: &'static str = Box::leak(format!("menu-{last_item}").into_boxed_str());
+    let b = app.cx.debug_bounds(item).expect("the last item");
+    assert!(b.bottom() <= window.height, "the last item can be reached");
+}
+
+#[gpui::test]
+fn shift_click_selects_a_range_ctrl_click_one_row_and_ctrl_c_copies(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    app.click_row(1, Modifiers::none());
+    app.click_row(4, Modifiers::shift());
+    let mut sel = app.read(|p| p.selection());
+    sel.sort_unstable();
+    assert_eq!(sel, vec![1, 2, 3, 4], "Shift selects the range");
+    app.click_row(2, Modifiers::control());
+    let mut sel = app.read(|p| p.selection());
+    sel.sort_unstable();
+    assert_eq!(sel, vec![1, 3, 4], "Ctrl takes one row out");
+    app.keys("ctrl-c");
+    let text = app
+        .cx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("the rows on the clipboard");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(lines.iter().all(|l| l.split('\t').count() == 4), "{text}");
+    assert_eq!(app.events("rows_copied").last().unwrap()["count"], 3);
+}
+
+/// A13: "Put the rest on Uncategorized" gives what is left to Uncategorized in one press.
+#[gpui::test]
+fn the_split_editor_puts_the_rest_on_uncategorized(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    app.click("row-3-more");
+    app.click("menu-split");
+    let editor = app.read(|p| p.split_editor()).expect("the split editor");
+    let total = app.cx.update(|_, cx| editor.read(cx).draft().total.clone());
+    let part = {
+        let units = purser_desktop::bills::form::to_units(&total).unwrap();
+        purser_desktop::bills::form::from_units(units / 4)
+    };
+    app.cx.update(|w, cx| {
+        editor.update(cx, |e, cx| {
+            e.set_line(
+                0,
+                purser_desktop::register::forms::SplitLine {
+                    category: "expenses.food.groceries".into(),
+                    amount: part.clone(),
+                    memo: String::new(),
+                },
+                w,
+                cx,
+            );
+            e.set_line(1, Default::default(), w, cx);
+        })
+    });
+    app.cx.run_until_parked();
+    assert!(app.drawn("split-put-rest"), "something is left to assign");
+    app.click("split-put-rest");
+    let draft = app.cx.update(|_, cx| editor.read(cx).draft().clone());
+    assert_eq!(draft.left(), Some(0), "{draft:?}");
+    assert!(
+        draft
+            .lines
+            .iter()
+            .any(|l| l.category.ends_with(".uncategorized")),
+        "{draft:?}"
+    );
+    assert!(!app.drawn("split-put-rest"));
+}
+
+/// "Upcoming and estimate details" opens in place under the chart, and Update evidence… opens
+/// its form in the side sheet; Esc closes it (#81).
+#[gpui::test]
+fn the_forecast_details_open_in_place_and_evidence_in_the_sheet(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    if !app.drawn("forecast-details-toggle") {
+        // The synthetic Balance read has no upcoming events with this seed: nothing to show.
+        return;
+    }
+    assert!(!app.drawn("forecast-events"));
+    app.click("forecast-details-toggle");
+    assert!(app.drawn("forecast-events"), "the list opens in place");
+    if app.drawn("slot-edit-0") {
+        app.click("slot-edit-0");
+        assert!(app.drawn("evidence-form"), "the evidence form in the sheet");
+        app.keys("escape");
+        assert!(!app.drawn("evidence-form"));
+    }
+    app.click("forecast-details-toggle");
+    assert!(!app.drawn("forecast-events"));
+}
+
+// ---- completing a payee (server #1591) ----------------------------------------------------------
+
+impl App<'_> {
+    /// Let the payee list's pause pass, and its answer arrive.
+    fn payees_answer(&mut self) {
+        self.cx
+            .executor()
+            .advance_clock(purser_desktop::kit::payee_field::PAUSE);
+        self.cx.run_until_parked();
+    }
+
+    /// Whether the list shows `n` payees and no more.
+    fn lists(&mut self, n: usize) -> bool {
+        (0..n).all(|ix| self.drawn(format!("payee-option-{ix}")))
+            && !self.drawn(format!("payee-option-{n}"))
+    }
+
+    fn add_draft(&mut self) -> purser_desktop::register::forms::AddDraft {
+        let page = self.page();
+        self.cx
+            .update(|_, cx| page.read(cx).add_form(cx).expect("the add form"))
+    }
+}
+
+#[gpui::test]
+fn typing_a_payee_lists_the_ledgers_and_the_keys_choose(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    app.keys("n");
+    app.type_text("c");
+    app.cx
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    app.type_text("o");
+    app.cx
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    app.cx.run_until_parked();
+    assert_eq!(app.requests("GET /payees"), 0, "typing has not paused yet");
+    app.payees_answer();
+    assert!(app.lists(5), "the payees with a word starting so");
+    let asked = app.read(|p| p.synthetic_requests());
+    let asked: Vec<_> = asked.iter().filter(|r| r.contains("/payees")).collect();
+    assert_eq!(asked, ["GET /payees?q=co&limit=8&account=syn-checking"]);
+
+    // Down twice, Up once: the first payee; Enter takes it and stays in the field.
+    app.keys("down down up enter");
+    assert_eq!(app.add_draft().payee, "Contoso Coffee");
+    assert!(app.lists(0), "the list closed");
+    app.payees_answer();
+    assert!(app.lists(0), "the name just taken is not asked about");
+    assert_eq!(app.requests("GET /payees"), 1);
+    app.keys("enter");
+    app.type_text("m");
+    assert_eq!(app.add_draft().payee, "Contoso Coffee", "Enter moved on");
+}
+
+#[gpui::test]
+fn a_payee_not_listed_is_kept_as_typed(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    app.keys("n");
+    app.type_text("Co");
+    app.payees_answer();
+    assert!(app.lists(5));
+    // Enter with nothing moved to keeps the text and moves on, as in any field.
+    app.keys("enter");
+    app.type_text("x");
+    assert_eq!(app.add_draft().payee, "Co");
+    assert!(app.lists(0), "leaving the field closes the list");
+
+    // Esc closes the list and keeps the text; the sheet stays. Down opens the list again.
+    app.fill("add-payee", "Lit");
+    app.payees_answer();
+    assert!(app.lists(1));
+    app.keys("down escape");
+    assert!(app.lists(0));
+    assert!(app.drawn("add-form"), "Esc closed only the list");
+    assert_eq!(app.add_draft().payee, "Lit");
+    app.keys("down");
+    app.payees_answer();
+    assert!(app.lists(1), "Down lists them again");
+    app.keys("escape escape");
+    assert!(!app.drawn("add-form"), "with no list, Esc closes the sheet");
+}
+
+#[gpui::test]
+fn an_answer_to_older_text_is_dropped(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    app.keys("n");
+    app.type_text("co");
+    app.payees_answer();
+    app.keys("down");
+    // Typing on: Enter no longer takes the payee moved to in the older list.
+    app.type_text("h");
+    app.keys("enter");
+    assert_eq!(app.add_draft().payee, "coh");
+    app.fill("add-payee", "coh");
+    app.payees_answer();
+    assert!(app.lists(1), "only the newer text's payee");
+    app.fill("add-payee", "");
+    app.payees_answer();
+    assert!(app.lists(0), "an empty field lists nothing");
+}
+
+#[gpui::test]
+fn a_chosen_payee_fills_the_category_until_the_person_chooses_one(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    app.keys("n");
+    app.type_text("cont");
+    app.payees_answer();
+    app.click("payee-option-0");
+    let draft = app.add_draft();
+    assert_eq!(draft.payee, "Contoso Coffee");
+    assert_eq!(draft.category, "expenses.food.dining", "filled");
+    // Another payee brings its own; a changed name takes the filled one away.
+    app.fill("add-payee", "north");
+    assert_eq!(app.add_draft().category, "");
+    app.payees_answer();
+    // Tab takes the payee moved to, then moves on.
+    app.keys("down tab");
+    let draft = app.add_draft();
+    assert_eq!(draft.payee, "Northwind Grocers");
+    assert_eq!(draft.category, "expenses.food.groceries");
+    // The person's own choice stays, whatever payee comes after.
+    let page = app.page();
+    app.cx
+        .update(|_, cx| page.update(cx, |p, cx| p.add_category_for_test("expenses.shopping", cx)));
+    app.cx.run_until_parked();
+    app.fill("add-payee", "cont");
+    app.payees_answer();
+    app.keys("down enter");
+    let draft = app.add_draft();
+    assert_eq!(draft.payee, "Contoso Coffee");
+    assert_eq!(draft.category, "expenses.shopping");
+}
+
+#[gpui::test]
+fn editing_a_row_completes_its_payee_and_leaves_its_category(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    let rows = app.read(|p| p.held());
+    // The entry waiting for the bank, then a posted row.
+    let manual = rows
+        .iter()
+        .position(|t| t.payee.as_deref() == Some("Fourth Coffee"))
+        .expect("the manual entry");
+    let posted = rows
+        .iter()
+        .position(|t| t.status == "posted" && t.split_lines == 0)
+        .expect("a posted row");
+    for ix in [manual, posted] {
+        app.click(format!("row-{ix}-more"));
+        let entry = app
+            .read(|p| p.menu_keys())
+            .expect("the menu")
+            .into_iter()
+            .find(|k| k.starts_with("edit") || k == "posted-edit")
+            .expect("an edit entry");
+        app.click(format!("menu-{entry}"));
+        assert!(app.lists(0), "the payee it opened with lists nothing");
+        app.fill("edit-payee", "lit");
+        app.payees_answer();
+        app.keys("down enter");
+        app.cx.update(|w, cx| w.draw(cx).clear(cx));
+        app.fill("edit-payee", "lit");
+        app.payees_answer();
+        assert!(app.lists(1), "the edit form's payee completes");
+        app.keys("escape escape");
+    }
+}
+
+// ---- the selection's total (server #1590) --------------------------------------------------------
+
+/// What the server would add up for these rows, as the app shows it.
+fn sum(rows: &[Tx]) -> String {
+    use purser_desktop::bills::form::{from_units, to_units};
+    let units = rows
+        .iter()
+        .map(|t| to_units(t.amount.as_deref().unwrap()).unwrap())
+        .sum();
+    purser_desktop::money::Amount::parse(&from_units(units))
+        .unwrap()
+        .display()
+}
+
+impl App<'_> {
+    fn selection_words(&mut self) -> String {
+        let page = self.page();
+        self.cx.update(|_, cx| page.read(cx).selection_words(cx))
+    }
+
+    fn settle(&mut self) {
+        self.cx
+            .executor()
+            .advance_clock(purser_desktop::pages::selection_total::SETTLE);
+        self.cx.run_until_parked();
+    }
+
+    fn rows_at(&mut self, ixs: &[usize]) -> Vec<Tx> {
+        let ixs = ixs.to_vec();
+        self.read(|p| {
+            let held = p.held();
+            ixs.iter()
+                .map(|&ix| {
+                    held.iter()
+                        .find(|t| p.position_of(&t.id) == Some(ix))
+                        .cloned()
+                        .expect("the row is held")
+                })
+                .collect()
+        })
+    }
+}
+
+#[gpui::test]
+fn the_status_line_totals_the_selected_rows(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    assert!(!app.drawn("selection-total"), "nothing is selected yet");
+    app.click_row(3, Modifiers::none());
+    assert!(!app.drawn("selection-total"), "one focused row is not one");
+    app.click_row(6, Modifiers::shift());
+    assert!(app.drawn("selection-total"));
+    assert_eq!(
+        app.selection_words(),
+        "4 selected · Adding up…",
+        "the count at once"
+    );
+    assert_eq!(app.requests("POST /transactions/selection/totals"), 0);
+    app.settle();
+    let total = sum(&app.rows_at(&[3, 4, 5, 6]));
+    assert_eq!(app.selection_words(), format!("4 selected · {total}"));
+    let asked = app.read(|p| p.synthetic_requests());
+    assert!(
+        asked.contains(&"POST /transactions/selection/totals?account=syn-checking".to_string())
+    );
+
+    // The keyboard: several rows in a moment are one request, for the last selection.
+    app.keys("j shift-j shift-j shift-j");
+    app.settle();
+    let ixs = app.read(|p| p.selection());
+    assert_eq!(ixs.len(), 4);
+    let total = sum(&app.rows_at(&ixs));
+    assert_eq!(app.selection_words(), format!("4 selected · {total}"));
+    assert_eq!(app.requests("POST /transactions/selection/totals"), 2);
+    app.keys("j");
+    assert!(!app.drawn("selection-total"), "the selection is gone");
+}
+
+#[gpui::test]
+fn a_live_change_asks_for_the_total_again(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    app.click_row(0, Modifiers::none());
+    app.click_row(2, Modifiers::control());
+    app.settle();
+    assert_eq!(app.requests("POST /transactions/selection/totals"), 1);
+    let id = app.rows_at(&[2]).remove(0).id;
+    let page = app.page();
+    let entity = vec![("transaction".to_string(), id)];
+    for _ in 0..3 {
+        app.cx.update(|window, cx| {
+            purser_desktop::pages::PageHandle::entities_changed(&page, &entity, None, window, cx)
+        });
+    }
+    app.cx.run_until_parked();
+    app.settle();
+    assert_eq!(
+        app.requests("POST /transactions/selection/totals"),
+        2,
+        "several changes in a moment ask once"
+    );
+    // Changes that keep coming do not put the request off.
+    for _ in 0..10 {
+        app.cx.update(|window, cx| {
+            purser_desktop::pages::PageHandle::entities_changed(&page, &entity, None, window, cx)
+        });
+        app.cx
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        app.cx.run_until_parked();
+    }
+    let asked = app.requests("POST /transactions/selection/totals");
+    assert!((5..=8).contains(&asked), "asked {asked} times in a second");
+}
+
+#[gpui::test]
+fn a_new_row_moves_no_selection(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    app.click_row(3, Modifiers::none());
+    app.click_row(5, Modifiers::control());
+    app.settle();
+    let chosen = app.read(|p| p.selection());
+    let ids = |app: &mut App, ixs: &[usize]| {
+        let rows = app.rows_at(ixs);
+        rows.into_iter().map(|t| t.id).collect::<Vec<_>>()
+    };
+    let before = ids(&mut app, &chosen);
+    let words = app.selection_words();
+    app.keys("n");
+    app.fill("add-payee", "Coho Winery");
+    app.fill("add-amount", "3.00");
+    app.update(|p, cx| p.add_category_for_test("expenses.food.dining", cx));
+    app.keys("ctrl-enter");
+    assert!(!app.drawn("add-form"), "saved");
+    app.settle();
+    let now = app.read(|p| p.selection());
+    assert_eq!(now, chosen.iter().map(|ix| ix + 1).collect::<Vec<_>>());
+    assert_eq!(ids(&mut app, &now), before, "the same transactions");
+    assert_eq!(app.selection_words(), words);
+}
+
+#[gpui::test]
+fn rows_not_added_are_counted_and_explained(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    let posted = app.rows_at(&[5]).remove(0);
+    app.click_row(5, Modifiers::none());
+    app.click_row(6, Modifiers::shift());
+    // Voided elsewhere meanwhile: selected, and not added.
+    app.read(|p| {
+        p.synthetic_write(
+            "POST",
+            &format!("/transactions/{}/void", posted.id),
+            serde_json::json!({"note": "entered twice"}),
+        )
+    });
+    app.settle();
+    let left = sum(&app.rows_at(&[6]));
+    assert_eq!(
+        app.selection_words(),
+        format!("2 selected · {left} · 1 not added")
+    );
+    // The reason: a tab stop, with its card while it has the focus.
+    assert!(app.drawn("selection-not-added"));
+    for _ in 0..80 {
+        if app.drawn("selection-not-added-hint") {
+            return;
+        }
+        app.keys("tab");
+    }
+    panic!("Tab never reached the reason");
+}
+
+#[gpui::test]
+fn select_all_totals_every_row_the_filters_match(cx: &mut TestAppContext) {
+    let mut app = open(cx, 900);
+    let rows = app.read(|p| p.total()).unwrap();
+    app.click_row(3, Modifiers::none());
+    app.keys("ctrl-a");
+    app.settle();
+    let shown = purser_desktop::register::window::thousands(rows);
+    let words = app.selection_words();
+    assert!(
+        words.starts_with(&format!("All {shown} selected · ")),
+        "{words}"
+    );
+    let asked = app.read(|p| p.synthetic_requests());
+    assert_eq!(
+        asked.last().unwrap(),
+        "POST /transactions/selection/totals?account=syn-checking&status=pending&status=posted\
+         &status=unmatched",
+        "the list's own filters, no page and no ids"
+    );
+    // A row taken out; its count and total follow.
+    app.click_row(5, Modifiers::control());
+    app.settle();
+    let fewer = purser_desktop::register::window::thousands(rows - 1);
+    let after = app.selection_words();
+    assert!(
+        after.starts_with(&format!("{fewer} selected · ")),
+        "{after}"
+    );
+    let all = |w: &str| w.split(" · ").nth(1).unwrap().to_string();
+    assert_ne!(all(&words), all(&after));
+    // The pointer: the button takes them all again, then clears.
+    app.click("select-all");
+    assert!(app.selection_words().starts_with("All "));
+    app.click("select-all");
+    assert!(!app.drawn("selection-total"));
+}
+
+// ---- sorting by a column (server #1589) ----------------------------------------------------------
+
+impl App<'_> {
+    fn sort(&mut self, column: &str) {
+        self.click(format!("register-sort-{column}"));
+        self.cx.update(|window, cx| window.draw(cx).clear(cx));
+        self.cx.run_until_parked();
+    }
+
+    /// The first `n` rows, as the register holds them.
+    fn top(&mut self, n: usize) -> Vec<Tx> {
+        let ixs: Vec<usize> = (0..n).collect();
+        self.rows_at(&ixs)
+    }
+
+    fn last_read(&mut self) -> String {
+        self.read(|p| p.synthetic_requests())
+            .into_iter()
+            .rev()
+            .find(|r| r.starts_with("GET /transactions?") && r.contains("&offset="))
+            .expect("a page of the register was read")
+    }
+}
+
+fn units(t: &Tx) -> i128 {
+    purser_desktop::bills::form::to_units(t.amount.as_deref().unwrap()).unwrap()
+}
+
+#[gpui::test]
+fn a_header_sorts_the_register_and_a_second_press_reverses_it(cx: &mut TestAppContext) {
+    let mut app = open(cx, 900);
+    let usual = app.top(5);
+    let total = app.read(|p| p.total());
+    app.keys("end");
+    app.sort("amount");
+    assert!(app.last_read().contains("sort=amount&direction=desc"));
+    let rows = app.top(200);
+    assert!(rows.is_sorted_by(|a, b| units(a) >= units(b)));
+    assert_eq!(app.read(|p| p.focused_row().0), 0, "from the top");
+    assert_eq!(app.read(|p| p.total()), total);
+    assert!(
+        app.read(|p| p.pages_held()) <= 3,
+        "never every row, only the pages in view"
+    );
+    app.sort("amount");
+    assert!(app.last_read().contains("sort=amount&direction=asc"));
+    assert!(app.top(200).is_sorted_by(|a, b| units(a) <= units(b)));
+    let first = |app: &mut App, column: &str| {
+        app.sort(column);
+        app.last_read()
+    };
+    assert!(first(&mut app, "payee").contains("sort=payee&direction=asc"));
+    assert!(first(&mut app, "category").contains("sort=category&direction=asc"));
+    assert!(first(&mut app, "cleared").contains("sort=cleared&direction=asc"));
+    assert_eq!(
+        app.top(1)[0].clearing_status.as_deref(),
+        Some("not_cleared")
+    );
+    // Date: the usual order, read as it always was; pressed again, the oldest first.
+    assert!(!first(&mut app, "date").contains("sort="));
+    assert_eq!(app.top(5), usual);
+    assert!(first(&mut app, "date").contains("sort=date&direction=asc"));
+    let end = total.unwrap() - 1;
+    let oldest = app.top(1).remove(0);
+    app.sort("date");
+    app.keys("end");
+    app.cx.update(|w, cx| w.draw(cx).clear(cx));
+    app.cx.run_until_parked();
+    assert_eq!(app.rows_at(&[end]), [oldest]);
+}
+
+#[gpui::test]
+fn the_last_page_of_a_sorted_register_is_read_by_its_offset(cx: &mut TestAppContext) {
+    let mut app = open(cx, 50_000);
+    app.sort("payee");
+    app.keys("end");
+    app.cx.update(|w, cx| w.draw(cx).clear(cx));
+    app.cx.run_until_parked();
+    let (ix, row) = app.read(|p| p.focused_row());
+    assert_eq!(ix, 50_000);
+    let last = row
+        .expect("the last page was read")
+        .payee
+        .unwrap_or_default();
+    let first = app.rows_at(&[49_900]).remove(0).payee.unwrap_or_default();
+    assert!(last.to_lowercase() >= first.to_lowercase());
+    assert!(app.read(|p| p.pages_held()) <= 6);
+}
+
+#[gpui::test]
+fn the_balance_is_empty_under_any_order_but_date(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    app.cx
+        .simulate_resize(gpui::size(gpui::px(1800.0), gpui::px(1400.0)));
+    app.cx.run_until_parked();
+    let balance = |app: &mut App| {
+        assert!(app.drawn("register-head-balance"), "the column stays");
+        // Past the rows not posted yet, which have none in any order.
+        app.read(|p| p.shown_balance(20))
+    };
+    assert!(balance(&mut app).is_some());
+    app.sort("date");
+    assert!(balance(&mut app).is_some(), "the oldest first is by date");
+    app.sort("payee");
+    assert_eq!(balance(&mut app), None);
+    app.sort("date");
+    assert!(balance(&mut app).is_some());
+}
+
+#[gpui::test]
+fn a_selection_and_its_total_survive_another_order(cx: &mut TestAppContext) {
+    let mut app = open(cx, 900);
+    app.click_row(3, Modifiers::none());
+    app.click_row(6, Modifiers::shift());
+    app.settle();
+    let words = app.selection_words();
+    assert!(words.starts_with("4 selected · "), "{words}");
+    let mut ids: Vec<String> = app
+        .rows_at(&[3, 4, 5, 6])
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    let copied = |app: &mut App| {
+        let text = app.read(|p| p.rows_text());
+        let mut lines: Vec<String> = text.lines().map(String::from).collect();
+        lines.sort();
+        lines
+    };
+    let before = copied(&mut app);
+    assert_eq!(before.len(), 4);
+    let asked = app.requests("POST /transactions/selection/totals");
+    app.sort("amount");
+    app.settle();
+    assert_eq!(app.selection_words(), words);
+    assert_eq!(
+        app.requests("POST /transactions/selection/totals"),
+        asked,
+        "the same rows: nothing to add up again"
+    );
+    // Rows the new order has not read yet are still copied, and still asked about.
+    assert_eq!(copied(&mut app), before);
+    app.sort("date");
+    let now = app.read(|p| p.selection());
+    let mut held: Vec<String> = app.rows_at(&now).into_iter().map(|t| t.id).collect();
+    held.sort();
+    ids.sort();
+    assert_eq!(held, ids);
+    // Select All stays as well.
+    app.keys("ctrl-a");
+    app.settle();
+    let all = app.selection_words();
+    app.sort("payee");
+    app.settle();
+    assert_eq!(app.selection_words(), all);
+}
+
+#[gpui::test]
+fn a_filter_keeps_the_order_and_a_transaction_opened_returns_to_date(cx: &mut TestAppContext) {
+    let mut app = open(cx, 900);
+    app.sort("payee");
+    let far = {
+        app.keys("end");
+        app.cx.update(|w, cx| w.draw(cx).clear(cx));
+        app.cx.run_until_parked();
+        app.read(|p| p.focused_row()).1.expect("the last row").id
+    };
+    app.update(|p, cx| p.choose_view(View::NotCleared, Shown::All, cx));
+    assert!(app.last_read().contains("status=unmatched"));
+    assert!(app.last_read().contains("sort=payee&direction=asc"));
+    app.update(|p, cx| p.choose_view(View::All, Shown::All, cx));
+    // Where a transaction is can be worked out in date order only.
+    let page = app.page();
+    app.cx
+        .update(|w, cx| page.update(cx, |p, cx| p.open_transaction(&far, w, cx)));
+    for _ in 0..4 {
+        app.cx.run_until_parked();
+        app.cx.update(|w, cx| w.draw(cx).clear(cx));
+    }
+    assert_eq!(app.read(|p| p.focused_row()).1.map(|t| t.id), Some(far));
+    assert!(!app.last_read().contains("sort="));
+}
+
+#[gpui::test]
+fn back_returns_to_the_sorted_register_and_opening_it_again_does_not(cx: &mut TestAppContext) {
+    let mut app = open(cx, 900);
+    let usual = app.top(20);
+    app.sort("amount");
+    app.keys("j j j");
+    let row = app.read(|p| p.focused_row()).1.expect("a row").id;
+    app.go(purser_desktop::nav::Route::Overview);
+    app.keys("alt-left");
+    app.cx.update(|w, cx| w.draw(cx).clear(cx));
+    app.cx.run_until_parked();
+    assert_eq!(app.read(|p| p.focused_row()).1.map(|t| t.id), Some(row));
+    assert!(!app.read(|p| p.filters()).order.is_usual());
+    // The order is this visit's: another way in opens the register as it always opens.
+    app.go(purser_desktop::nav::Route::Overview);
+    app.go(purser_desktop::nav::Route::Budgets);
+    app.go(account("syn-checking", "Everyday Checking"));
+    assert!(app.read(|p| p.filters()).order.is_usual());
+    assert_eq!(app.top(20), usual, "as it always opens");
+}
+
+#[gpui::test]
+fn a_server_that_cannot_sort_gets_plain_headers(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    assert!(app.drawn("register-sort-payee"));
+    app.read(|p| p.synthetic_sorts(false));
+    app.update(|p, cx| p.choose_view(View::NotCleared, Shown::All, cx));
+    app.update(|p, cx| p.choose_view(View::All, Shown::All, cx));
+    assert!(app.read(|p| p.total()).is_some());
+    for column in ["date", "payee", "category", "amount", "cleared"] {
+        assert!(!app.drawn(format!("register-sort-{column}")), "{column}");
+    }
+}
+
+#[gpui::test]
+fn a_header_is_a_tab_stop_that_space_presses(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    for _ in 0..80 {
+        app.keys("tab");
+        app.press("space");
+        if !app.read(|p| p.filters()).order.is_usual() {
+            return;
+        }
+        app.keys("escape");
+    }
+    panic!("Tab never reached a header");
 }

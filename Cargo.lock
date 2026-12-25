@@ -5436,7 +5436,7 @@ dependencies = [
 
 [[package]]
 name = "purser-desktop"
-version = "2026.12.6"
+version = "2026.12.8"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -5445,13 +5445,16 @@ dependencies = [
  "chrono",
  "env_logger",
  "futures",
+ "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-platform",
+ "jiff 1.1.1",
  "log",
  "oo7",
  "purser-release",
+ "qrcode",
  "rand 0.9.5",
  "rcgen",
  "reqwest",
@@ -5470,7 +5473,7 @@ dependencies = [
 
 [[package]]
 name = "purser-release"
-version = "2026.12.6"
+version = "2026.12.8"
 
 [[package]]
 name = "pxfm"
@@ -5486,6 +5489,12 @@ checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
 dependencies = [
  "bytemuck",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quick-error"

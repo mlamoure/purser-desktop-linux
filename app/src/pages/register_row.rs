@@ -5,15 +5,20 @@
 
 use crate::agent::store;
 use crate::appearance::{Appearance, hsla, tokens};
+use crate::kit::sort_head::{Direction, sort_head};
 use crate::live::glow::{Glow, Previous};
-use crate::pages::bills::widgets::{badge, note, was};
+use crate::pages::bills::widgets::{badge, note, tag, was};
 use crate::pages::columns;
+use crate::register::order::{Order, SortBy};
 use crate::register::rows::{RowView, ScheduleMark, Tag};
 use crate::register::views::{SEARCH_EXAMPLES, SEARCH_HELP_LEAD};
 use crate::shell::agent_panel;
-use crate::ui;
-use gpui::{AnyElement, App, Div, Hsla, Pixels, Role, SharedString, Stateful, div, prelude::*, px};
-use gpui_component::Sizable as _;
+use crate::ui::{self, PressExt as _};
+use gpui::{
+    AnyElement, App, Div, Hsla, Pixels, Role, SharedString, Stateful, Window, div, prelude::*, px,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{IconName, Sizable as _};
 
 /// A register row's height: two lines (the name, then its second line, tags or decisions).
 pub const ROW_HEIGHT: f32 = 48.0;
@@ -42,6 +47,36 @@ pub fn probe_el(p: Probe, cell: &'static str, text: Option<SharedString>) -> Opt
     p.map(|(list, ix)| columns::probe(list, ix, cell, text).into_any_element())
 }
 
+/// A list's header for `column`: a press sorts by it ([`sort_head`]), `{list}-sort-{column}` its
+/// pointer path. Plain words where the server cannot sort.
+pub fn column_head<T: 'static>(
+    list: &str,
+    column: SortBy,
+    order: Order,
+    sorts: bool,
+    cx: &gpui::Context<T>,
+    press: fn(&mut T, SortBy, &mut gpui::Context<T>),
+) -> AnyElement {
+    let title = match column {
+        SortBy::Cleared => "✓",
+        c => c.label(),
+    };
+    if !sorts {
+        return title.into_any_element();
+    }
+    let sorted = (order.by == column).then_some(if order.ascending {
+        Direction::Ascending
+    } else {
+        Direction::Descending
+    });
+    let id = format!("{list}-sort-{}", column.key());
+    let head = sort_head(id.clone(), title, column.label(), sorted)
+        .text_color(hsla(tokens(cx).text_secondary))
+        .on_press(ui::pressed(cx, move |this, _, cx| press(this, column, cx)));
+    // In a row of its own: the button is as wide as its words, at the cells' edge.
+    div().flex().child(tag(id, head)).into_any_element()
+}
+
 /// A tag in the row's quiet colour (a warning in the warning colour).
 pub fn tag_badge(t: &Tag, cx: &App) -> Div {
     let tk = tokens(cx);
@@ -54,6 +89,54 @@ pub fn tag_badge(t: &Tag, cx: &App) -> Div {
         },
         cx,
     )
+}
+
+/// What a fixed label or a tag explains, as the web's `Explainer`: its name, why, and what to do.
+pub fn tag_hint(t: &Tag) -> String {
+    let mut hint = format!("{}: {}", t.name, t.why);
+    if let Some(a) = &t.action {
+        hint.push(' ');
+        hint.push_str(a);
+    }
+    hint
+}
+
+/// A fixed category label ("Value change", "Starting balance") or a row tag ("Needs review")
+/// that explains itself in the web's words (finding A12): on hover, and under it while it holds
+/// the keyboard focus (`focus`, its own tab stop, as the schedule icon's, L71). `inner` is what
+/// it draws (the label's words, the tag's badge).
+pub fn explained(
+    selector: String,
+    t: &Tag,
+    inner: impl IntoElement,
+    focus: Option<&gpui::FocusHandle>,
+    window: &gpui::Window,
+    cx: &App,
+) -> AnyElement {
+    let hint = tag_hint(t);
+    match focus {
+        Some(f) => ui::hinted(selector, f, hint, window, cx)
+            .role(gpui::Role::Label)
+            .aria_label(t.label.clone())
+            .min_w_0()
+            .child(inner)
+            .into_any_element(),
+        None => {
+            let tip = SharedString::from(hint.clone());
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .role(gpui::Role::Label)
+                .aria_label(t.label.clone())
+                .aria_description(hint)
+                .min_w_0()
+                .tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                })
+                .child(inner)
+                .into_any_element()
+        }
+    }
 }
 
 /// The row's frame: an option of its list box, one height, its place in the list.
@@ -104,10 +187,12 @@ pub fn tint(glow: Option<(&Glow, f32)>, cx: &App) -> Option<Hsla> {
 }
 
 /// The date on one line in a column as wide as the widest date in the UI font (`width`, from
-/// [`columns::RowWidths`]), and its old value struck through while it glows.
+/// [`columns::RowWidths`]), and its old value struck through while it glows. A date in the
+/// current year drops its year ("Dec 24"; finding T5, §17.4 "Values"); an older one keeps it.
 pub fn date_cell(date: &str, previous: &Previous, width: Pixels, probe: Probe, cx: &App) -> Div {
     let t = tokens(cx);
-    let words = SharedString::from(crate::bills::dates::format_date(Some(date)));
+    let this_year = crate::kit::values::ymd(&crate::bills::dates::today()).map_or(0, |(y, _, _)| y);
+    let words = SharedString::from(crate::kit::values::date_in_year(date, this_year));
     div()
         .w(width)
         .flex_shrink_0()
@@ -135,7 +220,7 @@ pub fn date_cell(date: &str, previous: &Previous, width: Pixels, probe: Probe, c
 
 /// The schedule icon's explainer (purser#1485): what the schedule is and how often, what the
 /// row is to it (or that the person edited the occurrence), and what a press does. The icon's
-/// tooltip, and its card while the row holds the keyboard focus.
+/// tooltip, and its card while the icon holds the keyboard focus (S8).
 pub fn schedule_explainer(s: &ScheduleMark, cx: &App) -> Div {
     let t = tokens(cx);
     div()
@@ -158,13 +243,31 @@ pub fn schedule_explainer(s: &ScheduleMark, cx: &App) -> Div {
         )
 }
 
+/// The schedule icons' tab stops, one per row that shows one, kept across frames (S8): the
+/// icon's explainer shows while the icon itself holds the focus, not while its row is selected.
+#[derive(Default)]
+pub struct IconFocus(std::cell::RefCell<std::collections::HashMap<String, gpui::FocusHandle>>);
+
+impl IconFocus {
+    /// The tab stop of the icon keyed `key` (a row's id).
+    pub fn handle(&self, key: &str, cx: &mut App) -> gpui::FocusHandle {
+        self.0
+            .borrow_mut()
+            .entry(key.to_string())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+}
+
 /// The calendar icon before a scheduled row's payee (purser#1485): its explainer under the
-/// pointer, and, with `focus_card`, under the icon while the row holds the keyboard focus; a
-/// click opens the schedule on Bills & income (the row's menu has "Open schedule" too).
+/// pointer, and under the icon while the icon holds the keyboard focus (`focus`, a tab stop; S8);
+/// a click, Enter or Space opens the schedule on Bills & income (the row's menu has "Open
+/// schedule" too).
 pub fn schedule_icon(
     selector: String,
     s: &ScheduleMark,
-    focus_card: bool,
+    focus: Option<&gpui::FocusHandle>,
+    window: &gpui::Window,
     cx: &App,
 ) -> Stateful<Div> {
     let t = tokens(cx);
@@ -187,6 +290,15 @@ pub fn schedule_icon(
                 .build(w, cx)
         })
         .child(gpui_component::Icon::new(gpui_kit_assets::IconName::CalendarClock).small());
+    let focused = focus.is_some_and(|f| f.is_focused(window));
+    let icon = match focus {
+        Some(f) => icon
+            .track_focus(f)
+            .rounded_sm()
+            .border_1()
+            .border_color(ui::focus_border(focused, cx)),
+        None => icon,
+    };
     let icon = ui::on_press(icon, move |window, cx| {
         crate::shell::navigate(
             crate::nav::Route::EditSchedule { id: id.clone() },
@@ -194,7 +306,7 @@ pub fn schedule_icon(
             cx,
         )
     });
-    if !focus_card {
+    if !focused {
         return icon;
     }
     let s = s.clone();
@@ -221,9 +333,102 @@ pub fn schedule_icon(
     )
 }
 
+/// The agent's pin on a row, a holding or an Overview line: the pin icon in the agent's colour,
+/// named for a screen reader and in its tooltip; a press opens the pinned request (O4).
+pub fn pin_icon(id: String, about: &str, thread: String, cx: &App) -> Button {
+    let id = SharedString::from(id);
+    let selector = id.to_string();
+    let words = format!("Open agent request about {about}");
+    ui::on_press(
+        Button::new(gpui::ElementId::Name(id.clone()))
+            .icon(
+                gpui_component::Icon::new(gpui_kit_assets::IconName::Pin)
+                    .xsmall()
+                    .text_color(hsla(tokens(cx).agent)),
+            )
+            .ghost()
+            .xsmall()
+            .debug_selector(move || selector.clone())
+            .accessibility_id(id)
+            .accessibility_label(words.clone())
+            .tooltip(words),
+        move |window, cx| agent_panel::show_thread(Some(thread.clone()), false, window, cx),
+    )
+}
+
+/// Whether a row's two decisions are drawn as glyphs: a cell of `width` pixels does not hold both
+/// in words.
+pub fn decisions_as_glyphs(
+    decisions: &[crate::register::rows::Decision],
+    width: f32,
+    window: &Window,
+    cx: &App,
+) -> bool {
+    use crate::kit::table::text_width;
+    let words: f32 = decisions
+        .iter()
+        .map(|d| text_width(d.label(), gpui::rems(0.75), gpui::rems(0.), window, cx))
+        .map(|w| f32::from(w.to_pixels(window.rem_size())))
+        .sum();
+    decisions.len() == 2 && words > width
+}
+
+/// A row's decisions beside its recommendation ("Match", "Not this one") in the Category cell:
+/// the recommendation's words give way first (an ellipsis; its preview and spoken name keep them
+/// all). In a cell too narrow for both in words ([`decisions_as_glyphs`]) they are a check mark
+/// and a cross, named in their tooltip and to a screen reader, so both always show whole (A6).
+pub fn decision_button(id: String, dec: crate::register::rows::Decision, glyph: bool) -> Button {
+    use crate::kit::controls::{Kind, button, styled};
+    let kind = if dec.primary() {
+        Kind::Main
+    } else {
+        Kind::Standard
+    };
+    if glyph {
+        let selector = id.clone();
+        let icon = if dec.primary() {
+            IconName::Check
+        } else {
+            IconName::Close
+        };
+        let tip = match dec.hint() {
+            Some(h) => format!("{}: {h}", dec.label()),
+            None => dec.label().to_string(),
+        };
+        return styled(
+            Button::new(SharedString::from(id.clone()))
+                .accessibility_id(id)
+                .accessibility_label(dec.label())
+                .debug_selector(move || selector.clone())
+                .icon(icon),
+            kind,
+        )
+        .with_size(gpui_component::Size::XSmall)
+        .tooltip(tip);
+    }
+    let b = button(id, dec.label(), kind)
+        .with_size(gpui_component::Size::XSmall)
+        .min_w_0()
+        .flex_shrink(1.0);
+    match dec.hint() {
+        Some(h) => b.tooltip(h),
+        None => b,
+    }
+}
+
+/// How much sooner a recommendation's words give way than the decisions after them.
+pub const CHIP_SHRINK: f32 = 1000.0;
+
+/// The category column's width in the register and on Transactions, wide and compact: it clips
+/// its words, so it keeps fixed pixels (L52); wide holds "Recommended match" and its decisions.
+pub fn category_width(compact: bool) -> f32 {
+    if compact { 170.0 } else { 260.0 }
+}
+
 /// The payee (a transfer by its other account), the schedule's icon, the agent's pin and name,
-/// then the second line and the tags. `focus_card`: the row holds the keyboard focus and shows
-/// no other card, so the schedule icon's explainer shows under it.
+/// then the second line and the tags. `icon_focus`: the schedule icon's tab stop, whose
+/// explainer shows under it while it holds the focus (S8); `tag_focus`: the tags' tab stops, in
+/// order (none: their explanations show on hover only).
 #[allow(clippy::too_many_arguments)]
 pub fn payee_cell(
     ix: usize,
@@ -233,7 +438,9 @@ pub fn payee_cell(
     by_agent: bool,
     agent: &SharedString,
     probe: Probe,
-    focus_card: bool,
+    icon_focus: Option<&gpui::FocusHandle>,
+    tag_focus: &[gpui::FocusHandle],
+    window: &gpui::Window,
     cx: &App,
 ) -> Div {
     let t = tokens(cx);
@@ -249,8 +456,15 @@ pub fn payee_cell(
     if let Some(s) = &v.second_line {
         tags_line = tags_line.child(div().truncate().child(s.clone()));
     }
-    for tg in &v.tags {
-        tags_line = tags_line.child(tag_badge(tg, cx));
+    for (i, tg) in v.tags.iter().enumerate() {
+        tags_line = tags_line.child(explained(
+            format!("row-{ix}-tag-{i}"),
+            tg,
+            tag_badge(tg, cx),
+            tag_focus.get(i),
+            window,
+            cx,
+        ));
     }
     div()
         .flex_1()
@@ -269,19 +483,13 @@ pub fn payee_cell(
                     d.child(schedule_icon(
                         format!("row-{ix}-schedule"),
                         s,
-                        focus_card,
+                        icon_focus,
+                        window,
                         cx,
                     ))
                 })
                 .when_some(pin, |d, thread| {
-                    let payee = v.name.clone();
-                    d.child(
-                        ui::button(SharedString::from(format!("pin-{ix}")), "Pinned")
-                            .accessibility_label(format!("Open agent request about {payee}"))
-                            .on_click(move |_, window, cx| {
-                                agent_panel::show_thread(Some(thread.clone()), false, window, cx)
-                            }),
-                    )
+                    d.child(pin_icon(format!("pin-{ix}"), &v.name, thread, cx))
                 })
                 .children(was(previous.payee.as_deref(), cx))
                 .child(
@@ -361,7 +569,7 @@ pub fn search_help(cx: &App) -> AnyElement {
                 .child(
                     div()
                         .w(px(150.0))
-                        .font_family("monospace")
+                        .font_family(crate::fonts::monospace())
                         .text_color(hsla(t.text))
                         .child(*example),
                 )
