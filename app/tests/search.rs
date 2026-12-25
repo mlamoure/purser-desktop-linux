@@ -400,3 +400,345 @@ fn enter_right_after_end_opens_the_last_result_once_read(cx: &mut TestAppContext
     let opened = app.events("item_opened");
     assert_eq!(opened.last().unwrap()["page"], "search");
 }
+
+fn open_transactions<'a>(cx: &'a mut TestAppContext, query: &str) -> App<'a> {
+    let app = open(cx, 400);
+    let query = query.to_string();
+    app.cx
+        .update(|w, cx| shell::navigate(Route::Transactions { query }, w, cx));
+    app.cx.run_until_parked();
+    app.cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.cx.run_until_parked();
+    app
+}
+
+#[gpui::test]
+fn transaction_posting_filters_show_while_applied_and_clear_from_their_chip(
+    cx: &mut TestAppContext,
+) {
+    // No full page of include and exclude rows (finding T3): the posting-account filter shows
+    // while a link applied it, as the web's popover, and its chip removes it.
+    let mut app = open_transactions(cx, "status=pending");
+    assert!(!app.drawn("transactions-accounts-button"));
+    assert!(
+        app.drawn("transactions-dates-button"),
+        "one Any date control"
+    );
+    let mut app2 = app;
+    app2.cx.update(|w, cx| {
+        shell::navigate(
+            Route::Transactions {
+                query: "status=pending&exclude_account_types=loan".into(),
+            },
+            w,
+            cx,
+        )
+    });
+    app2.cx.run_until_parked();
+    assert!(app2.drawn("transactions-accounts-button"));
+    app2.click("transactions-accounts-chip-0");
+    let Route::Transactions { query } = app2.route() else {
+        panic!("transactions route")
+    };
+    let scope = purser_desktop::search::Filters::parse(&query);
+    assert!(!scope.has("exclude_account_types", "loan"), "{query}");
+    assert_eq!(scope.get("status"), "pending");
+}
+
+#[gpui::test]
+fn a_multi_selection_opens_only_the_rows_chosen_in_order(cx: &mut TestAppContext) {
+    let mut app = open(cx, 400);
+    app.search_for("coffee");
+    let expected = app.read(|p, _, _| [1, 0].map(|i| p.result(i).unwrap().id));
+    // Space puts the focused row in the selection; the bar appears with it.
+    assert!(!app.drawn("selection-bar"));
+    app.keys("enter j space k space");
+    let (n, f) = app.read(|p, w, cx| (p.selection_len(), p.results_focused(w, cx)));
+    assert_eq!((n, f), (2, true));
+    assert!(app.drawn("selection-bar"));
+    app.click("inspect-0");
+    let Route::Selection { ids, .. } = app.route() else {
+        panic!("selected rows")
+    };
+    assert_eq!(ids, expected);
+}
+
+#[gpui::test]
+fn transactions_rows_act_with_the_registers_menu_and_sheets(cx: &mut TestAppContext) {
+    // Finding T1: the register's row menu, its sheets and its questions, on Transactions,
+    // without leaving the page.
+    let mut app = open_transactions(cx, "q=coffee");
+    app.click("search-result-1");
+    let Route::Transactions { query } = app.route() else {
+        panic!("a click selects the row")
+    };
+    assert!(query.contains("offset=1"));
+    // Enter opens the row's menu: History, Change category…, the row's actions.
+    app.keys("enter");
+    assert!(app.drawn("row-menu"), "the register's menu");
+    assert!(app.drawn("menu-history"));
+    assert!(app.drawn("menu-category"));
+    assert!(
+        !app.drawn("open-register"),
+        "nothing opens the register to act"
+    );
+    app.click("menu-history");
+    assert!(app.drawn("row-sheet"), "History in the side sheet");
+    assert!(
+        matches!(app.route(), Route::Transactions { .. }),
+        "still here"
+    );
+    // Esc closes the sheet and leaves the list.
+    app.keys("escape");
+    assert!(!app.drawn("row-sheet"));
+    // The ⋯ button opens the same menu.
+    app.click("result-1-more");
+    assert!(app.drawn("menu-history"));
+    app.keys("escape");
+    // The account's name opens its register at the row.
+    app.click("result-1-account");
+    assert!(matches!(app.route(), Route::Account { .. }));
+}
+
+/// Match the first planned transfer on Transactions: its answer offers a bank text.
+fn match_on_transactions(app: &mut App) {
+    app.keys("home enter");
+    app.click("menu-paid");
+    app.click("sheet-save");
+    assert!(app.drawn("bank-text-offer"));
+}
+
+/// Add and No thanks on Transactions give the keyboard back to the list (purser#1622).
+#[gpui::test]
+fn a_bank_text_offer_on_transactions_gives_the_focus_back(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    let go = |app: &mut App, route: Route| {
+        app.cx.update(|w, cx| shell::navigate(route, w, cx));
+        app.cx.run_until_parked();
+    };
+    let checking = Route::Account {
+        id: "syn-checking".into(),
+        name: "Everyday Checking".into(),
+    };
+    go(&mut app, checking);
+    let page = app.account();
+    app.cx.update(|_, cx| {
+        let add = |mut body: serde_json::Value| {
+            body["account"] = "assets.checking".into();
+            page.read(cx).synthetic_write("POST", "/transactions", body);
+        };
+        for amount in ["-55.00", "-56.00"] {
+            add(
+                serde_json::json!({"category": "[assets.savings]", "amount": amount,
+                "payee": "Cedar Pot", "status": "expected"}),
+            );
+            add(
+                serde_json::json!({"amount": amount, "payee": "Online transfer",
+                "status": "posted"}),
+            );
+        }
+    });
+    let query = "q=Cedar Pot".to_string();
+    go(&mut app, Route::Transactions { query });
+    for button in ["bank-text-offer-close", "bank-text-offer-add"] {
+        match_on_transactions(&mut app);
+        app.click(button);
+        assert!(!app.drawn("bank-text-offer"), "{button}");
+        assert!(app.read(|p, w, cx| p.results_focused(w, cx)), "{button}");
+        app.keys("j");
+        let Route::Transactions { query } = app.route() else {
+            panic!("still on Transactions")
+        };
+        assert!(query.contains("offset=1"), "{button}: {query}");
+    }
+}
+
+#[gpui::test]
+fn add_transaction_on_transactions_has_an_account_field_and_stays(cx: &mut TestAppContext) {
+    // Finding T4: the sheet asks for the account and the page keeps its filters.
+    let mut app = open_transactions(cx, "q=coffee");
+    app.keys("n");
+    assert!(app.drawn("add-form"), "Add transaction's sheet");
+    assert!(app.drawn("add-account-field"), "its Account field");
+    assert!(matches!(app.route(), Route::Transactions { query } if query.contains("coffee")));
+    app.keys("escape");
+    assert!(!app.drawn("add-form"));
+}
+
+#[gpui::test]
+fn a_recommendation_previews_itself_on_transactions_too(cx: &mut TestAppContext) {
+    let account = purser_desktop::model::synthetic_api_accounts()[0]
+        .id
+        .clone();
+    let mut app = open_transactions(cx, &format!("account={account}"));
+    app.keys("home");
+    let mut rows = 0;
+    while !app.drawn("recommendation-card") {
+        rows += 1;
+        assert!(rows < 60, "a row with a recommended match or transfer");
+        app.keys("j");
+    }
+    // Esc closes the card and leaves the row; moving away and back opens it again.
+    app.keys("escape");
+    assert!(!app.drawn("recommendation-card"));
+    assert!(matches!(app.route(), Route::Transactions { .. }));
+    app.keys("j k");
+    assert!(app.drawn("recommendation-card"));
+}
+
+// ---- the selection's total (server #1590) --------------------------------------------------------
+
+#[gpui::test]
+fn the_selection_bar_totals_what_is_selected(cx: &mut TestAppContext) {
+    use purser_desktop::bills::form::{from_units, to_units};
+    let mut app = open_transactions(cx, "q=coffee&account=syn-checking");
+    let settle = |app: &mut App| {
+        app.cx
+            .executor()
+            .advance_clock(purser_desktop::pages::selection_total::SETTLE);
+        app.cx.run_until_parked();
+    };
+    let words = |app: &mut App| app.read(|p, _, cx| p.selection_words(cx));
+    app.keys("space shift-j shift-j");
+    assert!(app.drawn("selection-bar"));
+    assert_eq!(
+        words(&mut app),
+        "3 selected · Adding up…",
+        "the count at once"
+    );
+    settle(&mut app);
+    let units = (0..3)
+        .map(|ix| app.read(|p, _, _| p.result(ix)).unwrap())
+        .map(|t| to_units(t.amount.as_deref().unwrap()).unwrap())
+        .sum();
+    let total = purser_desktop::money::Amount::parse(&from_units(units))
+        .unwrap()
+        .display();
+    assert_eq!(words(&mut app), format!("3 selected · {total}"));
+    // The status line does not repeat what the bar says: one total on screen.
+    assert!(app.drawn("selection-total"));
+    let asked = app.events("selection_total");
+    assert_eq!(asked.len(), 1, "one request for the settled selection");
+
+    // One row out: the count follows at once, the figure once the server answers.
+    app.keys("space");
+    assert!(words(&mut app).starts_with("2 selected"));
+    settle(&mut app);
+    assert_ne!(words(&mut app), format!("2 selected · {total}"));
+    app.click("clear-marks");
+    assert!(!app.drawn("selection-bar"));
+    settle(&mut app);
+    assert_eq!(
+        app.events("selection_total").len(),
+        2,
+        "nothing to ask about"
+    );
+}
+
+#[gpui::test]
+fn select_all_takes_every_match_only_to_add_them_up(cx: &mut TestAppContext) {
+    let mut app = open_transactions(cx, "q=coffee");
+    let total = app.read(|p, _, _| p.total()).unwrap();
+    app.keys("space");
+    assert!(app.drawn("batch"));
+    app.click("select-all");
+    app.cx
+        .executor()
+        .advance_clock(purser_desktop::pages::selection_total::SETTLE);
+    app.cx.run_until_parked();
+    let words = |app: &mut App| app.read(|p, _, cx| p.selection_words(cx));
+    let shown = purser_desktop::register::window::thousands(total);
+    let said = words(&mut app);
+    assert!(
+        said.starts_with(&format!("All {shown} selected · ")),
+        "{said}"
+    );
+    assert!(!said.contains("Adding up"), "{said}");
+    // What changes or opens rows takes the ones chosen one by one.
+    assert!(!app.drawn("batch"));
+    assert!(!app.drawn("inspect-0"));
+    // Space takes the focused row out, and in again.
+    app.keys("space");
+    let fewer = purser_desktop::register::window::thousands(total - 1);
+    assert!(words(&mut app).starts_with(&format!("{fewer} selected")));
+    app.keys("space");
+    assert!(words(&mut app).starts_with("All "));
+    app.click("clear-marks");
+    assert!(!app.drawn("selection-bar"));
+}
+
+// ---- sorting by a column (server #1589) ----------------------------------------------------------
+
+impl App<'_> {
+    fn sort(&mut self, column: &str) {
+        self.click(format!("results-sort-{column}"));
+    }
+
+    fn payees(&mut self, n: usize) -> Vec<String> {
+        (0..n)
+            .map(|ix| self.read(|p, _, _| p.result(ix)).expect("a result"))
+            .map(|t| t.payee.unwrap_or_default().to_lowercase())
+            .collect()
+    }
+}
+
+#[gpui::test]
+fn a_header_sorts_transactions_and_its_filters_stay(cx: &mut TestAppContext) {
+    let mut app = open_transactions(cx, "account=syn-checking");
+    let total = app.read(|p, _, _| p.total());
+    app.keys("space j space");
+    let marked = app.read(|p, _, cx| p.selection_words(cx));
+    assert!(marked.starts_with("2 selected"));
+    app.sort("payee");
+    let up = app.payees(50);
+    assert!(up.is_sorted());
+    assert_eq!(app.read(|p, _, _| p.total()), total);
+    assert!(
+        app.read(|p, _, cx| p.selection_words(cx))
+            .starts_with("2 selected")
+    );
+    let Route::Transactions { query } = app.route() else {
+        panic!("still on Transactions")
+    };
+    assert!(query.contains("account=syn-checking"), "{query}");
+    assert!(query.contains("sort=payee&direction=asc"), "{query}");
+    app.sort("payee");
+    let down = app.payees(50);
+    assert!(down.is_sorted_by(|a, b| a >= b));
+    assert_eq!(app.read(|p, _, _| p.scope_words()), "Every account.");
+    app.click("results-sort-date");
+    assert_eq!(
+        app.read(|p, _, _| p.scope_words()),
+        "Every account, newest first."
+    );
+    let Route::Transactions { query } = app.route() else {
+        panic!("still on Transactions")
+    };
+    assert!(!query.contains("sort"), "{query}");
+}
+
+#[gpui::test]
+fn search_sorts_too_and_back_keeps_it(cx: &mut TestAppContext) {
+    let mut app = open(cx, 400);
+    app.cx.update(|w, cx| {
+        shell::navigate(
+            Route::Search {
+                query: "coffee".into(),
+            },
+            w,
+            cx,
+        )
+    });
+    app.pause();
+    app.sort("amount");
+    let first = app.read(|p, _, _| p.result(0)).expect("a result").id;
+    let sorted = app.read(|p, _, _| p.order());
+    assert!(!sorted.is_usual());
+    app.cx
+        .update(|w, cx| shell::navigate(Route::Overview, w, cx));
+    app.cx.run_until_parked();
+    app.keys("alt-left");
+    app.pause();
+    assert_eq!(app.read(|p, _, _| p.order()), sorted);
+    assert_eq!(app.read(|p, _, _| p.result(0)).expect("a result").id, first);
+}

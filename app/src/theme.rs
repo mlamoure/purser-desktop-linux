@@ -161,7 +161,7 @@ impl Theme {
 /// OKLCH converted to sRGB), mapped onto Purser's tokens: surface = background, sidebar and
 /// raised = card, status line = muted, selected row = primary at 10% over card, text =
 /// foreground, secondary text = muted-foreground, accent = primary, positive = success,
-/// negative = destructive, agent = agent. The only colours the app defines itself.
+/// negative = destructive, agent = agent. The only colours the app defines itself (CLAUDE.md).
 pub fn fallback(dark: bool) -> Tokens {
     if dark {
         Tokens {

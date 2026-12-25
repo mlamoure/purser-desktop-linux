@@ -282,6 +282,9 @@ pub struct UncategorizedOther {
     pub oldest_date: Option<String>,
     #[serde(default)]
     pub newest_date: Option<String>,
+    /// The search (`GET /transactions q`) that lists these rows: "Show them".
+    #[serde(default)]
+    pub q: String,
 }
 
 /// `GET /matching/auto-confirmed` (`RuleConfirmedOut`).
@@ -485,6 +488,18 @@ pub struct LinkRuleDraft {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct AccountRef {
     pub id: String,
+    pub name: String,
+    /// The ledger path a suggestion's draft names the account by.
+    #[serde(default)]
+    pub path: String,
+}
+
+pub use crate::register::wire::ProposedMatch;
+
+/// One category of `GET /categories`: the path a draft names it by, and its name.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct CategoryRef {
+    pub path: String,
     pub name: String,
 }
 

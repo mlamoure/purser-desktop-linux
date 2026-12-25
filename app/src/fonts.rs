@@ -83,6 +83,16 @@ pub fn plasma_font(config: &Path) -> Option<String> {
     kdeglobals_font(&std::fs::read_to_string(config.join("kdeglobals")).ok()?)
 }
 
+/// The person's monospace font by its installed name, for a path or a code beside the UI font:
+/// GPUI does not resolve the generic name `monospace` (it draws a sans-serif). Asked once.
+pub fn monospace() -> gpui::SharedString {
+    static FAMILY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FAMILY
+        .get_or_init(|| fc_match("monospace").unwrap_or_else(|| "monospace".into()))
+        .clone()
+        .into()
+}
+
 /// The installed family fontconfig picks for `pattern` (`monospace`, `sans-serif`, a family
 /// name). A family that is not installed comes back as fontconfig's substitute, so the UI never
 /// asks GPUI for a font it does not have.

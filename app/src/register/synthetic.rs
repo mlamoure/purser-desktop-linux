@@ -58,6 +58,16 @@ pub struct Synthetic {
     pub first_rows: usize,
     ledgers: HashMap<String, Ledger>,
     next: u64,
+    /// The accounts made favorites.
+    favorites: std::collections::HashSet<String>,
+    /// Lists sort (server #1589); off, it is a server of the release before.
+    pub sorts: bool,
+    /// The bank texts added to schedules, (schedule, text), in order.
+    pub bank_texts: Vec<(String, String)>,
+    /// What the server says when it refuses to add one.
+    pub refuse_bank_text: Option<String>,
+    /// Adding a bank text is answered this much later.
+    pub slow_bank_text: Option<std::time::Duration>,
     /// The requests answered, "METHOD path", the most recent [`LOGGED`] (the in-process tests
     /// count reads).
     pub requests: std::collections::VecDeque<String>,
@@ -72,6 +82,11 @@ impl Synthetic {
             first_rows,
             ledgers: HashMap::new(),
             next: 0,
+            favorites: Default::default(),
+            sorts: true,
+            bank_texts: Vec::new(),
+            refuse_bank_text: None,
+            slow_bank_text: None,
             requests: Default::default(),
         }
     }
@@ -100,7 +115,7 @@ impl Synthetic {
 
     /// A read across every account (the search, issue #37): every ledger's matching rows,
     /// newest first as the server lists them (date, then id, descending).
-    fn across(&mut self, f: &Filter, offset: usize, limit: usize) -> TxPage {
+    fn across(&mut self, f: &Filter) -> Vec<Tx> {
         let ids: Vec<String> = synthetic_api_accounts().into_iter().map(|a| a.id).collect();
         let mut rows: Vec<Tx> = Vec::new();
         for id in ids {
@@ -108,15 +123,7 @@ impl Synthetic {
             rows.extend(ledger.rows.iter().filter(|t| ledger.matches(t, f)).cloned());
         }
         rows.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.id.cmp(&a.id)));
-        let total = rows.len();
-        let did_you_mean = (total == 0 && f.q == "cofee").then(|| "coffee".to_string());
-        TxPage {
-            items: rows.into_iter().skip(offset).take(limit).collect(),
-            total,
-            limit,
-            offset,
-            did_you_mean,
-        }
+        rows
     }
 
     /// One request, as the server answers it; an error is (status, detail).
@@ -138,6 +145,11 @@ impl Synthetic {
         let parts: Vec<&str> = route.trim_matches('/').split('/').collect();
         let body = body.cloned().unwrap_or(Value::Null);
         match (method, parts.as_slice()) {
+            ("GET", ["matching", "transfer-partners"]) => Ok(json!({"rows":[],"window_days":3})),
+            ("POST", ["matching", "link-preview"]) => Ok(
+                json!({"rule":{"sentence":"Link these automatically."},"repeats":false,"earlier":0,"later":0}),
+            ),
+            ("GET", ["payees"]) => Ok(crate::payees::synthetic(query)),
             ("GET", ["clock"]) => Ok(json!({"ledger_today": TODAY, "timezone": "UTC"})),
             ("GET", ["categorize", "status"]) => Ok(json!({"configured": false})),
             ("GET", ["categories"]) => Ok(Value::Array(
@@ -159,6 +171,15 @@ impl Synthetic {
                     .collect(),
             )),
             ("GET", ["accounts", id]) => self.detail(id),
+            // The star on the account page (server #1580).
+            ("PATCH", ["accounts", id]) if body["favorite"].is_boolean() => {
+                if body["favorite"] == true {
+                    self.favorites.insert(id.to_string());
+                } else {
+                    self.favorites.remove(*id);
+                }
+                self.detail(id)
+            }
             ("GET", ["connections"]) => Ok(json!([{"id": "syn-conn", "provider": "simplefin",
                 "status": "active", "last_fetch_at": "2026-12-13T08:00:00Z", "fetches_today": 1}])),
             ("POST", ["connections", _, "sync"]) => Ok(
@@ -202,8 +223,54 @@ impl Synthetic {
                     None => json!([]),
                 })
             }
+            // The amounts the stand-in's own list gives, added as the server does.
+            ("POST", ["transactions", "selection", "totals"]) => {
+                let listed = |key: &str| -> Option<Vec<String>> {
+                    let ids = body[key].as_array()?.iter().filter_map(Value::as_str);
+                    Some(ids.map(String::from).collect())
+                };
+                let ids = match listed("transaction_ids") {
+                    Some(ids) => ids,
+                    None => {
+                        let out = listed("excluded_ids").unwrap_or_default();
+                        let all = self.handle(
+                            "GET",
+                            &format!("/transactions?{query}&limit=1000000"),
+                            None,
+                        )?;
+                        self.requests.pop_back();
+                        let rows = all["items"].as_array().cloned().unwrap_or_default();
+                        rows.iter()
+                            .filter_map(|t| t["id"].as_str().map(String::from))
+                            .filter(|id| !out.contains(id))
+                            .collect()
+                    }
+                };
+                let mut totals: std::collections::BTreeMap<String, i128> = Default::default();
+                let mut without = 0;
+                for id in &ids {
+                    let t = self
+                        .find(id)
+                        .ok_or((404, format!("transaction {id} not found")))?;
+                    match t.amount.as_deref().and_then(crate::bills::form::to_units) {
+                        Some(units) if t.void.is_none() => {
+                            *totals.entry("USD".into()).or_default() += units
+                        }
+                        _ => without += 1,
+                    }
+                }
+                let totals: Vec<Value> = totals
+                    .into_iter()
+                    .map(|(currency, units)| {
+                        json!({"currency": currency, "total": crate::bills::form::from_units(units)})
+                    })
+                    .collect();
+                Ok(json!({"count": ids.len(), "totals": totals, "without_amount": without}))
+            }
             ("GET", ["transactions"]) => {
-                let account = get("account").map(String::from);
+                // Named by its id or its path, an account has one ledger.
+                let account = get("account")
+                    .map(|a| self.account(a).map_or_else(|| a.to_string(), |found| found.id));
                 let statuses: Vec<&str> = q
                     .iter()
                     .filter(|(k, _)| k == "status")
@@ -219,9 +286,23 @@ impl Synthetic {
                 };
                 let offset: usize = get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
                 let limit: usize = get("limit").and_then(|v| v.parse().ok()).unwrap_or(50);
-                let page = match account {
-                    Some(account) => self.ledger(&account).page(&filter, offset, limit),
-                    None => self.across(&filter, offset, limit),
+                let mut rows = match account {
+                    Some(account) => self.ledger(&account).listed(&filter),
+                    None => self.across(&filter),
+                };
+                if self.sorts {
+                    sort_rows(&mut rows, get("sort"), get("direction") == Some("asc"));
+                }
+                let total = rows.len();
+                let did_you_mean =
+                    (total == 0 && filter.q == "cofee").then(|| "coffee".to_string());
+                let page = TxPage {
+                    items: rows.into_iter().skip(offset).take(limit).collect(),
+                    total,
+                    limit,
+                    offset,
+                    did_you_mean,
+                    sorts: self.sorts,
                 };
                 Ok(serde_json::to_value(page).unwrap_or_default())
             }
@@ -233,10 +314,78 @@ impl Synthetic {
                     "synced_at": "2026-12-01T09:00:00Z"}, "file": null, "purser": null},
                 "changes": [], "may_be_incomplete": false, "retention_days": 365,
                 "can_open_audit_log": false, "next_cursor": null})),
+            ("GET", ["suggestions", id]) => {
+                let t = self
+                    .ledgers
+                    .values()
+                    .flat_map(|l| &l.rows)
+                    .find(|t| t.split_card_id.as_deref() == Some(*id))
+                    .ok_or((404, "No suggestion".into()))?;
+                let lines = t
+                    .split_card
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .map(|l| json!({"target":l.target,"amount":l.amount,"backing_ids":[]}))
+                    .collect::<Vec<_>>();
+                Ok(
+                    json!({"id":id,"draft":{"transaction_id":t.id,"account":t.account_path,"amount":t.amount,"lines":lines}}),
+                )
+            }
+            ("POST", ["suggestions", id, "decide"]) => {
+                let t = self
+                    .ledgers
+                    .values_mut()
+                    .flat_map(|l| &mut l.rows)
+                    .find(|t| t.split_card_id.as_deref() == Some(*id))
+                    .ok_or((404, "No suggestion".into()))?;
+                let card = t.split_card.take().unwrap();
+                t.split_card_id = None;
+                if body["decision"] == "accept" {
+                    t.split_brief = card
+                        .lines
+                        .into_iter()
+                        .map(|l| super::wire::SplitBrief {
+                            target: l.target,
+                            amount: l.amount,
+                            unbacked: false,
+                        })
+                        .collect();
+                } else if body["decision"] == "edit_then_accept" {
+                    t.split_brief =
+                        serde_json::from_value(body["edits"]["lines"].clone()).unwrap_or_default();
+                }
+                t.split_lines = t.split_brief.len() as u32;
+                Ok(json!({}))
+            }
             ("GET", ["transactions", id]) => self
                 .find(id)
-                .map(|t| serde_json::to_value(t).unwrap_or_default())
+                .map(|t| {
+                    let mut v = serde_json::to_value(t).unwrap_or_default();
+                    if t.split_lines > 0 {
+                        v["split"] = json!({"account_path":t.account_path,"lines":t.split_brief});
+                    }
+                    v
+                })
                 .ok_or((404, "Transaction not found".into())),
+            ("PUT", ["transactions", id, "cleared"]) => {
+                let t = self
+                    .find_mut(id)
+                    .ok_or((404, "Transaction not found".into()))?;
+                let cleared = body["cleared"]
+                    .as_bool()
+                    .ok_or((422, "Expected a clearing mark".into()))?;
+                if body["account"] != "syn-checking"
+                    || super::rows::clearing_action(t)
+                        != Some(super::rows::Action::SetCleared(cleared))
+                {
+                    return Err((422, "This side cannot be marked".into()));
+                }
+                t.clearing_marked = cleared;
+                t.clearing_status = Some(if cleared { "cleared" } else { "not_cleared" }.into());
+                Ok(json!({"cleared": cleared}))
+            }
             ("PATCH", ["transactions", id]) => {
                 let t = self
                     .find_mut(id)
@@ -294,15 +443,24 @@ impl Synthetic {
                 if body.get("description").is_some() {
                     return Err((422, "description: a manual write takes memo".into()));
                 }
+                // "[account path]" is a transfer, as the server takes it.
+                let category = s("category");
+                let other = category
+                    .as_deref()
+                    .and_then(|c| c.strip_prefix('[')?.strip_suffix(']'))
+                    .map(String::from);
                 let t = Tx {
                     id: id.clone(),
+                    account_path: Some(account.path.clone()),
+                    is_transfer: other.is_some(),
+                    category_path: category.filter(|_| other.is_none()),
+                    transfer_account_path: other,
                     date: s("date").unwrap_or_else(|| TODAY.into()),
                     payee: s("payee"),
                     memo: s("memo"),
                     amount: s("amount"),
                     status: s("status").unwrap_or_else(|| "pending".into()),
                     origin: "human".into(),
-                    category_path: s("category"),
                     category_source: Some("hand_entry".into()),
                     clearing_status: Some("not_cleared".into()),
                     clearing_date: s("date"),
@@ -314,6 +472,45 @@ impl Synthetic {
                 Ok(serde_json::to_value(t).unwrap_or_default())
             }
             ("POST", ["transactions", "transfer"]) => Ok(json!({"id": "transfer"})),
+            // No account of an entry marked paid or posted may have a bank feed (purser#1609).
+            ("POST", ["transactions", id, "post"])
+                if self.find(id).is_some_and(|t| {
+                    let fed = |p: &Option<String>| {
+                        p.as_deref()
+                            .and_then(|p| self.account(p))
+                            .is_some_and(|a| a.id == "syn-checking")
+                    };
+                    t.status == "expected" && (fed(&t.account_path) || fed(&t.transfer_account_path))
+                }) =>
+            {
+                Err((
+                    422,
+                    "one of this entry's accounts has a bank feed; find and link its payment instead"
+                        .into(),
+                ))
+            }
+            // The bank rows on either account of a transfer that may be its payment.
+            ("GET", ["expected", id, "candidates"]) => {
+                let t = self
+                    .find(id)
+                    .ok_or((404, "Transaction not found".into()))?;
+                Ok(json!({"transaction_id": id, "days": 10, "rows": [{
+                    "transaction_id": "syn-bank-side", "account_id": "syn-checking",
+                    "account_name": "Everyday Checking", "date": t.date,
+                    "amount": t.amount.as_deref().unwrap_or("0").trim_start_matches('-'),
+                    "payee": "Online transfer", "description": null, "status": "posted"}]}))
+            }
+            ("POST", ["matching", "match"]) => Ok(json!({"state": "confirmed", "bank_text": {
+                "schedule_id": "syn-sched-1", "accepted": false, "offer": "LUCERNE UTIL ONLINE PMT"}})),
+            // The schedule takes the bank text a match offered.
+            ("PATCH", ["schedules", id]) if body.get("add_payee_match_text").is_some() => {
+                if let Some(words) = &self.refuse_bank_text {
+                    return Err((422, words.clone()));
+                }
+                let text = body["add_payee_match_text"].as_str().unwrap_or_default();
+                self.bank_texts.push((id.to_string(), text.to_string()));
+                Ok(json!({}))
+            }
             ("POST", ["transactions", id, verb]) => {
                 let t = self
                     .find_mut(id)
@@ -323,7 +520,6 @@ impl Synthetic {
                         let amount = t.amount.take();
                         t.amount = Some("0".into());
                         t.void = Some(super::wire::VoidOut {
-                            reason: body.get("reason").and_then(Value::as_str).map(String::from),
                             note: body.get("note").and_then(Value::as_str).map(String::from),
                             amount,
                         });
@@ -406,6 +602,7 @@ impl Synthetic {
             "id": a.id, "name": a.name, "path": a.path, "type": a.account_type,
             "currency": a.currency, "balance": a.balance, "closed_at": a.closed_at,
             "hidden_at": a.hidden_at, "is_virtual": false,
+            "favorite_at": self.favorites.contains(id).then_some("2026-12-13T08:00:00Z"),
             "connection_id": checking.then_some("syn-conn"),
             "feed_provider": checking.then_some("simplefin"),
             "min_balance": checking.then_some("500.00"),
@@ -414,7 +611,7 @@ impl Synthetic {
         if checking {
             let (count, total) = {
                 let l = self.ledger(id);
-                let waiting: Vec<&Tx> = l.rows.iter().filter(|t| t.unmatched.is_some()).collect();
+                let waiting: Vec<&Tx> = l.rows.iter().filter(|t| in_not_cleared(t)).collect();
                 let total =
                     crate::model::sum_decimal(waiting.iter().filter_map(|t| t.amount.as_deref()))
                         .unwrap_or_else(|| "0".into());
@@ -472,6 +669,11 @@ fn power_schedule() -> super::wire::ScheduleBrief {
     }
 }
 
+fn in_not_cleared(t: &Tx) -> bool {
+    t.unmatched.is_some()
+        || (t.status == "posted" && t.clearing_status.as_deref() == Some("not_cleared"))
+}
+
 impl Ledger {
     /// Account `k`'s rows (`k` its place in the synthetic accounts; the first is 0).
     fn new(n: usize, k: usize, path: &str) -> Self {
@@ -503,6 +705,8 @@ impl Ledger {
                         }
                         .into(),
                     ),
+                    // The first posted row has a reversible personal mark.
+                    clearing_marked: first && i == 10,
                     clearing_date: Some(r.date.clone()),
                     date: r.date,
                     account_path: Some(path.into()),
@@ -618,7 +822,7 @@ impl Ledger {
     fn matches(&self, t: &Tx, f: &Filter) -> bool {
         let upcoming =
             t.status == "expected" && (t.schedule_id.is_some() || t.date.as_str() > TODAY);
-        let unmatched = t.unmatched.is_some() && !upcoming;
+        let unmatched = in_not_cleared(t) && !upcoming;
         let in_view = f.statuses.iter().any(|s| match *s {
             "unmatched" => unmatched,
             "upcoming" => upcoming,
@@ -651,25 +855,53 @@ impl Ledger {
         true
     }
 
-    fn page(&self, f: &Filter, offset: usize, limit: usize) -> TxPage {
-        let mut total = 0;
-        let mut items = Vec::new();
-        for t in &self.rows {
-            if self.matches(t, f) {
-                if total >= offset && items.len() < limit {
-                    items.push(t.clone());
-                }
-                total += 1;
-            }
-        }
-        let did_you_mean = (total == 0 && f.q == "cofee").then(|| "coffee".to_string());
-        TxPage {
-            items,
-            total,
-            limit,
-            offset,
-            did_you_mean,
-        }
+    fn listed(&self, f: &Filter) -> Vec<Tx> {
+        self.rows
+            .iter()
+            .filter(|t| self.matches(t, f))
+            .cloned()
+            .collect()
+    }
+}
+
+/// `sort` and `direction` as the server answers them (its "Register order"): ties newest
+/// first, a row with no value last either way. `rows` arrive newest first.
+fn sort_rows(rows: &mut [Tx], sort: Option<&str>, ascending: bool) {
+    use std::cmp::Ordering;
+    let name = |path: &str| {
+        CATEGORIES
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map_or(path, |(_, n)| *n)
+            .to_lowercase()
+    };
+    let units = |t: &Tx| t.amount.as_deref().and_then(crate::bills::form::to_units);
+    let waiting = |t: &Tx| match t.clearing_status.as_deref() {
+        Some("not_cleared") => 0,
+        Some("pending") => 1,
+        _ => 2,
+    };
+    fn by<K: Ord>(rows: &mut [Tx], ascending: bool, key: impl Fn(&Tx) -> Option<K>) {
+        rows.sort_by(|a, b| match (key(a), key(b)) {
+            (Some(a), Some(b)) if ascending => a.cmp(&b),
+            (Some(a), Some(b)) => b.cmp(&a),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        });
+    }
+    match sort {
+        Some("payee") => by(rows, ascending, |t| {
+            t.payee.as_ref().map(|p| p.to_lowercase())
+        }),
+        Some("category") => by(rows, ascending, |t| {
+            let one = t.split_lines == 0 && !t.is_transfer;
+            t.category_path.as_deref().filter(|_| one).map(name)
+        }),
+        Some("amount") => by(rows, ascending, units),
+        Some("cleared") => by(rows, ascending, |t| Some(waiting(t))),
+        _ if ascending => rows.reverse(),
+        _ => {}
     }
 }
 
@@ -679,6 +911,46 @@ mod tests {
 
     fn page(s: &mut Synthetic, path: &str) -> TxPage {
         serde_json::from_value(s.handle("GET", path, None).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn sorts_as_the_server_does() {
+        let mut s = Synthetic::new(300);
+        let mut read = |more: &str| {
+            page(
+                &mut s,
+                &format!(
+                    "/transactions?account=syn-checking&status=pending&status=posted&status=unmatched&limit=200{more}"
+                ),
+            )
+        };
+        let usual = read("");
+        assert!(usual.sorts);
+        let mut old = read("&sort=date&direction=asc&offset=101").items;
+        old.reverse();
+        assert_eq!(old[..], usual.items[..], "the exact reverse");
+        let payee = |t: &Tx| t.payee.clone().unwrap_or_default().to_lowercase();
+        let up = read("&sort=payee&direction=asc");
+        assert_eq!(up.total, usual.total);
+        assert!(up.items.is_sorted_by_key(payee));
+        let place = |t: &Tx| usual.items.iter().position(|u| u.id == t.id);
+        assert!(
+            up.items.is_sorted_by(|a, b| payee(a) != payee(b)
+                || place(b).is_none_or(|b| place(a).is_some_and(|a| a < b))),
+            "ties stay newest first"
+        );
+        let units = |t: &Tx| crate::bills::form::to_units(t.amount.as_deref().unwrap());
+        assert!(
+            read("&sort=amount&direction=desc")
+                .items
+                .is_sorted_by(|a, b| units(a) >= units(b))
+        );
+        assert_eq!(
+            read("&sort=cleared&direction=asc").items[0]
+                .clearing_status
+                .as_deref(),
+            Some("not_cleared")
+        );
     }
 
     #[test]
@@ -740,7 +1012,7 @@ mod tests {
         s.handle(
             "POST",
             &format!("/transactions/{id}/void"),
-            Some(&json!({"reason": "other", "note": "x"})),
+            Some(&json!({"note": "x"})),
         )
         .unwrap();
         let p = page(

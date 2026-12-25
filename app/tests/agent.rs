@@ -401,7 +401,7 @@ fn before_any_agent_connected_the_tools_point_to_the_connect_steps(cx: &mut Test
     assert_eq!(app.compose(), None);
     assert_eq!(app.popover(), Some(PopoverKind::Connect));
     assert!(app.drawn("connect-copy"));
-    app.click("connect-tab-skill");
+    app.click("connect-tabs-1");
     assert!(!app.drawn("connect-copy"));
     app.keys("escape");
     assert_eq!(app.popover(), None);
@@ -411,7 +411,9 @@ fn before_any_agent_connected_the_tools_point_to_the_connect_steps(cx: &mut Test
     app.fake.connect();
     app.poll();
     assert_eq!(app.read(|s| s.agent_state()), Some(AgentState::Connected));
-    app.click("agent-popover-close");
+    // An administrator's steps end in Not now (the web's); Esc closes them.
+    assert!(app.drawn("connect-not-now"));
+    app.keys("escape");
     assert_eq!(app.popover(), None);
 }
 
@@ -604,7 +606,7 @@ fn a_follow_up_goes_back_to_the_agent(cx: &mut TestAppContext) {
     // The follow-up box: type, Ctrl+Enter.
     app.click("agent-follow-send"); // nothing typed: nothing sent
     assert!(app.events("agent_reply_sent").is_empty());
-    app.click("mode-change");
+    app.click("follow-mode-1");
     // "Ask a follow-up" (the Request done card's path) puts the focus in the follow-up box.
     app.cx.update(|window, cx| {
         purser_desktop::shell::agent_panel::show_thread(app_open_thread(cx), true, window, cx)
@@ -700,11 +702,18 @@ fn the_same_amount_written_differently_is_no_change() {
 #[test]
 fn reference_chips_open_what_the_app_has_and_the_seams_build_server_anchors() {
     use purser_desktop::shell::agent_view::reachable;
-    // Transactions, accounts and schedules have a place in the app; the rest are labels (L40).
-    for kind in ["transaction", "account", "schedule"] {
+    for kind in [
+        "transaction",
+        "account",
+        "schedule",
+        "budget",
+        "rule",
+        "category",
+        "holding",
+    ] {
         assert!(reachable(kind), "{kind}");
     }
-    for kind in ["budget", "rule", "category", "holding"] {
+    for kind in ["unknown", ""] {
         assert!(!reachable(kind), "{kind}");
     }
     // A scheduled item (Bills & income's seam) and an occurrence of it.
@@ -728,4 +737,298 @@ fn reference_chips_open_what_the_app_has_and_the_seams_build_server_anchors() {
     let v = serde_json::to_value(&p.api).unwrap();
     assert_eq!(v["route"], "/schedules");
     assert_eq!(v["filters"]["edit"], "s1");
+}
+
+#[test]
+fn selection_and_audit_context_use_the_web_routes() {
+    use purser_desktop::{nav::Route, shell::agent_panel::web_route};
+    let (route, filters) = web_route(&Route::Selection {
+        ids: vec!["one".into(), "two".into()],
+        note: "Review".into(),
+    });
+    assert_eq!(route, "/selection");
+    assert_eq!(filters.unwrap()["id"], serde_json::json!(["one", "two"]));
+    let (route, filters) = web_route(&Route::Settings {
+        section: "audit/request-7".into(),
+    });
+    assert_eq!(route, "/settings/audit");
+    assert_eq!(filters.unwrap()["request_id"], "request-7");
+}
+
+#[test]
+fn questions_follow_the_pick_and_mode_without_losing_web_thread_context() {
+    use purser_desktop::agent::api::StartingQuestions;
+    use serde_json::json;
+    let questions: StartingQuestions = serde_json::from_value(json!({
+        "chart": {"question":["Compare periods"], "change":["Generic chart change"]},
+        "chart.investment_performance": {"question":["Performance"]},
+        "allocation.unclassified": {"change":["Classify"]},
+        "lot.not_in_a_lot": {"question":["Missing lot"]},
+        "lot": {"question":["Lot"]},
+        "sale.no_lot": {"question":["Sale"]},
+        "tax_summary.losses": {"question":["Losses"]},
+        "many": {"question":["Compare picks"]}
+    }))
+    .unwrap();
+    let mut picks = Vec::new();
+    for (body, expected) in [
+        (
+            json!({"kind":"chart","chart":"investment_performance","range":"1y","symbol":"ABC","benchmark":["DEF","GHI"],"mode":"growth"}),
+            "Performance",
+        ),
+        (
+            json!({"kind":"chart","chart":"forecast","range":"1m"}),
+            "Compare periods",
+        ),
+        (
+            json!({"kind":"lot","symbol":"ABC","account_id":"acct","lot_id":null}),
+            "Missing lot",
+        ),
+        (
+            json!({"kind":"lot","symbol":"ABC","account_id":"acct","lot_id":"lot-1"}),
+            "Lot",
+        ),
+        (json!({"kind":"sale","event_id":"evt"}), "Sale"),
+        (
+            json!({"kind":"tax_summary","year":2025,"part":"losses"}),
+            "Losses",
+        ),
+    ] {
+        let pick: ApiAnchor = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&pick).unwrap(), body);
+        assert_eq!(
+            questions.suggestions(Mode::Question, std::iter::once(&pick)),
+            &[expected]
+        );
+        picks.push(pick);
+    }
+    assert!(
+        questions
+            .suggestions(Mode::Change, picks[..1].iter())
+            .is_empty()
+    );
+    assert!(
+        questions
+            .suggestions(Mode::Question, std::iter::empty())
+            .is_empty()
+    );
+    assert_eq!(
+        questions.suggestions(Mode::Question, picks.iter()),
+        &["Compare picks"]
+    );
+    let allocation: ApiAnchor =
+        serde_json::from_value(json!({"kind":"allocation","view":"unclassified"})).unwrap();
+    assert_eq!(
+        questions.suggestions(Mode::Change, std::iter::once(&allocation)),
+        &["Classify"]
+    );
+    assert!(questions.suggestions(Mode::Change, picks.iter()).is_empty());
+}
+
+#[gpui::test]
+fn starting_questions_are_cached_editable_drafts(cx: &mut TestAppContext) {
+    let mut app = open(cx, true);
+    app.go_to_account();
+    let reads = |fake: &FakeServer| {
+        fake.calls()
+            .iter()
+            .filter(|s| s.as_str() == "GET /agent-requests/questions")
+            .count()
+    };
+    assert_eq!(reads(&app.fake), 0);
+    app.keys("j j a");
+    assert!(app.drawn("ask-question-0"));
+    app.keys("escape");
+    app.keys("a");
+    app.type_text("replace me");
+    app.click("ask-mode-1");
+    app.click("ask-question-0");
+    assert_eq!(app.compose(), Some((Mode::Change, 1)));
+    assert!(app.events("agent_request_sent").is_empty());
+    app.keys("end");
+    app.type_text(" Please.");
+    app.keys("ctrl-enter");
+    let thread = app.read(|s| s.thread.clone()).unwrap();
+    assert_eq!(thread.mode, Mode::Change);
+    assert_eq!(
+        thread.entries[0].text.as_deref(),
+        Some("Update the category. Please.")
+    );
+    assert_eq!(reads(&app.fake), 1);
+}
+
+#[gpui::test]
+fn an_unavailable_catalog_does_not_block_asking(cx: &mut TestAppContext) {
+    let mut app = open(cx, true);
+    app.go_to_account();
+    app.fake.set_offline(true);
+    app.keys("j j a");
+    assert_eq!(app.compose(), Some((Mode::Question, 1)));
+    assert!(!app.drawn("ask-question-0"));
+    app.type_text("My question");
+    app.fake.set_offline(false);
+    app.keys("ctrl-enter");
+    assert_eq!(
+        app.read(|s| s.thread.as_ref().and_then(|t| t.entries[0].text.clone()))
+            .as_deref(),
+        Some("My question")
+    );
+}
+
+/// R3: Ask keeps what was typed until it is sent (closing and opening it again on the same page
+/// brings the words back), and "+ add another item" picks one more item for the same request.
+#[gpui::test]
+fn ask_keeps_its_words_and_adds_another_item(cx: &mut TestAppContext) {
+    let mut app = open(cx, true);
+    app.go_to_account();
+    app.keys("j a");
+    assert_eq!(app.compose(), Some((Mode::Question, 1)));
+    app.type_text("Is this usual?");
+    app.keys("escape");
+    assert_eq!(app.compose(), None);
+    app.keys("a");
+    let shell = app.shell.clone();
+    let text = |app: &mut App| {
+        app.cx.update(|_, cx| {
+            shell
+                .read(cx)
+                .ask_popover()
+                .map(|p| p.read(cx).text(cx))
+                .unwrap_or_default()
+        })
+    };
+    assert_eq!(text(&mut app), "Is this usual?", "the words come back");
+    // + add another item: back to pick mode; the next row joins, with the words kept.
+    app.click("ask-add-item");
+    assert_eq!(app.compose(), None);
+    assert!(
+        app.cx
+            .update(|_, cx| purser_desktop::shell::agent_panel::picking(cx))
+            .is_some(),
+        "pick mode"
+    );
+    app.keys("j enter");
+    assert_eq!(app.compose(), Some((Mode::Question, 2)));
+    assert_eq!(text(&mut app), "Is this usual?");
+    // Esc while adding goes back to the request as it was.
+    app.click("ask-add-item");
+    app.keys("escape");
+    assert_eq!(app.compose(), Some((Mode::Question, 2)));
+    // Sent: the words are spent.
+    app.keys("ctrl-enter");
+    assert_eq!(app.compose(), None);
+    app.keys("a");
+    assert_eq!(text(&mut app), "");
+}
+
+/// R1, R2: the chips of a thread go somewhere, and transaction references are told apart.
+#[gpui::test]
+fn thread_chips_open_their_items_and_say_which_row(cx: &mut TestAppContext) {
+    let mut app = open(cx, true);
+    app.go_to_account();
+    app.keys("j j a");
+    app.type_text("Is this usual?");
+    app.keys("ctrl-enter");
+    assert_eq!(app.fake.run_scripted_agent(), 1);
+    app.poll();
+    let thread = app.read(|s| s.thread.clone()).unwrap();
+    let r = thread.latest_answer().unwrap().refs[0].clone();
+    let words = app.read(|s| s.ref_words(&r));
+    // "Payee · amount · date", from the row's own read.
+    assert_eq!(words.matches(" · ").count(), 2, "{words}");
+    assert!(words.contains(", 20"), "{words}");
+    // The About chip of the question opens its row (here, on the same page).
+    let about = format!("agent-about-{}-0", thread.entries[0].id);
+    let about: &'static str = Box::leak(about.into_boxed_str());
+    app.click(about);
+    let opened = app.events("agent_anchor_opened");
+    assert_eq!(opened.last().unwrap()["kind"], "transaction");
+    let revealed = app.events("agent_reference");
+    assert_eq!(revealed.last().unwrap()["kind"], "transaction");
+}
+
+#[test]
+fn the_panel_names_pages_the_web_names() {
+    use purser_desktop::shell::agent_panel::{route_from_web, web_route};
+    for route in [
+        Route::Overview,
+        Route::NeedsAttention {
+            type_key: Some("late_bills".into()),
+        },
+        Route::EditSchedule { id: "s1".into() },
+        Route::Spending,
+        Route::Budgets,
+        Route::Settings {
+            section: "agents".into(),
+        },
+        Route::Holding {
+            account_id: "a1".into(),
+            symbol: "BRK B".into(),
+        },
+    ] {
+        let (path, filters) = web_route(&route);
+        assert_eq!(
+            route_from_web(&path, filters.as_ref()),
+            Some(route.clone()),
+            "{path}"
+        );
+    }
+    assert_eq!(route_from_web("/nowhere", None), None);
+}
+
+/// The connect steps link to API tokens for an administrator, and Not now asks before it hides
+/// the agent tools for everyone (the web's words).
+#[gpui::test]
+fn the_connect_steps_link_to_tokens_and_offer_not_now(cx: &mut TestAppContext) {
+    let mut app = open(cx, false);
+    app.click("agent-button");
+    assert_eq!(app.popover(), Some(PopoverKind::Connect));
+    // Not now asks first; Cancel keeps the tools.
+    app.click("connect-not-now");
+    assert!(app.drawn("connect-hide"));
+    app.click("connect-hide-cancel");
+    assert!(!app.drawn("connect-hide"));
+    app.click("connect-not-now");
+    app.click("connect-hide");
+    assert_eq!(app.popover(), None, "hidden: the steps close");
+    assert!(app.fake.calls().iter().any(|c| c == "PUT /config"));
+    assert_eq!(app.events("agent_tools_hidden").len(), 1);
+    // Create a token… goes to API tokens.
+    app.click("agent-button");
+    assert!(app.drawn("connect-create-token"));
+    app.click("connect-create-token");
+    assert_eq!(app.popover(), None);
+    assert_eq!(
+        app.route(),
+        Route::Settings {
+            section: "agents".into()
+        }
+    );
+}
+
+#[test]
+fn a_sorted_list_tells_the_agent_its_order() {
+    use purser_desktop::nav::Route;
+    use purser_desktop::shell::agent_panel::{route_from_web, web_route};
+    let here = Route::Transactions {
+        query: "q=coffee&sort=payee&direction=asc".into(),
+    };
+    let (path, filters) = web_route(&here);
+    let filters = filters.unwrap();
+    assert_eq!(
+        (&filters["q"], &filters["sort"], &filters["direction"]),
+        (
+            &serde_json::json!("coffee"),
+            &serde_json::json!("payee"),
+            &serde_json::json!("asc")
+        )
+    );
+    // And a page the agent names opens in that order.
+    let Some(Route::Transactions { query }) = route_from_web(&path, Some(&filters)) else {
+        panic!("Transactions");
+    };
+    assert_eq!(
+        purser_desktop::register::order::Order::parse(&query),
+        purser_desktop::register::order::Order::parse("sort=payee&direction=asc")
+    );
 }

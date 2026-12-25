@@ -187,6 +187,7 @@ impl Decision {
 /// An item of the row's "More actions" menu (after the agent's two, which every row has).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
+    SetCleared(bool),
     Edit,
     FindTransfer,
     Post,
@@ -196,11 +197,13 @@ pub enum Action {
     Void,
     Restore,
     Unlink,
+    Unmerge,
     Enter,
     Override,
     MarkPaid,
     Skip,
     Delete,
+    ReverseValue,
     /// A bank row's transfer pairs over its whole history (`?transaction=`, purser#1491).
     FindTransferPair,
     /// The row's memo on its own (purser#1487), where Edit does not cover it.
@@ -214,6 +217,8 @@ pub enum Action {
 impl Action {
     pub fn label(self, edit_words: &'static str) -> &'static str {
         match self {
+            Action::SetCleared(true) => "Mark it cleared",
+            Action::SetCleared(false) => "Mark it not cleared",
             Action::Edit => edit_words,
             Action::FindTransfer => "Find transfer",
             Action::Post => "Post",
@@ -223,10 +228,12 @@ impl Action {
             Action::Void => "Void…",
             Action::Restore => "Restore",
             Action::Unlink => "Unlink transfer",
+            Action::Unmerge => "Unmerge",
             Action::Enter => "Enter",
             Action::Override => "Override",
             Action::MarkPaid => "Mark paid",
             Action::Skip => "Skip",
+            Action::ReverseValue => "Undo asset entry…",
             Action::Delete => "Delete",
             Action::FindTransferPair => "Find transfer…",
             Action::Memo => "Memo…",
@@ -239,6 +246,8 @@ impl Action {
         match self {
             Action::Edit => "edit",
             Action::FindTransfer => "find-transfer",
+            Action::SetCleared(true) => "mark-cleared",
+            Action::SetCleared(false) => "unmark-cleared",
             Action::Post => "post",
             Action::Split => "split",
             Action::ConfirmCategory => "confirm-category",
@@ -246,10 +255,12 @@ impl Action {
             Action::Void => "void",
             Action::Restore => "restore",
             Action::Unlink => "unlink",
+            Action::Unmerge => "unmerge",
             Action::Enter => "enter",
             Action::Override => "override",
             Action::MarkPaid => "paid",
             Action::Skip => "skip",
+            Action::ReverseValue => "reverse-value",
             Action::Delete => "delete",
             Action::FindTransferPair => "find-pairs",
             Action::Memo => "memo",
@@ -259,14 +270,20 @@ impl Action {
     }
 
     pub fn destructive(self) -> bool {
-        matches!(self, Action::Skip | Action::Delete)
+        matches!(self, Action::Skip | Action::Delete | Action::ReverseValue)
     }
 
     /// The question asked before it runs (the web's `window.confirm`).
     pub fn confirm(self) -> Option<&'static str> {
         match self {
+            Action::Unmerge => Some(
+                "Unmerge? The bank row gets its category back and the covered split entries will wait for bank rows again.",
+            ),
             Action::Unlink => Some("Unlink this transfer? The original bank rows come back."),
             Action::Skip => Some("Skip this occurrence? It will not come back."),
+            Action::ReverseValue => Some(
+                "Undo this entry? Purser records a reversal and keeps the original in history.",
+            ),
             Action::Delete => {
                 Some("Delete this transaction? Purser keeps it in the history as void.")
             }
@@ -419,14 +436,16 @@ impl RecKind {
 }
 
 /// What accepting a recommendation does, as its preview card shows it: a title, what it is,
-/// labelled facts, a split's lines grouped as the split card groups them, and the quiet hint.
+/// labelled facts and a split's lines grouped as the split card groups them; for a match, the
+/// row as it will be recorded, where the server says (`recorded`). It ends with its figures: the
+/// buttons beside it say what they do (L118).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preview {
     pub title: &'static str,
     pub sub: Option<String>,
     pub facts: Vec<(&'static str, String)>,
     pub lines: Option<crate::splits::Card>,
-    pub hint: &'static str,
+    pub recorded: Option<super::recorded::Recorded>,
 }
 
 /// One recommendation on a row: its chip's label and preview, and the preview in words (the
@@ -471,7 +490,6 @@ fn recommended_lines(
     lines: &[super::wire::TargetLine],
     account_path: &str,
     sub: String,
-    hint: Option<&'static str>,
     names: &Names,
     currency: &str,
 ) -> Option<(crate::splits::Card, String)> {
@@ -481,13 +499,13 @@ fn recommended_lines(
             target: &l.target,
             amount: &l.amount,
             unbacked: false,
+            change: None,
         })
         .collect();
     let name = |p: &str| names.name(p);
     let mut card = crate::splits::card(&brief, &names.name(account_path), None, &name)?;
     card.title = RecKind::Split.label().into();
     card.sub = Some(sub.clone());
-    card.hint = hint;
     let named = brief
         .iter()
         .map(|l| {
@@ -504,6 +522,70 @@ fn recommended_lines(
         crate::splits::spoken_signed(&card.total, currency)
     );
     Some((card, words))
+}
+
+/// A match's preview from a server that does not say what the row is recorded as (before
+/// purser#1573): the schedule's own category or lines, and the difference.
+fn match_without_recorded(
+    m: &ProposedMatch,
+    own_path: &str,
+    credit: bool,
+    names: &Names,
+    currency: &str,
+) -> Recommendation {
+    let name = m
+        .schedule_name
+        .as_deref()
+        .or(m.expected_payee.as_deref())
+        .or(m.expected_description.as_deref())
+        .unwrap_or("an expected row");
+    let subject = if m.schedule_name.is_some() {
+        format!("Pays the scheduled {name}")
+    } else {
+        format!("Matches {name}")
+    };
+    let mut facts = Vec::new();
+    let mut words = vec![subject.clone()];
+    if let Some(d) = m.expected_date.as_deref() {
+        facts.push(("Expected", format_date(Some(d))));
+        words.push(format!("expected {}", format_date(Some(d))));
+    }
+    if let Some(a) = m.expected_amount.as_deref() {
+        facts.push(("Amount", crate::splits::signed(a, currency)));
+        words.push(crate::splits::spoken_signed(a, currency));
+    }
+    if let Some(c) = m.expected_category.as_deref() {
+        let label = names.value_label(c, credit);
+        facts.push(("Category", label.clone()));
+        words.push(format!("category {label}"));
+    }
+    let lines = if m.expected_lines.is_empty() {
+        None
+    } else {
+        let sub = copied_from(m.schedule_name.as_deref(), None, None, None, currency);
+        recommended_lines(&m.expected_lines, own_path, sub, names, currency).map(|(card, said)| {
+            words.push(said);
+            card
+        })
+    };
+    if let Some(v) = m.variance.as_deref().filter(|v| sign(v) != 0) {
+        facts.push(("Difference", crate::splits::signed(v, currency)));
+        words.push(format!(
+            "difference {}",
+            crate::splits::spoken_signed(v, currency)
+        ));
+    }
+    Recommendation {
+        kind: RecKind::Match,
+        preview: Preview {
+            title: RecKind::Match.label(),
+            sub: Some(subject),
+            facts,
+            lines,
+            recorded: None,
+        },
+        words: words.join(", "),
+    }
 }
 
 /// A decimal string's opposite ("12.00" → "-12.00").
@@ -530,10 +612,28 @@ pub fn signed(v: Option<&str>, currency: &str) -> String {
     }
 }
 
-fn clearing_words(status: &str, date: &str) -> Option<String> {
+/// Only a person's or agent's mark can be undone. Waiting entries clear at match time.
+pub fn clearing_action(t: &Tx) -> Option<Action> {
+    t.clearing_date.as_ref()?;
+    if t.voided()
+        || t.status != "posted"
+        || t.unmatched.is_some()
+        || t.waiting_for_bank == Some(true)
+    {
+        return None;
+    }
+    match t.clearing_status.as_deref()? {
+        "cleared" if t.clearing_marked => Some(Action::SetCleared(false)),
+        "not_cleared" => Some(Action::SetCleared(true)),
+        _ => None,
+    }
+}
+
+fn clearing_words(status: &str, date: &str, marked: bool) -> Option<String> {
     let day = format_date(Some(date));
     let day = day.split(',').next().unwrap_or(&day).to_string();
     Some(match status {
+        "cleared" if marked => format!("Cleared: marked cleared on {day}"),
         "cleared" => format!("Cleared: the bank posted it on {day}"),
         "pending" => format!("Pending at the bank since {day}: seen, not posted yet"),
         "not_cleared" => {
@@ -551,6 +651,7 @@ fn split_lines(t: &Tx) -> Vec<crate::splits::Line<'_>> {
             target: &l.target,
             amount: &l.amount,
             unbacked: l.unbacked,
+            change: None,
         })
         .collect()
 }
@@ -730,7 +831,7 @@ fn split_entry_tag(state: &str) -> Option<Tag> {
     let (label, why) = match state {
         "waiting" => (
             "waiting for its bank row",
-            "This split's line counts on this account now. When this account's own bank row arrives it settles the entry: Purser matches it when certain, or you merge it.",
+            "This split's line counts on this account now. When this account's own bank row arrives, Purser matches it to the entry when certain, or you merge the two.",
         ),
         "kept" => (
             "kept",
@@ -738,7 +839,7 @@ fn split_entry_tag(state: &str) -> Option<Tag> {
         ),
         "covered_by_starting_balance" => (
             "covered by the starting balance",
-            "Dated before the account's starting balance, which already counts it: no bank row will settle it.",
+            "Dated before the account's starting balance, which already counts it: no bank row will match it.",
         ),
         "before_feed" => (
             "before the bank feed",
@@ -751,14 +852,6 @@ fn split_entry_tag(state: &str) -> Option<Tag> {
         _ => return None,
     };
     Some(Tag::new(label, why))
-}
-
-fn void_words(reason: Option<&str>) -> &'static str {
-    match reason {
-        Some("duplicate") => "Voided: duplicate",
-        Some("information_only") => "Voided: information only",
-        _ => "Voided",
-    }
 }
 
 /// Everything the register shows and offers for one row.
@@ -845,20 +938,31 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
 
     // The category cell.
     let cell = if voided {
-        let v = t.void.as_ref().expect("voided");
-        let mut words = void_words(v.reason.as_deref()).to_string();
-        if let Some(note) = v.note.as_deref().filter(|n| !n.is_empty()) {
-            words.push_str(&format!(": {note}"));
+        let note = t.void.as_ref().and_then(|v| v.note.as_deref());
+        Cell::Fixed(match note.filter(|n| !n.trim().is_empty()) {
+            Some(note) => Tag::new("Voided", note).named("Note"),
+            None => Tag::new("Voided", "It counts zero, and no sync brings it back."),
+        })
+    } else if let Some(record) = &t.merge {
+        let mut description = if record["automatic"] == true {
+            "Purser matched this bank row automatically.".to_string()
+        } else {
+            "This bank row matches the split entries it covers.".to_string()
+        };
+        for c in record["covers"].as_array().into_iter().flatten() {
+            let name = c["payee"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| c["memo"].as_str())
+                .unwrap_or("Split");
+            description.push_str(&format!(
+                " {} · {} · {}.",
+                name,
+                format_date(c["date"].as_str()),
+                money(c["amount"].as_str(), cx.currency)
+            ));
         }
-        Cell::Fixed(Tag::new(&words, "It counts zero, and no sync brings it back.").named("Voided"))
-    } else if t.merge.is_some() {
-        Cell::Fixed(
-            Tag::new(
-                "Merged",
-                "This bank row settles split entries waiting on this account: it is their record.",
-            )
-            .named("Merge record"),
-        )
+        Cell::Fixed(Tag::new("Merged", &description).named("Merge record"))
     } else if t.value_change {
         Cell::Fixed(if t.money_put_in {
             Tag::new(
@@ -867,9 +971,8 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
             )
             .act("To correct it, undo it and record the right figure.")
         } else {
-            Tag::new("Value change", "A change in this asset's value.").act(
-                "To correct it, undo it (an agent's reverse_value_change, or the REST API) and record the right figure.",
-            )
+            Tag::new("Value change", "A change in this asset's value.")
+                .act("To correct it, choose Undo asset entry and record the right figure.")
         })
     } else if t.opening_balance {
         Cell::Fixed(
@@ -948,14 +1051,8 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
             card.copied_from_amount.as_deref(),
             currency,
         );
-        if let Some((lines, words)) = recommended_lines(
-            &card.lines,
-            own_path,
-            sub,
-            Some("Click to accept, edit or say no."),
-            names,
-            currency,
-        ) {
+        if let Some((lines, words)) = recommended_lines(&card.lines, own_path, sub, names, currency)
+        {
             recommended.push(Recommendation {
                 kind: RecKind::Split,
                 preview: Preview {
@@ -963,7 +1060,7 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
                     sub: None,
                     facts: Vec::new(),
                     lines: Some(lines),
-                    hint: "",
+                    recorded: None,
                 },
                 words,
             });
@@ -980,67 +1077,28 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
                 sub: Some(subject),
                 facts,
                 lines: None,
-                hint: "Link transfer… links the two rows as one transfer.",
+                recorded: None,
             },
             words,
         });
         decisions.extend([Decision::LinkTransfer, Decision::NotATransfer]);
     }
     if let Some(m) = cx.proposed.iter().find(|m| m.posted_id == t.id) {
-        let name = m
-            .schedule_name
-            .as_deref()
-            .or(m.expected_payee.as_deref())
-            .or(m.expected_description.as_deref())
-            .unwrap_or("an expected row");
-        let subject = if m.schedule_name.is_some() {
-            format!("Pays the scheduled {name}")
-        } else {
-            format!("Settles {name}")
-        };
-        let mut facts = Vec::new();
-        let mut words = vec![subject.clone()];
-        if let Some(d) = m.expected_date.as_deref() {
-            facts.push(("Expected", format_date(Some(d))));
-            words.push(format!("expected {}", format_date(Some(d))));
-        }
-        if let Some(a) = m.expected_amount.as_deref() {
-            facts.push(("Amount", crate::splits::signed(a, currency)));
-            words.push(crate::splits::spoken_signed(a, currency));
-        }
-        if let Some(c) = m.expected_category.as_deref() {
-            let label = names.value_label(c, credit);
-            facts.push(("Category", label.clone()));
-            words.push(format!("category {label}"));
-        }
-        let lines = if m.expected_lines.is_empty() {
-            None
-        } else {
-            let sub = copied_from(m.schedule_name.as_deref(), None, None, None, currency);
-            recommended_lines(&m.expected_lines, own_path, sub, None, names, currency).map(
-                |(card, said)| {
-                    words.push(said);
-                    card
+        let amount = t.amount.as_deref().unwrap_or("0");
+        let recorded = super::recorded::Recorded::of(m, amount, &|p| names.name(p), currency);
+        recommended.push(match recorded {
+            Some(recorded) => Recommendation {
+                kind: RecKind::Match,
+                words: recorded.words.clone(),
+                preview: Preview {
+                    title: RecKind::Match.label(),
+                    sub: Some(recorded.subject.clone()),
+                    facts: Vec::new(),
+                    lines: None,
+                    recorded: Some(recorded),
                 },
-            )
-        };
-        if let Some(v) = m.variance.as_deref().filter(|v| sign(v) != 0) {
-            facts.push(("Difference", crate::splits::signed(v, currency)));
-            words.push(format!(
-                "difference {}",
-                crate::splits::spoken_signed(v, currency)
-            ));
-        }
-        recommended.push(Recommendation {
-            kind: RecKind::Match,
-            preview: Preview {
-                title: RecKind::Match.label(),
-                sub: Some(subject),
-                facts,
-                lines,
-                hint: "Match settles it; Not this one leaves the row as it is.",
             },
-            words: words.join(", "),
+            None => match_without_recorded(m, own_path, credit, names, currency),
         });
         decisions.extend([Decision::Match, Decision::NotThisOne]);
     }
@@ -1109,6 +1167,9 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
     if voided {
         actions.push(Action::Restore);
     }
+    if t.merge.as_ref().is_some_and(|r| r["merge_id"].is_string()) {
+        actions.push(Action::Unmerge);
+    }
     if t.has_linked_originals {
         actions.push(Action::Unlink);
     }
@@ -1133,6 +1194,17 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
         actions.push(Action::Delete);
     }
 
+    if t.value_change
+        && t.status == "posted"
+        && !t.has_linked_originals
+        && !voided
+        && t.amount
+            .as_deref()
+            .and_then(crate::money::Amount::parse)
+            .is_some_and(|a| a.is_positive() || a.is_negative())
+    {
+        actions.push(Action::ReverseValue);
+    }
     if find_pairs {
         actions.push(Action::FindTransferPair);
     }
@@ -1144,6 +1216,10 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
         && (t.status == "posted" || t.status == "pending")
     {
         actions.push(Action::Memo);
+    }
+    if super::correction::editable(t) && !actions.contains(&Action::Edit) {
+        actions.push(Action::Edit);
+        edit_words = "Edit transaction…";
     }
     if t.schedule.is_some() {
         actions.push(Action::OpenSchedule);
@@ -1187,7 +1263,7 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
             .clearing_status
             .as_deref()
             .zip(t.clearing_date.as_deref())
-            .and_then(|(s, d)| clearing_words(s, d).map(|w| (s.to_string(), w))),
+            .and_then(|(s, d)| clearing_words(s, d, t.clearing_marked).map(|w| (s.to_string(), w))),
         actions,
         edit_words,
         dimmed: t.status == "void" || voided,
@@ -1238,5 +1314,49 @@ impl RowView {
             parts.push(tag.spoken());
         }
         parts.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod clearing_tests {
+    use super::*;
+
+    #[test]
+    fn only_posted_free_rows_and_personal_marks_are_buttons() {
+        let mut t = Tx {
+            status: "posted".into(),
+            clearing_date: Some("2026-12-12".into()),
+            clearing_status: Some("not_cleared".into()),
+            ..Tx::default()
+        };
+        assert_eq!(clearing_action(&t), Some(Action::SetCleared(true)));
+        t.unmatched = Some("manual".into());
+        assert_eq!(clearing_action(&t), None);
+        t.unmatched = None;
+        t.waiting_for_bank = Some(true);
+        assert_eq!(clearing_action(&t), None);
+        t.waiting_for_bank = None;
+        t.status = "pending".into();
+        assert_eq!(clearing_action(&t), None);
+        t.status = "posted".into();
+        for state in ["pending", "cleared", "unknown"] {
+            t.clearing_status = Some(state.into());
+            assert_eq!(clearing_action(&t), None);
+        }
+        t.clearing_status = Some("cleared".into());
+        t.clearing_marked = true;
+        assert_eq!(clearing_action(&t), Some(Action::SetCleared(false)));
+        assert!(
+            clearing_words("cleared", "2026-12-12", true)
+                .unwrap()
+                .contains("marked cleared")
+        );
+        assert!(
+            clearing_words("cleared", "2026-12-12", false)
+                .unwrap()
+                .contains("bank posted")
+        );
+        t.clearing_date = None;
+        assert_eq!(clearing_action(&t), None);
     }
 }

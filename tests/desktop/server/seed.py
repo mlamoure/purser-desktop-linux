@@ -70,7 +70,14 @@ def money(cents: int) -> str:
 DISTINCT_NEWEST = 120
 
 
-def build_qif(rows: int, rng: random.Random) -> tuple[str, dict]:
+# --profile review: a household-sized account for looking at screens (DESIGN.md §11, review
+# captures): fewer rows, enough income that the balance stays positive, and an opening deposit.
+PROFILES = {"": {"rows": ROWS, "income_share": 0.06, "opening": None},
+            "review": {"rows": 3_000, "income_share": 0.105, "opening": "12000.00"}}
+
+
+def build_qif(rows: int, rng: random.Random, income_share: float = 0.06,
+              opening: str | None = None) -> tuple[str, dict]:
     """A bank QIF with `rows` transactions ending TODAY, the newest 7 uncleared; the newest
     DISTINCT_NEWEST on a date of their own, so the top of the register is the same everywhere."""
     days = 3650
@@ -80,9 +87,11 @@ def build_qif(rows: int, rng: random.Random) -> tuple[str, dict]:
                    for _ in range(rows - DISTINCT_NEWEST))
     dates += [TODAY - dt.timedelta(days=d) for d in range(DISTINCT_NEWEST - 1, -1, -1)]
     lines = ["!Type:Bank"]
+    if opening:
+        lines += [f"D{start.month}/{start.day}/{start.year}", f"T{opening}", "POpening balance", "N99999", "CX", "^"]
     uncleared = 0
     for i, day in enumerate(dates):
-        if rng.random() < 0.06:
+        if rng.random() < income_share:
             payee, category, (lo, hi) = rng.choice(INCOME)
         else:
             payee, category, (lo, hi) = rng.choice(PAYEES)
@@ -140,8 +149,11 @@ def main() -> int:
     ap.add_argument("--url", required=True)
     ap.add_argument("--setup-code", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--rows", type=int, default=ROWS)
+    ap.add_argument("--rows", type=int)
+    ap.add_argument("--profile", choices=sorted(PROFILES), default="")
     args = ap.parse_args()
+    profile = PROFILES[args.profile]
+    args.rows = args.rows or profile["rows"]
 
     client = Client(args.url)
     wait_ready(client)
@@ -156,7 +168,7 @@ def main() -> int:
         raise SystemExit(f"no token in POST /tokens answer: keys {sorted(created)}")
     client.token = token
 
-    qif, meta = build_qif(args.rows, random.Random(20261213))
+    qif, meta = build_qif(args.rows, random.Random(20261213), profile["income_share"], profile["opening"])
     t0 = time.monotonic()
     result = client.call("POST", "/import/qif", {
         "content": qif,

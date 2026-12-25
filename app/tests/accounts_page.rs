@@ -321,6 +321,68 @@ fn the_sidebar_has_investments_sub_headings_with_subtotals(cx: &mut TestAppConte
     );
 }
 
+/// Favorites first in the sidebar, each with its star and "Favorite" in its spoken name; the
+/// palette, where an account is picked, keeps the server's order (server #1580).
+#[gpui::test]
+fn the_sidebar_lists_favorites_first_and_the_palette_does_not(cx: &mut TestAppContext) {
+    use purser_desktop::model::{group_accounts, synthetic_accounts};
+    let mut app = open(cx);
+    let shell = app.shell.clone();
+    let sidebar = shell.read_with(app.cx, |s, _| s.sidebar().clone());
+    let state = shell.read_with(app.cx, |s, _| s.state().clone());
+    let labels = |app: &mut App| -> Vec<String> {
+        app.cx.update(|_, cx| {
+            let items = sidebar.read(cx).items(cx);
+            items
+                .iter()
+                .map(|i| i.accessible_label(&Route::Overview, None))
+                .collect()
+        })
+    };
+    let before = labels(&mut app);
+    let first = before
+        .iter()
+        .position(|l| l.starts_with("Everyday Checking"))
+        .unwrap();
+    assert!(before[first + 1].starts_with("Rainy Day Savings"));
+    let mut accounts = synthetic_accounts();
+    for a in &mut accounts {
+        a.favorite = a.name == "Rainy Day Savings";
+    }
+    state.update(app.cx, |s, cx| {
+        s.session.groups = group_accounts(&accounts);
+        cx.notify();
+    });
+    app.cx.run_until_parked();
+    let after = labels(&mut app);
+    assert_eq!(after[first], "Favorite, Rainy Day Savings, $12,500.00");
+    assert!(after[first + 1].starts_with("Everyday Checking"));
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after[first + 2..], before[first + 2..]);
+    let star =
+        |ix: usize| -> &'static str { Box::leak(format!("nav-favorite-{ix}").into_boxed_str()) };
+    assert!(app.drawn(star(first)));
+    assert!(!app.drawn(star(first + 1)));
+    // A click opens the account drawn there, and the selection stays on it when it stops being
+    // a favorite and moves down.
+    app.click_nav(first);
+    assert_eq!(app.route().title(), "Rainy Day Savings");
+    state.update(app.cx, |s, cx| {
+        s.session.groups = group_accounts(&synthetic_accounts());
+        cx.notify();
+    });
+    app.cx.run_until_parked();
+    assert_eq!(labels(&mut app), before);
+    let nav = sidebar.read_with(app.cx, |s, _| s.nav_focus().clone());
+    app.cx.update(|w, cx| w.focus(&nav, cx));
+    app.keys("k enter");
+    assert_eq!(app.route().title(), "Everyday Checking");
+    let names: Vec<String> = state.read_with(app.cx, |s, _| {
+        s.session.all_accounts().map(|a| a.name.clone()).collect()
+    });
+    assert_eq!(names[..2], ["Everyday Checking", "Rainy Day Savings"]);
+}
+
 /// The Ask popover's mode as the key that opened it (`a` asks, `c` has it change).
 fn ask_kind(mode: purser_desktop::agent::api::Mode) -> AskKind {
     match mode {

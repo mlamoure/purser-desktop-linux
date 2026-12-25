@@ -3,7 +3,7 @@
 
 use purser_desktop::commands::{
     self, CHART, COMMANDS, CommandId, Group, INPUT, LIST, LIST_NOT_TYPING, NOT_TYPING,
-    PANEL_SEPARATOR, SHELL,
+    PANEL_SEPARATOR, PERIOD_NOT_TYPING, SHELL, TREE,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -70,6 +70,7 @@ fn keys_match_design_section_6() {
         ("c", CommandId::HaveChange),
         ("p", CommandId::AskAboutPage),
         ("shift-j", CommandId::ExtendNext),
+        ("ctrl-a", CommandId::SelectAll),
         ("shift-k", CommandId::ExtendPrev),
         ("ctrl-enter", CommandId::Send),
         ("ctrl-k", CommandId::OpenPalette),
@@ -85,6 +86,8 @@ fn keys_match_design_section_6() {
         ("]", CommandId::NextScheduled),
         // §6: g folds the account page's chart (#50).
         ("g", CommandId::ToggleChart),
+        // §6: f is the account page's favorite star (#106).
+        ("f", CommandId::ToggleFavorite),
     ];
     for (key, id) in expected {
         assert!(
@@ -102,10 +105,11 @@ fn single_letter_keys_never_fire_while_typing() {
             // A list's (and a chart's, a list that also steps with ← →) element holds no
             // text field, so its single keys (j, k, [ and ]) cannot fire while typing.
             if single && s.context != LIST && s.context != LIST_NOT_TYPING && s.context != CHART {
-                assert_eq!(
-                    s.context, NOT_TYPING,
-                    "{k} ({:?}) would fire in a text field",
-                    s.id
+                assert!(
+                    [NOT_TYPING, PERIOD_NOT_TYPING].contains(&s.context),
+                    "{k} ({:?}) would fire in a text field: {}",
+                    s.id,
+                    s.context
                 );
             }
         }
@@ -119,7 +123,9 @@ fn single_letter_keys_never_fire_while_typing() {
                 LIST_NOT_TYPING,
                 INPUT,
                 PANEL_SEPARATOR,
-                CHART
+                CHART,
+                TREE,
+                PERIOD_NOT_TYPING
             ]
             .contains(&s.context),
             "{:?} uses an unknown context {}",

@@ -20,6 +20,11 @@ use crate::net::NetError;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
+/// A refused read, with the server's words when it gave any.
+fn refused(status: u16, body: &Value) -> NetError {
+    NetError::Status(status, crate::net::error_detail(body).unwrap_or_default())
+}
+
 /// Where Needs attention's reads and writes go.
 #[derive(Clone)]
 pub enum Backend {
@@ -39,6 +44,23 @@ pub fn path_with_query(path: &str, query: &[(String, String)]) -> String {
 }
 
 impl Backend {
+    /// Run one of this backend's requests and hand its answer to an async caller (GPUI). The
+    /// server's come from the network runtime; the synthetic stand-in answers at once, so an
+    /// in-process test never races a thread.
+    pub fn run<T: Send + 'static>(
+        &self,
+        request: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> async_channel::Receiver<T> {
+        match self {
+            Backend::Server(_) => crate::net::spawn(request),
+            Backend::Synthetic(_) => {
+                let (tx, rx) = async_channel::bounded(1);
+                let _ = tx.try_send(futures::executor::block_on(request));
+                rx
+            }
+        }
+    }
+
     /// A read: its body, or why it failed. A read sent with a body (the link preview) is a
     /// `POST` that changes nothing.
     pub async fn read(
@@ -57,7 +79,7 @@ impl Backend {
                         .await?
                     {
                         (s, v) if (200..300).contains(&s) => Ok(v),
-                        (s, v) => Err(NetError::Status(s, wire::error_detail(&v))),
+                        (s, v) => Err(refused(s, &v)),
                     },
                 }
             }
@@ -69,7 +91,7 @@ impl Backend {
                 if (200..300).contains(&status) {
                     Ok(v)
                 } else {
-                    Err(NetError::Status(status, wire::error_detail(&v)))
+                    Err(refused(status, &v))
                 }
             }
         }

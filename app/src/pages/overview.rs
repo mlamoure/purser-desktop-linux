@@ -1,8 +1,10 @@
 //! The Overview (issue #9): the web app's Overview (server main, `pages/Dashboard.tsx` and
-//! `pages/overview/`), part for part, without links to pages the app does not have (L9).
+//! `pages/overview/`).
 //!
-//! - **Header:** the server's ledger day in words, the bank feed line (plain text: Settings is
-//!   not in the app) and Sync now ([`super::sync_now`], shared with the Accounts list).
+//! - **Header** (`kit::page_header`, L80): Back and Forward, the title, the server's ledger day
+//!   and the bank feed line (a link to Settings › Connections) as its facts, and Sync now as
+//!   its main action ([`super::sync_now`], shared with the Accounts list).
+//! - **Finish setting up** and **New bank accounts** (administrators, `overview::checklist`).
 //! - **Net worth:** the chart kit's Net worth chart (its ranges, tiles and day cards), then the
 //!   unvested-stock scenario from `GET /networth/potential`.
 //! - **Needs attention:** the Needs attention page's model and cards in their preview form
@@ -13,7 +15,11 @@
 //! - **Coming up:** the soonest expected rows of the next 30 days, then a forecast line for up
 //!   to two checking accounts from each account's balance chart read (forecast alone): the
 //!   app computes no figure.
-//! - **Recent transactions:** the newest pending and posted rows.
+//! - **Recent transactions:** the newest pending and posted rows. A row of Recent or Coming up
+//!   opens its account's register with that row selected and in view (O2, L80).
+//!
+//! **Back** restores the page as it was left: its scroll and the rows chosen in its lists
+//! ([`OverviewView`]). A list that reads again keeps its rows, dimmed, until the answer comes.
 //!
 //! **Keyboard** (L4): Tab moves between the parts (Sync now, each chart, the Needs attention
 //! tabs and items, the two lists, their buttons); inside a part j/k (and the arrows, Home, End)
@@ -55,7 +61,6 @@ use gpui::{
     ScrollHandle, SharedString, Window, div, prelude::*, px,
 };
 use gpui_component::Selectable as _;
-use gpui_component::tooltip::Tooltip;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
@@ -91,8 +96,33 @@ struct Forecast {
     chart: Load<Rc<BalanceChart>>,
 }
 
+/// The Overview as the person left it, for Back (`Page::save_view`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverviewView {
+    pub scroll: gpui::Point<gpui::Pixels>,
+    pub coming: usize,
+    pub recent: usize,
+}
+
+/// The Including unvested lines at the foot of the Net worth card (O3): the Overview draws them
+/// through the chart's footer, so they sit inside its card.
+pub struct UnvestedView {
+    page: gpui::WeakEntity<OverviewPage>,
+}
+
+impl Render for UnvestedView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(page) = self.page.upgrade() else {
+            return div().into_any_element();
+        };
+        page.read(cx)
+            .unvested_el(self.page.clone(), cx)
+            .unwrap_or_else(|| div().into_any_element())
+    }
+}
+
 /// Which list has a row: Coming up or Recent transactions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum List {
     Coming,
     Recent,
@@ -108,6 +138,17 @@ pub struct OverviewPage {
     attention: Entity<AttentionPage>,
     sync: SyncNow,
     connections_error: Option<String>,
+    /// The checklist and New bank accounts (administrators; `None` for others or before read).
+    setup: Option<crate::overview::checklist::Setup>,
+    /// The checklist was dismissed on this computer.
+    checklist_dismissed: bool,
+    setup_epoch: u64,
+    /// The view a Back hands over, kept until the lists it names have their rows.
+    pending_view: Option<OverviewView>,
+    /// The lists reading again over rows already shown (drawn dimmed meanwhile).
+    refreshing: std::collections::HashSet<List>,
+    /// The Including unvested lines, drawn at the Net worth card's foot.
+    unvested: Entity<UnvestedView>,
     potential: Load<Potential>,
     unvested_open: bool,
     budgets: Load<Vec<Budget>>,
@@ -124,6 +165,7 @@ pub struct OverviewPage {
     recent_focus: FocusHandle,
     coming_sel: usize,
     recent_sel: usize,
+    recent_bounds: ScrollHandle,
     live: HashMap<Read, live::Subscription>,
     glows: Glows,
     glow_timer: Option<gpui::Task<()>>,
@@ -135,6 +177,8 @@ pub struct OverviewPage {
     focused_part: Option<usize>,
     /// The split card a recent split row shows on hover and keyboard focus (decision 210).
     split_cards: SplitCards,
+    /// The schedule icons' tab stops (S8).
+    schedule_focus: crate::pages::register_row::IconFocus,
     /// Coming up's planned rows by transaction id: (the row's date when read, its occurrence's
     /// date), from their schedules' occurrences.
     occurrences: HashMap<String, (String, Option<String>)>,
@@ -160,6 +204,15 @@ impl OverviewPage {
         })
         .detach();
         cx.observe(&state, |this, _, cx| this.connect(cx)).detach();
+        let me = cx.entity().downgrade();
+        let unvested = cx.new(|_| UnvestedView { page: me });
+        net_worth.update(cx, |c, cx| c.set_footer(Some(unvested.clone().into()), cx));
+        let checklist_dismissed = state
+            .read(cx)
+            .config
+            .config_dir
+            .as_deref()
+            .is_some_and(crate::overview::checklist::dismissed);
         let mut this = OverviewPage {
             state,
             source: None,
@@ -169,6 +222,12 @@ impl OverviewPage {
             attention,
             sync: SyncNow::default(),
             connections_error: None,
+            setup: None,
+            checklist_dismissed,
+            setup_epoch: 0,
+            pending_view: None,
+            refreshing: Default::default(),
+            unvested,
             potential: Load::Idle,
             unvested_open: false,
             budgets: Load::Idle,
@@ -185,6 +244,7 @@ impl OverviewPage {
             recent_focus: cx.focus_handle().tab_stop(true),
             coming_sel: 0,
             recent_sel: 0,
+            recent_bounds: ScrollHandle::new(),
             live: HashMap::new(),
             glows: Glows::default(),
             glow_timer: None,
@@ -192,6 +252,7 @@ impl OverviewPage {
             scroll: ScrollHandle::new(),
             focused_part: None,
             split_cards: SplitCards::default(),
+            schedule_focus: Default::default(),
             occurrences: HashMap::new(),
             occurrence_reads: Default::default(),
         };
@@ -237,10 +298,15 @@ impl OverviewPage {
     fn signed_out(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.source = None;
+        self.setup_epoch += 1;
+        self.setup = None;
         self.live.clear();
         self.sync.clear();
         self.glows.clear();
         self.potential = Load::Idle;
+        self.unvested.update(cx, |_, cx| cx.notify());
+        self.pending_view = None;
+        self.refreshing.clear();
         self.budgets = Load::Idle;
         self.budget = Load::Idle;
         self.schedules = Load::Idle;
@@ -263,6 +329,7 @@ impl OverviewPage {
         };
         // The web card's read: the month to the ledger day, the five largest categories.
         let request = Request::Spending {
+            accounts: vec![],
             start: day.month_start(),
             end: day.clone(),
             limit: 5,
@@ -279,6 +346,7 @@ impl OverviewPage {
                 let chart = cx.new(|cx| {
                     let mut c = ChartView::new(request, state, cx);
                     c.set_title(Some(title), cx);
+                    c.set_empty(Some("No spending yet this month.".into()), cx);
                     c
                 });
                 self.spending = Some(chart);
@@ -334,7 +402,10 @@ impl OverviewPage {
                 let result = result.map_err(|e| {
                     // A revoked grant or a changed identity is the app's to handle.
                     this.state.update(cx, |s, cx| s.request_failed(&e, cx));
-                    e.to_string()
+                    // The person reads a sentence; the server's own text goes to the log.
+                    let (sentence, raw) = crate::kit::notice::error_sentence(&e);
+                    log::warn!("overview read {} failed: {raw}", r.path());
+                    sentence
                 });
                 this.landed(&r, result, false, cx);
             })
@@ -372,8 +443,18 @@ impl OverviewPage {
             Read::Budgets => loading(&mut self.budgets),
             Read::BudgetStatus(_) => loading(&mut self.budget),
             Read::Schedules => loading(&mut self.schedules),
-            Read::Expected { offset: 0, .. } => loading(&mut self.expected),
-            Read::Recent => loading(&mut self.recent),
+            Read::Expected { offset: 0, .. } => {
+                if matches!(self.expected, Load::Ready(_)) {
+                    self.refreshing.insert(List::Coming);
+                }
+                loading(&mut self.expected)
+            }
+            Read::Recent => {
+                if matches!(self.recent, Load::Ready(_)) {
+                    self.refreshing.insert(List::Recent);
+                }
+                loading(&mut self.recent)
+            }
             _ => {}
         }
     }
@@ -440,12 +521,33 @@ impl OverviewPage {
             Read::Connections => match parse::<Vec<crate::accounts::ApiConnection>>(result) {
                 Ok(c) => {
                     self.sync.set_connections(c);
+                    if let Some(api) = self.state.read(cx).api.clone() {
+                        self.setup_epoch += 1;
+                        let epoch = self.setup_epoch;
+                        let rx = crate::net::spawn(async move {
+                            crate::overview::checklist::load(&api).await
+                        });
+                        cx.spawn(async move |weak, cx| {
+                            let status = rx.recv().await.ok().flatten();
+                            weak.update(cx, |p, cx| {
+                                if p.setup_epoch == epoch {
+                                    p.setup = status;
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    }
                     self.connections_error = None;
                 }
                 Err(e) if self.sync.connections().is_empty() => self.connections_error = Some(e),
                 Err(_) => {}
             },
-            Read::Potential => set(&mut self.potential, parse(result)),
+            Read::Potential => {
+                set(&mut self.potential, parse(result));
+                self.unvested.update(cx, |_, cx| cx.notify());
+            }
             Read::Budgets => {
                 set(&mut self.budgets, parse(result));
                 // With several active budgets no one of them is "the" budget.
@@ -528,22 +630,31 @@ impl OverviewPage {
                         );
                     }
                     Ok(page) => {
+                        self.refreshing.remove(&List::Coming);
                         let mut rows = page.items;
                         rows.reverse();
                         self.set_rows(List::Coming, rows, change, cx);
+                        self.apply_pending_view();
                         self.read_occurrences(cx);
                         // A changed plan moves the forecast too.
                         if change {
                             self.read_forecasts(cx);
                         }
                     }
-                    Err(e) => set(&mut self.expected, Err(e)),
+                    Err(e) => {
+                        self.refreshing.remove(&List::Coming);
+                        set(&mut self.expected, Err(e))
+                    }
                 }
             }
-            Read::Recent => match parse::<TxnPage>(result) {
-                Ok(page) => self.set_rows(List::Recent, page.items, change, cx),
-                Err(e) => set(&mut self.recent, Err(e)),
-            },
+            Read::Recent => {
+                self.refreshing.remove(&List::Recent);
+                match parse::<TxnPage>(result) {
+                    Ok(page) => self.set_rows(List::Recent, page.items, change, cx),
+                    Err(e) => set(&mut self.recent, Err(e)),
+                }
+                self.apply_pending_view();
+            }
             Read::Schedule(id) => {
                 self.occurrence_reads.remove(id);
                 // A failed read leaves the row asked about without its date.
@@ -1040,9 +1151,31 @@ impl OverviewPage {
         let ix = ix.min(n - 1);
         match list {
             List::Coming => self.coming_sel = ix,
-            List::Recent => self.recent_sel = ix,
+            List::Recent => {
+                self.recent_sel = ix;
+                self.reveal_recent();
+            }
         }
         cx.notify();
+    }
+
+    // The page owns the scroll. Measure the variable-height rows inside the list
+    // (child zero is its header) so a wrapped memo never throws off End or Home.
+    fn reveal_recent(&self) {
+        let Some(row) = self.recent_bounds.bounds_for_item(self.recent_sel + 1) else {
+            return;
+        };
+        let view = self.scroll.bounds();
+        let delta = if row.top() < view.top() {
+            view.top() - row.top()
+        } else if row.bottom() > view.bottom() {
+            view.bottom() - row.bottom()
+        } else {
+            return;
+        };
+        let mut offset = self.scroll.offset();
+        offset.y += delta;
+        self.scroll.set_offset(offset);
     }
 
     fn step(&mut self, list: List, delta: isize, cx: &mut Context<Self>) {
@@ -1088,15 +1221,55 @@ impl OverviewPage {
             agent_panel::ask(kind, anchor.into_iter().collect(), window, cx);
             return;
         }
+        // A row opens its account's register at that row, selected and in view (O2); a forecast
+        // line opens the account.
+        let row_id = match list {
+            List::Coming => match self.coming_items().get(self.coming_sel) {
+                Some(Coming::Row(i)) => self.rows(List::Coming).get(*i).map(|t| t.id.clone()),
+                _ => None,
+            },
+            List::Recent => self
+                .rows(List::Recent)
+                .get(self.recent_sel)
+                .map(|t| t.id.clone()),
+        };
         report::event(
             cx,
             "item_opened",
             serde_json::json!({"page": "overview", "list": format!("{list:?}"), "item": item,
-                               "route": route.as_ref().map(Route::kind)}),
+                               "route": route.as_ref().map(Route::kind), "transaction": row_id}),
         );
-        if let Some(route) = route {
-            shell::navigate(route, window, cx);
+        match (route, row_id) {
+            (Some(route), Some(id)) => shell::open_transaction(route, &id, window, cx),
+            (Some(route), None) => shell::navigate(route, window, cx),
+            _ => {}
         }
+    }
+
+    /// Put the saved view back once the lists it names have their rows.
+    fn apply_pending_view(&mut self) {
+        let Some(v) = self.pending_view.clone() else {
+            return;
+        };
+        let ready = |l: &Load<Vec<Txn>>| !matches!(l, Load::Idle | Load::Loading);
+        if !(ready(&self.recent) && (ready(&self.expected) || self.today.is_none())) {
+            return;
+        }
+        self.pending_view = None;
+        self.coming_sel = v.coming.min(self.coming_items().len().saturating_sub(1));
+        self.recent_sel = v.recent.min(self.len(List::Recent).saturating_sub(1));
+        self.scroll.set_offset(v.scroll);
+    }
+
+    /// Dismiss the checklist, remembered on this computer.
+    fn dismiss_checklist(&mut self, cx: &mut Context<Self>) {
+        self.checklist_dismissed = true;
+        if let Some(dir) = self.state.read(cx).config.config_dir.clone()
+            && let Err(e) = crate::overview::checklist::dismiss(&dir)
+        {
+            log::warn!("could not remember the dismissed checklist: {e}");
+        }
+        cx.notify();
     }
 
     fn sync_now(&mut self, cx: &mut Context<Self>) {
@@ -1162,6 +1335,31 @@ impl OverviewPage {
         )
     }
 
+    /// The rows chosen in Coming up and Recent transactions (tests).
+    pub fn chosen(&self) -> (usize, usize) {
+        (self.coming_sel, self.recent_sel)
+    }
+
+    /// Choose a row of Recent transactions, as j/k would (tests).
+    pub fn choose_recent(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.select(List::Recent, ix, cx);
+    }
+
+    /// The ids of Recent transactions' rows (tests).
+    pub fn recent_ids(&self) -> Vec<String> {
+        self.rows(List::Recent)
+            .iter()
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    /// Show the setup cards for `setup`, as an administrator's reads would (tests: the synthetic
+    /// data has no administrator's reads).
+    pub fn show_setup(&mut self, setup: crate::overview::checklist::Setup, cx: &mut Context<Self>) {
+        self.setup = Some(setup);
+        cx.notify();
+    }
+
     /// The bank feed line, for the in-process tests.
     pub fn feed_words(&self) -> Option<String> {
         words::feed_line(
@@ -1187,6 +1385,44 @@ impl Focusable for OverviewPage {
 impl Page for OverviewPage {
     fn route(&self) -> Route {
         Route::Overview
+    }
+
+    fn parts(&self) -> Vec<gpui::EntityId> {
+        vec![self.attention.entity_id()]
+    }
+
+    fn draws_header(&self) -> bool {
+        true
+    }
+
+    fn save_view(&self, _window: &Window, _cx: &App) -> Option<crate::pages::ViewState> {
+        Some(crate::pages::ViewState::new(OverviewView {
+            scroll: self.scroll.offset(),
+            coming: self.coming_sel,
+            recent: self.recent_sel,
+        }))
+    }
+
+    fn restore_view(
+        &mut self,
+        view: crate::pages::ViewState,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(v) = view.take::<OverviewView>() {
+            self.pending_view = Some(v);
+            self.apply_pending_view();
+            cx.notify();
+        }
+    }
+
+    /// Sync now from the palette or another region (S6): the page's own button's action.
+    fn run_command(&mut self, id: CommandId, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if id == CommandId::SyncNow && self.sync.offers() {
+            self.sync_now(cx);
+            return true;
+        }
+        false
     }
 
     fn commands(&self) -> &'static [CommandId] {
@@ -1297,13 +1533,47 @@ impl Page for OverviewPage {
 
 // ---- drawing --------------------------------------------------------------------------------------
 
+/// A checklist step's link, by the step's id (a test selector, so a fixed name).
+fn step_link(id: &str) -> &'static str {
+    match id {
+        "key" => "overview-step-key-go",
+        "feed" => "overview-step-feed-go",
+        "map" => "overview-step-map-go",
+        _ => "overview-step-agent-go",
+    }
+}
+
 /// The date and amount columns' least widths (#9); each list measures them from the UI font
 /// (`date_amount_widths`, L52).
 const DATE_W: f32 = 64.0;
 const AMOUNT_W: f32 = 130.0;
-/// The Recent list's category and account columns: fixed, their words end in an ellipsis.
+/// The Recent list's word columns (O4, §17.4 tables): payee and category grow together up to a
+/// maximum width each, so the category stays beside its payee and the rest of a wide window
+/// lies before the account; their words end in an ellipsis.
 const CATEGORY_W: f32 = 170.0;
 const ACCOUNT_W: f32 = 150.0;
+const PAYEE_MAX: f32 = 22.0;
+const CATEGORY_MAX: f32 = 18.0;
+
+fn payee_col<E: Styled>(d: E) -> E {
+    d.flex_1().min_w(px(180.0)).max_w(gpui::rems(PAYEE_MAX))
+}
+
+/// What is left of a wide row once payee and category have their maximum, before the account:
+/// it grows only after them.
+fn rest_col<E: Styled>(mut d: E) -> E {
+    d.style().flex_grow = Some(0.001);
+    d.style().flex_shrink = Some(1.0);
+    d.style().flex_basis = Some(gpui::relative(0.).into());
+    d
+}
+
+fn category_col<E: Styled>(d: E) -> E {
+    d.flex_1()
+        .min_w(px(CATEGORY_W))
+        .max_w(gpui::rems(CATEGORY_MAX))
+        .flex_shrink_0()
+}
 
 /// The date ("Sep 14") and amount columns in the window's UI font: up to six figures, an
 /// estimate's "≈ −" (Coming up, semibold) or a sign (Recent, medium).
@@ -1336,6 +1606,7 @@ impl OverviewPage {
         let t = tokens(cx);
         div()
             .id(id)
+            .debug_selector(move || id.to_string())
             .role(Role::Region)
             .aria_label(label)
             .flex()
@@ -1404,6 +1675,8 @@ impl OverviewPage {
             .rounded_md()
             .border_2()
             .border_color(ui::focus_border(focused, cx))
+            // Reading again: the rows stay, dimmed, until the answer (§17.4 Feedback).
+            .when(self.refreshing.contains(&list), |d| d.opacity(0.6))
     }
 
     /// One row of a list: focusable by a click or assistive technology, glowing when changed.
@@ -1417,9 +1690,17 @@ impl OverviewPage {
         glow_id: Option<&str>,
         now: Instant,
         reduced_motion: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let t = tokens(cx);
+        // Announced as selected only while its list has the focus: a list that lands with a
+        // selected row pulls a screen reader away from where the person is.
+        let focused = match list {
+            List::Coming => &self.coming_focus,
+            List::Recent => &self.recent_focus,
+        }
+        .contains_focused(window, cx);
         let selected = ix
             == match list {
                 List::Coming => self.coming_sel,
@@ -1445,7 +1726,7 @@ impl OverviewPage {
             .aria_label(label)
             .aria_position_in_set(ix + 1)
             .aria_size_of_set(n)
-            .aria_selected(selected)
+            .aria_selected(selected && focused)
             .when(selected, |d| d.aria_active_descendant())
             .flex()
             .items_center()
@@ -1489,7 +1770,7 @@ impl OverviewPage {
     }
 
     fn header_el(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = tokens(cx);
+        use crate::kit::page_header::PageHeader;
         let feed = words::feed_line(
             &self
                 .sync
@@ -1499,75 +1780,230 @@ impl OverviewPage {
                 .collect::<Vec<_>>(),
             sync_now::unix_now(),
         );
+        let mut header = PageHeader::new("Overview");
+        if let Some(day) = self.today.as_deref().map(words::long_date) {
+            header = header.fact_el(div().id("overview-date").child(day));
+        }
+        // The bank feed line links to Settings › Connections, as the web's does; its exact time
+        // is its tooltip and part of its name.
+        if let Some((line, at)) = feed {
+            let exact = at.and_then(crate::accounts::local_clock_words);
+            let name = match &exact {
+                Some(e) => format!("{line} ({e}), Connections"),
+                None => format!("{line}, Connections"),
+            };
+            let mut b = ui::button("overview-feed", line.clone()).accessibility_label(name);
+            if let Some(e) = exact {
+                b = b.tooltip(e);
+            }
+            header = header.fact_el(ui::tagged(
+                "overview-feed",
+                ui::on_press(b, |w, cx| {
+                    shell::navigate(
+                        Route::Settings {
+                            section: "connections".into(),
+                        },
+                        w,
+                        cx,
+                    )
+                }),
+            ));
+        }
+        if let Some(b) = self.sync.button() {
+            header = header.action(ui::tagged(
+                "page-sync-now",
+                ui::on_press(b, Self::pressed(cx, |this, _, cx| this.sync_now(cx))),
+            ));
+        }
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                ui::heading("page-title", 1, "Overview")
-                                    .text_xl()
-                                    .font_weight(gpui::FontWeight::BOLD),
-                            )
-                            .when_some(self.today.as_deref().map(words::long_date), |d, w| {
-                                d.child(
-                                    div()
-                                        .id("overview-date")
-                                        .text_sm()
-                                        .text_color(hsla(t.text_secondary))
-                                        .child(w),
-                                )
-                            }),
+            .child(header)
+            .when_some(self.connections_error.clone(), |d, e| {
+                d.child(
+                    crate::kit::notice::Notice::error(
+                        "overview-feed-error",
+                        "Could not load the bank connections. Check the connection to your server and try again.",
                     )
-                    // The bank feed line: plain text, its exact time on hover (the web links to
-                    // Settings → Connections, which the app does not have, L9).
-                    .when_some(feed, |d, (words, at)| {
-                        let exact = at.and_then(crate::accounts::local_clock_words);
-                        d.child(
-                            div()
-                                .id("overview-feed")
-                                .role(Role::Status)
-                                .aria_label(match &exact {
-                                    Some(e) => format!("{words} ({e})"),
-                                    None => words.clone(),
-                                })
-                                .text_sm()
-                                .text_color(hsla(t.text_secondary))
-                                .when_some(exact, |d, e| {
-                                    d.tooltip(move |w, cx| Tooltip::new(e.clone()).build(w, cx))
-                                })
-                                .child(words),
-                        )
-                    })
-                    .when_some(self.connections_error.clone(), |d, e| {
-                        d.child(Self::state_line(
-                            "overview-feed-error",
-                            format!("Could not load bank connections: {e}"),
-                            true,
-                            cx,
-                        ))
-                    })
-                    .when_some(self.sync.button(), |d, b| {
-                        d.child(ui::tagged(
-                            "page-sync-now",
-                            ui::on_press(b, Self::pressed(cx, |this, _, cx| this.sync_now(cx))),
-                        ))
-                    }),
-            )
+                    .details(e)
+                    .action(
+                        "Try again",
+                        Self::pressed(cx, |this, _, cx| this.read(Read::Connections, cx)),
+                    ),
+                )
+            })
             .children(self.sync.result_el(cx))
     }
 
-    fn unvested_el(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// "Finish setting up" (O1): each open step with its reason and a link to it, Dismiss
+    /// remembered; then "New bank accounts" (O5) naming each account waiting to be mapped.
+    fn setup_el(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        use crate::overview::checklist;
+        let t = tokens(cx);
+        let Some(setup) = &self.setup else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if !self.checklist_dismissed && setup.checklist_open() {
+            let items = setup.items.iter().map(|item| {
+                let route = item.route.clone();
+                let badge = |done: bool| {
+                    div()
+                        .px_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .border_1()
+                        .border_color(hsla(if done { t.positive } else { t.warning }))
+                        .text_color(hsla(if done { t.positive } else { t.warning }))
+                        .child(if done { "done" } else { "to do" })
+                };
+                div()
+                    .id(SharedString::from(format!("overview-step-{}", item.id)))
+                    .role(Role::ListItem)
+                    .aria_label(format!(
+                        "{}, {}",
+                        item.label,
+                        if item.done { "done" } else { "to do" }
+                    ))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_sm()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(badge(item.done))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .when(item.done, |d| {
+                                        d.line_through().text_color(hsla(t.text_secondary))
+                                    })
+                                    .child(item.label.clone()),
+                            )
+                            .when(!item.done, |d| {
+                                let id = step_link(item.id);
+                                d.child(ui::tagged(
+                                    id,
+                                    ui::on_press(ui::button(id, item.action), move |w, cx| {
+                                        shell::navigate(route.clone(), w, cx)
+                                    }),
+                                ))
+                            }),
+                    )
+                    .when_some(item.detail.clone().filter(|_| !item.done), |d, detail| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(hsla(t.text_secondary))
+                                .child(detail),
+                        )
+                    })
+            });
+            out.push(
+                Self::card("overview-checklist", "Finish setting up", cx)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                ui::heading("overview-checklist-title", 2, "Finish setting up")
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .flex_1(),
+                            )
+                            .child(ui::tagged(
+                                "overview-checklist-dismiss",
+                                ui::on_press(
+                                    ui::button("overview-checklist-dismiss", "Dismiss"),
+                                    Self::pressed(cx, |this, _, cx| this.dismiss_checklist(cx)),
+                                ),
+                            )),
+                    )
+                    .child(div().text_sm().text_color(hsla(t.text_secondary)).child(
+                        "These setup steps are still open on this instance. The card goes \
+                             away when all are done.",
+                    ))
+                    .child(
+                        div()
+                            .id("overview-checklist-items")
+                            .role(Role::List)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children(items),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let waiting = setup.new_accounts();
+        if !waiting.is_empty() {
+            let (title, sentence) = checklist::new_accounts_words(waiting.len());
+            out.push(
+                Self::card("overview-new-accounts", "New bank accounts", cx)
+                    .child(
+                        ui::heading("overview-new-accounts-title", 2, title)
+                            .font_weight(gpui::FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(hsla(t.text_secondary))
+                            .child(sentence),
+                    )
+                    .child(
+                        div()
+                            .id("overview-new-accounts-list")
+                            .role(Role::List)
+                            .flex()
+                            .flex_col()
+                            .children(waiting.iter().enumerate().map(|(i, a)| {
+                                let name = match &a.bank {
+                                    Some(b) => format!("{} · {b}", a.name),
+                                    None => a.name.clone(),
+                                };
+                                div()
+                                    .id(("overview-new-account", i))
+                                    .role(Role::ListItem)
+                                    .aria_label(name.clone())
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .py_1()
+                                    .border_t_1()
+                                    .border_color(hsla(t.border))
+                                    .text_sm()
+                                    .child(div().min_w_0().child(name))
+                                    .child(ui::on_press(
+                                        ui::button(
+                                            SharedString::from(format!("overview-map-{i}")),
+                                            "Map or ignore",
+                                        ),
+                                        |w, cx| {
+                                            shell::navigate(
+                                                Route::Settings {
+                                                    section: "connections".into(),
+                                                },
+                                                w,
+                                                cx,
+                                            )
+                                        },
+                                    ))
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    fn unvested_el(&self, this: gpui::WeakEntity<Self>, cx: &App) -> Option<gpui::AnyElement> {
         let t = tokens(cx);
         if let Load::Failed(e) = &self.potential {
             return Some(
@@ -1622,7 +2058,7 @@ impl OverviewPage {
                     d.child(div().text_xs().text_color(hsla(t.warning)).child(s))
                 })
                 .child(
-                    div().child(ui::tagged(
+                    div().flex().child(ui::tagged(
                         "overview-unvested-toggle",
                         ui::button("overview-unvested-toggle", u.summary.clone())
                             .accessibility_label(format!(
@@ -1632,13 +2068,14 @@ impl OverviewPage {
                             ))
                             .selected(open)
                             .map(|b| {
-                                ui::on_press(
-                                    b,
-                                    Self::pressed(cx, |this, _, cx| {
+                                ui::on_press(b, move |_, cx| {
+                                    this.update(cx, |this, cx| {
                                         this.unvested_open = !this.unvested_open;
+                                        this.unvested.update(cx, |_, cx| cx.notify());
                                         cx.notify();
-                                    }),
-                                )
+                                    })
+                                    .ok();
+                                })
                             }),
                     )),
                 )
@@ -1692,6 +2129,7 @@ impl OverviewPage {
                         Some(&tx.id),
                         now,
                         reduced_motion,
+                        window,
                         cx,
                     )
                     .child(
@@ -1751,10 +2189,21 @@ impl OverviewPage {
                 }
                 Coming::Forecast(i) => {
                     let (words, warn) = self.forecast_words(*i).unwrap_or_default();
-                    self.row_el(List::Coming, ix, n, label, None, now, reduced_motion, cx)
-                        .text_color(hsla(if warn { t.warning } else { t.text_secondary }))
-                        .when(warn, |d| d.font_weight(gpui::FontWeight::MEDIUM))
-                        .child(words)
+                    self.row_el(
+                        List::Coming,
+                        ix,
+                        n,
+                        label,
+                        None,
+                        now,
+                        reduced_motion,
+                        window,
+                        cx,
+                    )
+                    .text_color(hsla(if warn { t.warning } else { t.text_secondary }))
+                    .when(warn, |d| d.font_weight(gpui::FontWeight::MEDIUM))
+                    // A long line wraps inside the card.
+                    .child(div().flex_1().min_w_0().child(words))
                 }
             };
             list = list.child(el);
@@ -1825,26 +2274,30 @@ impl OverviewPage {
         let rows = &rows;
         let n = rows.len();
         let (date_w, amount_w) = date_amount_widths(window, cx);
-        let mut list = self.list_el(List::Recent, window, cx).child(
-            div()
-                .flex()
-                .gap_3()
-                .px_2()
-                .text_xs()
-                .text_color(hsla(t.text_secondary))
-                .child(div().w(date_w).flex_shrink_0().child("Date"))
-                .child(div().flex_1().child("Payee"))
-                .child(div().w(px(CATEGORY_W)).flex_shrink_0().child("Category"))
-                .child(div().w(px(ACCOUNT_W)).flex_shrink_0().child("Account"))
-                .child(
-                    div()
-                        .w(amount_w)
-                        .flex_shrink_0()
-                        .flex()
-                        .justify_end()
-                        .child("Amount"),
-                ),
-        );
+        let mut list = self
+            .list_el(List::Recent, window, cx)
+            .track_scroll(&self.recent_bounds)
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .px_2()
+                    .text_xs()
+                    .text_color(hsla(t.text_secondary))
+                    .child(div().w(date_w).flex_shrink_0().child("Date"))
+                    .child(payee_col(div()).child("Payee"))
+                    .child(category_col(div()).child("Category"))
+                    .child(rest_col(div()))
+                    .child(div().w(px(ACCOUNT_W)).flex_shrink_0().child("Account"))
+                    .child(
+                        div()
+                            .w(amount_w)
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .child("Amount"),
+                    ),
+            );
         for (ix, tx) in rows.iter().enumerate() {
             let view = words::across_accounts(tx, &self.names);
             let name = self.row_name(tx);
@@ -1899,39 +2352,35 @@ impl OverviewPage {
                 Some((text, None)) => Some(SharedString::from(text.to_string())),
                 _ => None,
             };
-            let cat_el = div()
-                .id(SharedString::from(format!("overview-recent-category-{ix}")))
-                .w(px(CATEGORY_W))
-                .flex_shrink_0()
-                .min_w_0()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .when_some(tip, |d, tip| {
-                    d.overflow_hidden().tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
-                    })
+            let cat_el = category_col(
+                div().id(SharedString::from(format!("overview-recent-category-{ix}"))),
+            )
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .when_some(tip, |d, tip| {
+                d.overflow_hidden().tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
                 })
-                .map(|d| match category.clone() {
-                    Some((_, Some(_))) => d.children(split_cell),
-                    Some((text, None)) => {
-                        d.child(div().min_w_0().max_w_full().truncate().child(text))
-                    }
-                    None if !tx.needs_review => d.child("—"),
-                    None => d,
-                })
-                .when(tx.needs_review, |d| {
-                    d.child(
-                        div()
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .border_1()
-                            .border_color(hsla(t.warning))
-                            .text_color(hsla(t.warning))
-                            .child("Needs review"),
-                    )
-                });
+            })
+            .map(|d| match category.clone() {
+                Some((_, Some(_))) => d.children(split_cell),
+                Some((text, None)) => d.child(div().min_w_0().max_w_full().truncate().child(text)),
+                None if !tx.needs_review => d.child("—"),
+                None => d,
+            })
+            .when(tx.needs_review, |d| {
+                d.child(
+                    div()
+                        .px_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .border_1()
+                        .border_color(hsla(t.warning))
+                        .text_color(hsla(t.warning))
+                        .child("Needs review"),
+                )
+            });
             list = list.child(
                 self.row_el(
                     List::Recent,
@@ -1941,6 +2390,7 @@ impl OverviewPage {
                     Some(&tx.id),
                     now,
                     reduced_motion,
+                    window,
                     cx,
                 )
                 .child(
@@ -1958,9 +2408,7 @@ impl OverviewPage {
                         .child(words::short_day(&tx.date)),
                 )
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
+                    payee_col(div())
                         .flex()
                         .flex_col()
                         .child(
@@ -1970,39 +2418,25 @@ impl OverviewPage {
                                 .items_center()
                                 .gap_2()
                                 .when_some(Self::schedule_mark(tx), |d, m| {
-                                    // Its explainer on the row's keyboard focus when the row
-                                    // shows no split card (L61).
-                                    let focus_card = ix == self.recent_sel
-                                        && self.recent_focused(window, cx)
-                                        && keyboard.is_none();
+                                    // Its explainer under the pointer and while the icon
+                                    // itself holds the focus (L61, S8).
+                                    let focus = self.schedule_focus.handle(&tx.id, cx);
                                     d.child(crate::pages::register_row::schedule_icon(
                                         format!("overview-recent-{ix}-schedule"),
                                         &m,
-                                        focus_card,
+                                        Some(&focus),
+                                        window,
                                         cx,
                                     ))
                                 })
+                                // The agent's pin is its icon (O4), named for a screen reader.
                                 .when_some(pin, |d, thread| {
-                                    let payee = name.clone();
-                                    d.child(
-                                        ui::button(
-                                            SharedString::from(format!("overview-pin-{ix}")),
-                                            "Pinned",
-                                        )
-                                        .accessibility_label(format!(
-                                            "Open agent request about {payee}"
-                                        ))
-                                        .map(|b| {
-                                            ui::on_press(b, move |window, cx| {
-                                                agent_panel::show_thread(
-                                                    Some(thread.clone()),
-                                                    false,
-                                                    window,
-                                                    cx,
-                                                )
-                                            })
-                                        }),
-                                    )
+                                    d.child(crate::pages::register_row::pin_icon(
+                                        format!("overview-pin-{ix}"),
+                                        &name,
+                                        thread,
+                                        cx,
+                                    ))
                                 })
                                 .children(previous.payee.clone().map(|p| {
                                     div()
@@ -2026,6 +2460,19 @@ impl OverviewPage {
                                             .text_color(hsla(t.agent))
                                             .child(agent.clone()),
                                     )
+                                })
+                                // Pending beside the payee, so the amounts stay in line (O4).
+                                .when(tx.status == "pending", |d| {
+                                    d.child(
+                                        div()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .text_xs()
+                                            .border_1()
+                                            .border_color(hsla(t.border))
+                                            .text_color(hsla(t.text_secondary))
+                                            .child("Pending"),
+                                    )
                                 }),
                         )
                         .children(
@@ -2035,6 +2482,7 @@ impl OverviewPage {
                         ),
                 )
                 .child(cat_el)
+                .child(rest_col(div()))
                 .child({
                     let account: SharedString =
                         self.account_name(tx).unwrap_or_else(|| "—".into()).into();
@@ -2072,18 +2520,7 @@ impl OverviewPage {
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .when(positive, |d| d.text_color(hsla(t.positive)))
                                 .child(amount),
-                        )
-                        .when(tx.status == "pending", |d| {
-                            d.child(
-                                div()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .text_xs()
-                                    .border_1()
-                                    .border_color(hsla(t.border))
-                                    .child("Pending"),
-                            )
-                        }),
+                        ),
                 ),
             );
         }
@@ -2105,8 +2542,37 @@ impl OverviewPage {
         };
         Self::card("overview-recent", "Recent transactions", cx)
             .child(
-                ui::heading("overview-recent-title", 2, "Recent transactions")
-                    .font_weight(gpui::FontWeight::SEMIBOLD),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        ui::heading("overview-recent-title", 2, "Recent transactions")
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .flex_1(),
+                    )
+                    .child(ui::tagged(
+                        "overview-transactions",
+                        ui::on_press(
+                            ui::button("overview-transactions", "All transactions"),
+                            |w, cx| {
+                                shell::navigate(
+                                    Route::Transactions {
+                                        query: String::new(),
+                                    },
+                                    w,
+                                    cx,
+                                )
+                            },
+                        ),
+                    ))
+                    .when(n == 0, |d| {
+                        d.child(ui::on_press(
+                            ui::button("overview-import", "Import"),
+                            |w, cx| shell::navigate(Route::Import, w, cx),
+                        ))
+                    }),
             )
             .when_some(state, |d, (w, failed)| {
                 d.child(Self::state_line("overview-recent-state", w, failed, cx))
@@ -2148,12 +2614,14 @@ impl Render for OverviewPage {
         let part = self.focused_part(window, cx);
         if part != self.focused_part {
             self.focused_part = part;
-            if let Some(ix) = part {
+            if part == Some(4) {
+                self.reveal_recent();
+            } else if let Some(ix) = part {
                 self.scroll.scroll_to_item(ix);
             }
         }
         let offers_sync = self.sync.offers();
-        let unvested = self.unvested_el(cx);
+        let setup = self.setup_el(cx);
         div()
             .id("page")
             .role(Role::Main)
@@ -2170,14 +2638,13 @@ impl Render for OverviewPage {
                 d.on_action(cx.listener(|this, _: &SyncAct, _, cx| this.sync_now(cx)))
             })
             .child(self.header_el(cx))
+            .children(setup)
             .child(
                 div()
                     .id("overview-net-worth")
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(self.net_worth.clone())
-                    .children(unvested),
+                    .child(self.net_worth.clone()),
             )
             .child(self.attention.clone())
             .child(
@@ -2191,6 +2658,20 @@ impl Render for OverviewPage {
                             .flex_1()
                             .min_w(px(320.))
                             .child(s)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(ui::on_press(
+                                        ui::button("overview-report", "View spending"),
+                                        |w, cx| shell::navigate(Route::Spending, w, cx),
+                                    ))
+                                    .child(ui::on_press(
+                                        ui::button("overview-budgets", "Budgets"),
+                                        |w, cx| shell::navigate(Route::Budgets, w, cx),
+                                    )),
+                            )
                     }))
                     .child(self.coming_el(window, cx)),
             )

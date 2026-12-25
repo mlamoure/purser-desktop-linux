@@ -65,6 +65,20 @@ fn every_package_uses_the_one_app_id() {
     );
 }
 
+/// The icon is the web app's drawing (server decision 429): the P in white on Purser's green.
+#[test]
+fn the_icon_is_pursers_own() {
+    let svg = read(&format!("packaging/linux/{APP_ID}.svg"));
+    for part in [
+        r##"<rect width="32" height="32" rx="7" fill="#046c3d"/>"##,
+        r#"d="M11 24V8h7.2c3.2 0 5.3 2 5.3 5s-2.1 5-5.3 5H14.6v6z""#,
+        r##"stroke="#ffffff" stroke-width="2.6""##,
+        r#"width="128" height="128""#,
+    ] {
+        assert!(svg.contains(part), "the icon has {part}");
+    }
+}
+
 #[test]
 fn the_shipped_crate_is_a_workspace_member() {
     let env = read("packaging/app.env");

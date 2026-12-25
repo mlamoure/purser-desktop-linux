@@ -22,7 +22,19 @@ use gpui_component::input::{InputEvent, Textarea, TextareaState};
 pub enum AskEvent {
     /// Cancel, Esc, or sent: the shell closes the popover.
     Close,
+    /// "+ add another item": the shell closes the popover and picks one more item for it.
+    AddItem,
 }
+
+/// What the person typed in Ask, kept until it is sent or they go to another page (the web's
+/// retained draft): closing Ask and opening it again on the same page brings the words back.
+struct AskDraft {
+    /// The page it was typed on, as the web names it (`View::route`).
+    route: String,
+    text: String,
+}
+
+impl gpui::Global for AskDraft {}
 
 pub struct AskPopover {
     pub mode: Mode,
@@ -47,18 +59,37 @@ impl AskPopover {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8));
-        if let Some(t) = text {
+        let route = view.as_ref().map(|v| v.route.clone()).unwrap_or_default();
+        // A suggested change brings its own words; otherwise the words typed on this page come
+        // back, and a draft from another page is dropped.
+        let kept = cx
+            .try_global::<AskDraft>()
+            .filter(|d| d.route == route)
+            .map(|d| d.text.clone());
+        if let Some(t) = text.or(kept) {
             input.update(cx, |s, cx| s.set_value(t, window, cx));
+        } else if cx.has_global::<AskDraft>() {
+            cx.remove_global::<AskDraft>();
         }
-        cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter {
-                secondary: true, ..
-            } = ev
-            {
-                this.send(window, cx);
-            }
-        })
+        cx.subscribe_in(
+            &input,
+            window,
+            move |this, input, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => this.send(window, cx),
+                InputEvent::Change => {
+                    let text = input.read(cx).value().to_string();
+                    cx.set_global(AskDraft {
+                        route: route.clone(),
+                        text,
+                    });
+                }
+                _ => {}
+            },
+        )
         .detach();
+        store.update(cx, |s, cx| s.load_questions(cx));
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         input.update(cx, |s, cx| s.focus(window, cx));
         let mut items = items;
@@ -115,7 +146,13 @@ impl AskPopover {
                 this.update(cx, |p, cx| {
                     p.sending = false;
                     match r {
-                        Ok(_) => cx.emit(AskEvent::Close),
+                        Ok(_) => {
+                            // Sent: the words are spent.
+                            if cx.has_global::<AskDraft>() {
+                                cx.remove_global::<AskDraft>();
+                            }
+                            cx.emit(AskEvent::Close)
+                        }
                         Err(e) => p.error = Some(e),
                     }
                     cx.notify();
@@ -137,6 +174,12 @@ impl Render for AskPopover {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let store = self.store.read(cx);
+        let questions = store
+            .questions
+            .as_ref()
+            .map(|q| q.suggestions(self.mode, self.items.iter().map(|a| &a.api)))
+            .unwrap_or_default()
+            .to_vec();
         let name = store.agent_name();
         let connected = store.agent_state() == Some(api::AgentState::Connected);
         let title = words::popover_title(self.mode, &name);
@@ -205,6 +248,15 @@ impl Render for AskPopover {
                             )
                     })),
             )
+            .when(self.items.len() < api::MAX_ANCHORS, |d| {
+                d.child(
+                    div().flex().child(ui::tagged(
+                        "ask-add-item",
+                        crate::kit::controls::link("ask-add-item", "+ add another item")
+                            .on_press(ui::pressed(cx, |_, _, cx| cx.emit(AskEvent::AddItem))),
+                    )),
+                )
+            })
             .child(agent_view::mode_switch(
                 "ask-mode",
                 self.mode,
@@ -221,6 +273,40 @@ impl Render for AskPopover {
                     .ok();
                 },
             ))
+            .when(!questions.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("ask-questions")
+                        .role(Role::List)
+                        .aria_label("Starting questions")
+                        .max_h(px(108.0))
+                        .overflow_scroll()
+                        .items_start()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(questions.into_iter().enumerate().map(|(ix, text)| {
+                            let id = format!("ask-question-{ix}");
+                            div()
+                                .flex_shrink_0()
+                                .debug_selector(move || format!("ask-question-{ix}"))
+                                .child(ui::button(id, text.clone()).on_press(ui::pressed(
+                                    cx,
+                                    move |this, window, cx| {
+                                        if this.sending {
+                                            return;
+                                        }
+                                        this.input.update(cx, |input, cx| {
+                                            input.set_value(text.clone(), window, cx);
+                                            input.focus(window, cx);
+                                        });
+                                        this.error = None;
+                                        cx.notify();
+                                    },
+                                )))
+                        })),
+                )
+            })
             .child(Textarea::new(&self.input).aria_label("Your message"))
             .child(agent_view::note("ask-helper", helper, cx))
             .when(!connected, |d| {

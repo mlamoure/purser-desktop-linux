@@ -96,7 +96,7 @@ impl Fake {
                     "syn-match-1",
                     "Streaming plan",
                     json!({"expected_id": "syn-exp-1", "posted_id": "syn-post-1",
-                           "account": "Everyday Checking", "label": "Streaming plan",
+                           "account": "assets.checking", "label": "Streaming plan",
                            "expected_date": "2026-12-08", "expected_amount": "-15.99",
                            "posted_date": "2026-12-09", "posted_amount": "-16.49",
                            "variance": "-0.50", "posted_description": "FABRIKAM STREAMING",
@@ -108,7 +108,7 @@ impl Fake {
                     "syn-match-2",
                     "Gym membership",
                     json!({"expected_id": "syn-exp-2", "posted_id": "syn-post-2",
-                           "account": "Everyday Checking", "label": "Gym membership",
+                           "account": "assets.checking", "label": "Gym membership",
                            "expected_date": "2026-12-10", "expected_amount": "-45.00",
                            "posted_date": "2026-12-10", "posted_amount": "-45.00",
                            "variance": "0", "posted_description": "ALPINE SKI HOUSE GYM"}),
@@ -119,7 +119,7 @@ impl Fake {
                     "syn-match-3",
                     "Car insurance",
                     json!({"expected_id": "syn-exp-3", "posted_id": "syn-post-3",
-                           "account": "Everyday Checking", "label": "Car insurance",
+                           "account": "assets.checking", "label": "Car insurance",
                            "expected_date": "2026-12-01", "expected_amount": "-1060.00",
                            "posted_date": "2026-11-30", "posted_amount": "-472.87",
                            "variance": "587.13", "posted_description": "TAILSPIN INSURANCE",
@@ -131,7 +131,7 @@ impl Fake {
                     "syn-pair-1",
                     "Everyday Checking → Rainy Day Savings, $500.00",
                     json!({"outgoing_id": "syn-out-1", "incoming_id": "syn-in-1",
-                           "from_account": "Everyday Checking", "to_account": "Rainy Day Savings",
+                           "from_account": "assets.checking", "to_account": "assets.savings",
                            "amount": "500.00", "outgoing_date": "2026-12-04",
                            "incoming_date": "2026-12-05", "date_gap_days": 1,
                            "outgoing_description": "ONLINE TRANSFER", "incoming_description": "DEPOSIT"}),
@@ -141,7 +141,7 @@ impl Fake {
                     "schedule",
                     "syn-sched-sugg-1",
                     "Litware Books, monthly, $12.99",
-                    json!({"account": "Northwind Rewards Card", "payee": "Litware Books",
+                    json!({"account": "liabilities.northwind_card", "payee": "Litware Books",
                            "rrule": "FREQ=MONTHLY;BYMONTHDAY=3", "dtstart": "2027-01-03",
                            "amount": "-12.99", "amount_type": "fixed"}),
                     json!({"count": 6, "first": "2026-07-03", "last": "2026-12-03",
@@ -151,7 +151,7 @@ impl Fake {
                     "trade_rule",
                     "syn-trade-1",
                     "Mark Contoso Brokerage buys as securities trades",
-                    json!({"account": "Contoso Brokerage", "account_id": "syn-brokerage",
+                    json!({"account": "assets.contoso_brokerage", "account_id": "syn-brokerage",
                            "match_field": "description", "match_mode": "prefix",
                            "match_text": "BUY ", "direction": "debit"}),
                     json!({"count": 2, "projected_matches": 4}),
@@ -160,7 +160,7 @@ impl Fake {
                     "sign_change",
                     "syn-sign-1",
                     "The bank re-sent 2 transactions with the opposite sign",
-                    json!({"account": "Northwind Rewards Card", "account_id": "syn-card",
+                    json!({"account": "liabilities.northwind_card", "account_id": "syn-card",
                            "feed_invert": false, "count": 2, "skipped": 2, "imported": 0,
                            "pairs": [{"date": "2026-12-02", "was": "-42.10", "now": "42.10", "original_id": "syn-t-1", "outcome": "skipped"},
                                      {"date": "2026-12-03", "was": "-9.75", "now": "9.75", "original_id": "syn-t-2", "outcome": "skipped"}]}),
@@ -352,7 +352,7 @@ impl Fake {
                 "confirmed_automatically",
                 "Confirmed automatically",
                 "done",
-                "Settled by a schedule's rule, or matched to its split entry, in the last 7 days. Nothing to decide.",
+                "Matched by a schedule's rule, or to a split entry, in the last 7 days. Nothing to decide.",
                 (self.confirmed.len() + self.attached.len()) as u32,
                 0,
                 json!([]),
@@ -390,14 +390,35 @@ impl Fake {
     ) -> (u16, Value) {
         let q = |k: &str| query.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         let ok = |v: Value| (200, v);
+        if let Some(asked) = path.strip_prefix("/payees?") {
+            return ok(crate::payees::synthetic(asked));
+        }
         match path {
             "/attention/summary" => ok(self.summary()),
-            "/accounts" => ok(json!(
-                crate::model::synthetic_accounts()
-                    .iter()
-                    .map(|a| json!({"id": a.id, "name": a.name}))
-                    .collect::<Vec<_>>()
-            )),
+            "/accounts" => {
+                let shown: Vec<String> = crate::model::synthetic_accounts()
+                    .into_iter()
+                    .map(|a| a.id)
+                    .collect();
+                ok(json!(
+                    crate::model::synthetic_api_accounts()
+                        .iter()
+                        .filter(|a| shown.contains(&a.id))
+                        .map(|a| json!({"id": a.id, "name": a.name, "path": a.path}))
+                        .collect::<Vec<_>>()
+                ))
+            }
+            "/matching/proposed" => ok(json!([
+                {"id": "syn-proposal-1", "expected_id": "syn-exp-1", "posted_id": "syn-post-1",
+                 "schedule_name": "Streaming plan", "expected_category": "expenses.subscriptions",
+                 "expected_lines": []},
+            ])),
+            "/categories" => ok(json!([
+                {"path": "expenses.dining", "name": "Dining"},
+                {"path": "expenses.dining.coffee", "name": "Coffee"},
+                {"path": "expenses.books", "name": "Books"},
+                {"path": "expenses.subscriptions", "name": "Subscriptions"},
+            ])),
             "/matching/unmatched" => ok(Value::Array(self.bills.clone())),
             "/transactions/review-summary" => ok(json!({
                 "accounts": self.review.iter().map(|(id, name, u, _, a)| json!({
@@ -541,10 +562,13 @@ impl Fake {
                 };
                 self.bills.remove(ix);
                 let remind = (*action == "remind").then(|| "2026-12-14".to_string());
-                (
-                    200,
-                    json!({"transaction_id": id, "date": TODAY, "status": "done", "remind_on": remind}),
-                )
+                let mut out = json!({"transaction_id": id, "date": TODAY, "status": "done",
+                                     "remind_on": remind});
+                if *action == "link" {
+                    out["bank_text"] = json!({"schedule_id": "syn-sched-1", "accepted": false,
+                                              "offer": "LUCERNE UTIL ONLINE PMT"});
+                }
+                (200, out)
             }
             ("POST", ["suggestions", id, "decide"]) => {
                 let decision = body
@@ -561,6 +585,15 @@ impl Fake {
                 if card["kind"] == "match" && decision == "accept" && card["id"] == "syn-match-1" {
                     out["amount_match_offer"] = json!({"confirmed": 3, "schedule_id": "syn-sched-2", "suggested_percent": "5"});
                     out["price_change_offer"] = json!({"schedule_id": "syn-sched-2", "from_amount": "-15.99", "to_amount": "-16.49"});
+                }
+                // The card asking about the payee: its schedule did not take the bank's text.
+                if card["kind"] == "match"
+                    && decision == "accept"
+                    && card["draft"]["reason"] == "payee"
+                {
+                    out["match"] = json!({"id": "syn-match-made", "state": "confirmed",
+                        "bank_text": {"schedule_id": card["draft"]["schedule_id"], "accepted": false,
+                                      "offer": card["draft"]["posted_description"]}});
                 }
                 if card["kind"] == "trade_rule" && decision == "accept" {
                     out["rule"] = json!({"id": "syn-new-rule"});
@@ -584,9 +617,12 @@ impl Fake {
                 self.confirmed.retain(|c| c["match_id"] != *id);
                 (200, json!({"match_id": id}))
             }
-            ("POST", ["matching", "match"]) => {
-                (200, json!({"id": "syn-match-made", "state": "confirmed"}))
-            }
+            ("POST", ["matching", "match"]) => (
+                200,
+                json!({"id": "syn-match-made", "state": "confirmed",
+                           "bank_text": {"schedule_id": "syn-sched-2", "accepted": false,
+                                         "offer": "EXAMPLE STRM 0042"}}),
+            ),
             ("PATCH", ["schedules", _]) => (200, json!({})),
             ("POST", ["rules", _, "state"]) => (200, json!({})),
             ("POST", ["attention", "dismiss"]) => {

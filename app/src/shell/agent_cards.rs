@@ -11,6 +11,7 @@ use crate::agent::api::AgentState;
 use crate::agent::store::{AgentStore, Completion};
 use crate::agent::{time, words};
 use crate::appearance::{hsla, tokens};
+use crate::kit::notice::{self, Notice};
 use crate::report;
 use crate::shell::{agent_panel, agent_view};
 use crate::ui;
@@ -19,7 +20,7 @@ use gpui::{
     App, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
     Render, Role, SharedString, Window, div, prelude::*, px,
 };
-use gpui_component::Selectable as _;
+use gpui_component::Disableable as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopoverKind {
@@ -52,6 +53,11 @@ pub struct AgentPopover {
     error: Option<String>,
     skill_tab: bool,
     copied: bool,
+    /// Whether the person is an administrator (`None` until `/auth/me` answers): the token
+    /// link and Not now are theirs.
+    admin: Option<bool>,
+    /// Not now's question is open: hide the agent tools for everyone?
+    hiding: bool,
 }
 
 impl EventEmitter<CardEvent> for AgentPopover {}
@@ -66,6 +72,18 @@ impl AgentPopover {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         let focus = cx.focus_handle().tab_stop(true);
         window.focus(&focus, cx);
+        if kind == PopoverKind::Connect {
+            let this = cx.entity().downgrade();
+            store.update(cx, |s, cx| {
+                s.read_admin(cx, move |admin, cx| {
+                    this.update(cx, |p, cx| {
+                        p.admin = admin;
+                        cx.notify();
+                    })
+                    .ok();
+                })
+            });
+        }
         AgentPopover {
             kind,
             store,
@@ -75,7 +93,30 @@ impl AgentPopover {
             error: None,
             skill_tab: false,
             copied: false,
+            admin: None,
+            hiding: false,
         }
+    }
+
+    /// Not now → Hide agent tools: the agent tools go for everyone; Settings brings them back.
+    fn hide_tools(&mut self, cx: &mut Context<Self>) {
+        self.busy = true;
+        self.error = None;
+        let this = cx.entity().downgrade();
+        self.store.update(cx, |s, cx| {
+            s.hide_tools(cx, move |r, cx| {
+                this.update(cx, |p, cx| {
+                    p.busy = false;
+                    match r {
+                        Ok(()) => cx.emit(CardEvent::Close),
+                        Err(e) => p.error = Some(e),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+        });
+        cx.notify();
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
@@ -155,9 +196,30 @@ impl AgentPopover {
                             .child(ui::heading("connect-step-1", 3, "Give your agent access").font_weight(gpui::FontWeight::SEMIBOLD))
                             .child(agent_view::note(
                                 "connect-token",
-                                "A token decides what it can read and change. A Purser admin creates one in Purser’s Settings, under Agents & API.",
+                                "A token decides what it can read and change.",
                                 cx,
-                            )),
+                            ))
+                            // An administrator goes to API tokens; anyone else asks one (the web).
+                            .child(if self.admin == Some(false) {
+                                agent_view::note("connect-ask-admin", ASK_ADMIN_FOR_TOKEN, cx).into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .child(ui::tagged(
+                                        "connect-create-token",
+                                        crate::kit::controls::link("connect-create-token", "Create a token…").on_press(
+                                            ui::pressed(cx, |_, w, cx| {
+                                                cx.emit(CardEvent::Close);
+                                                crate::shell::navigate(
+                                                    crate::nav::Route::Settings { section: "agents".into() },
+                                                    w,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ))
+                                    .into_any_element()
+                            }),
                     ),
             )
             .child(
@@ -173,18 +235,16 @@ impl AgentPopover {
                             .flex_col()
                             .gap_2()
                             .child(ui::heading("connect-step-2", 3, "Tell your agent how to connect to the Purser UI").font_weight(gpui::FontWeight::SEMIBOLD))
-                            .child(
-                                div()
-                                    .id("connect-tabs")
-                                    .flex()
-                                    .gap_1()
-                                    .role(Role::RadioGroup)
-                                    .aria_label("Connect instructions")
-                                    .child(ui::tagged("connect-tab-instructions", ui::button("connect-tab-instructions", "Instructions").selected(!skill)
-                                        .on_press(ui::pressed(cx, |this, _, cx| { this.skill_tab = false; cx.notify(); }))))
-                                    .child(ui::tagged("connect-tab-skill", ui::button("connect-tab-skill", "Skill").selected(skill)
-                                        .on_press(ui::pressed(cx, |this, _, cx| { this.skill_tab = true; cx.notify(); })))),
-                            )
+                            // Instructions or Skill: the kit's segmented control.
+                            .child(div().flex().child(crate::kit::controls::segmented(
+                                "connect-tabs",
+                                &[(false, "Instructions"), (true, "Skill")],
+                                skill,
+                                crate::kit::controls::chosen(cx, |this: &mut Self, v, _, cx| {
+                                    this.skill_tab = v;
+                                    cx.notify();
+                                }),
+                            )))
                             .when(!skill, |d| {
                                 d.child(
                                     div()
@@ -400,17 +460,107 @@ impl Render for AgentPopover {
             })
             .child(body)
             .when_some(self.error.clone(), |d, e| {
-                d.child(agent_view::error_line("agent-popover-error", e, cx))
+                d.child(if notice::offers_sign_in(&e) {
+                    Notice::error("agent-popover-error", e).into_any_element()
+                } else {
+                    agent_view::error_line("agent-popover-error", e, cx).into_any_element()
+                })
             })
-            .child(
-                div().flex().justify_end().child(ui::tagged(
-                    "agent-popover-close",
-                    ui::button("agent-popover-close", "Close")
-                        .on_press(ui::pressed(cx, |_, _, cx| cx.emit(CardEvent::Close))),
-                )),
-            )
+            .child(self.footer(kind, cx))
     }
 }
+
+impl AgentPopover {
+    /// The buttons at the foot: Close; on the connect steps an administrator's Not now instead,
+    /// which asks first and then hides the agent tools for everyone (the web's).
+    fn footer(&mut self, kind: PopoverKind, cx: &mut Context<Self>) -> Div {
+        let t = tokens(cx);
+        let not_now = kind == PopoverKind::Connect
+            && self.admin == Some(true)
+            && self.store.read(cx).enabled();
+        let close = || {
+            ui::tagged(
+                "agent-popover-close",
+                crate::kit::controls::button(
+                    "agent-popover-close",
+                    "Close",
+                    crate::kit::controls::Kind::Standard,
+                )
+                .on_press(ui::pressed(cx, |_, _, cx| cx.emit(CardEvent::Close))),
+            )
+        };
+        let mut foot = div()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .items_center()
+            .gap_2()
+            .pt_3()
+            .border_t_1()
+            .border_color(hsla(t.border));
+        if !not_now {
+            return foot.child(close());
+        }
+        if !self.hiding {
+            return foot.child(ui::tagged(
+                "connect-not-now",
+                crate::kit::controls::button(
+                    "connect-not-now",
+                    "Not now",
+                    crate::kit::controls::Kind::Standard,
+                )
+                .on_press(ui::pressed(cx, |this, _, cx| {
+                    this.hiding = true;
+                    cx.notify();
+                })),
+            ));
+        }
+        let busy = self.busy;
+        let cancel = ui::tagged(
+            "connect-hide-cancel",
+            crate::kit::controls::button(
+                "connect-hide-cancel",
+                "Cancel",
+                crate::kit::controls::Kind::Standard,
+            )
+            .disabled(busy)
+            .on_press(ui::pressed(cx, |this, _, cx| {
+                this.hiding = false;
+                cx.notify();
+            })),
+        )
+        .into_any_element();
+        let hide = ui::tagged(
+            "connect-hide",
+            crate::kit::controls::button(
+                "connect-hide",
+                "Hide agent tools",
+                crate::kit::controls::Kind::Destructive,
+            )
+            .disabled(busy)
+            .on_press(ui::pressed(cx, |this, _, cx| this.hide_tools(cx))),
+        )
+        .into_any_element();
+        foot = foot.child(
+            div()
+                .id("connect-hide-question")
+                .role(Role::Status)
+                .aria_label(HIDE_QUESTION)
+                .w_full()
+                .text_xs()
+                .text_color(hsla(t.text_secondary))
+                .child(HIDE_QUESTION),
+        );
+        foot.child(crate::kit::dialog::buttons(Some(hide), cancel))
+    }
+}
+
+/// Not now's question (the web's words).
+const HIDE_QUESTION: &str =
+    "Hide the agent tools for everyone? You can turn them back on in Settings.";
+
+/// The connect steps' words for a person who cannot create a token (the web's).
+const ASK_ADMIN_FOR_TOKEN: &str = "Ask a Purser admin to create a token for your agent.";
 
 /// The working strip above the page: one line per claimed change request.
 pub fn working_strip(store: &Entity<AgentStore>, cx: &App) -> Option<Div> {

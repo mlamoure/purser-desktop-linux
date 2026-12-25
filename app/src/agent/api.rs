@@ -122,6 +122,8 @@ pub enum ApiAnchor {
         label: Option<String>,
     },
     Chart {
+        #[serde(flatten)]
+        fields: Map<String, Value>,
         chart: String,
         range: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,6 +136,56 @@ pub enum ApiAnchor {
         series: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+    },
+    // Keep all investment dimensions (scope, period, benchmark, etc.) when reading
+    // a thread and using its anchors again in a suggested request.
+    Figure {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+    },
+    PerformanceBreakdown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+    },
+    Holding {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+    },
+    Lot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+    },
+    Allocation {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+    },
+    TaxSummary {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+    },
+    Sale {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+    },
+    SellEstimate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
     },
     Page {
         route: String,
@@ -153,6 +205,14 @@ impl ApiAnchor {
             ApiAnchor::BudgetLine { .. } => "budget_line",
             ApiAnchor::ScheduleItem { .. } => "schedule_item",
             ApiAnchor::Chart { .. } => "chart",
+            ApiAnchor::Figure { .. } => "figure",
+            ApiAnchor::PerformanceBreakdown { .. } => "performance_breakdown",
+            ApiAnchor::Holding { .. } => "holding",
+            ApiAnchor::Lot { .. } => "lot",
+            ApiAnchor::Allocation { .. } => "allocation",
+            ApiAnchor::TaxSummary { .. } => "tax_summary",
+            ApiAnchor::Sale { .. } => "sale",
+            ApiAnchor::SellEstimate { .. } => "sell_estimate",
             ApiAnchor::Page { .. } => "page",
         }
     }
@@ -164,6 +224,14 @@ impl ApiAnchor {
             | ApiAnchor::BudgetLine { label, .. }
             | ApiAnchor::ScheduleItem { label, .. }
             | ApiAnchor::Chart { label, .. }
+            | ApiAnchor::Figure { label, .. }
+            | ApiAnchor::PerformanceBreakdown { label, .. }
+            | ApiAnchor::Holding { label, .. }
+            | ApiAnchor::Lot { label, .. }
+            | ApiAnchor::Allocation { label, .. }
+            | ApiAnchor::TaxSummary { label, .. }
+            | ApiAnchor::Sale { label, .. }
+            | ApiAnchor::SellEstimate { label, .. }
             | ApiAnchor::Page { label, .. } => label.as_deref(),
         }
     }
@@ -171,9 +239,9 @@ impl ApiAnchor {
     /// What a chip says when the anchor carries no label of its own.
     pub fn display(&self) -> String {
         match (self.label(), self) {
-            (Some(l), _) => l.to_string(),
+            (Some(l), _) => super::words::label_words(l),
             (None, ApiAnchor::Page { title, .. }) => title.clone(),
-            (None, a) => a.kind().replace('_', " "),
+            (None, a) => super::words::field_name(a.kind()),
         }
     }
 
@@ -182,6 +250,75 @@ impl ApiAnchor {
         match self {
             ApiAnchor::Transaction { transaction_id, .. } => Some(transaction_id),
             _ => None,
+        }
+    }
+
+    /// The holding this anchor names, if it names one (holding pins, #1341 2c).
+    pub fn holding(&self) -> Option<HoldingRef> {
+        match self {
+            ApiAnchor::Holding { fields, .. } => Some(HoldingRef {
+                symbol: fields.get("symbol")?.as_str()?.to_string(),
+                account_id: fields
+                    .get("account_id")
+                    .and_then(|a| a.as_str())
+                    .map(String::from),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// GET /agent-requests/questions. A missing kind or empty mode offers no suggestions.
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+pub struct StartingQuestions(BTreeMap<String, Questions>);
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Questions {
+    question: Vec<String>,
+    change: Vec<String>,
+}
+
+impl StartingQuestions {
+    pub fn suggestions<'a>(
+        &self,
+        mode: Mode,
+        mut anchors: impl Iterator<Item = &'a ApiAnchor>,
+    ) -> &[String] {
+        let Some(first) = anchors.next() else {
+            return &[];
+        };
+        let questions = if anchors.next().is_some() {
+            self.0.get("many")
+        } else {
+            let variant = match first {
+                ApiAnchor::Chart { chart, .. } => Some(chart.as_str()),
+                ApiAnchor::Allocation { fields, .. } => fields.get("view").and_then(Value::as_str),
+                ApiAnchor::TaxSummary { fields, .. } => fields.get("part").and_then(Value::as_str),
+                ApiAnchor::Sale { fields, .. }
+                    if fields
+                        .get("disposition_id")
+                        .and_then(Value::as_str)
+                        .is_none() =>
+                {
+                    Some("no_lot")
+                }
+                ApiAnchor::Lot { fields, .. }
+                    if fields.get("lot_id").and_then(Value::as_str).is_none() =>
+                {
+                    Some("not_in_a_lot")
+                }
+                _ => None,
+            };
+            variant
+                .and_then(|key| self.0.get(&format!("{}.{key}", first.kind())))
+                .or_else(|| self.0.get(first.kind()))
+        };
+        match (questions, mode) {
+            (Some(q), Mode::Question) => &q.question,
+            (Some(q), Mode::Change) => &q.change,
+            _ => &[],
         }
     }
 }
@@ -290,10 +427,21 @@ pub struct ThreadItem {
     pub follow_up: bool,
     #[serde(default)]
     pub transaction_ids: Vec<String>,
+    /// The holdings the thread is about (#1341 2c): a symbol, of one account or across them.
+    #[serde(default)]
+    pub holdings: Vec<HoldingRef>,
     #[serde(default)]
     pub answered_at: Option<String>,
     #[serde(default)]
     pub seen_at: Option<String>,
+}
+
+/// A holding a thread names: its symbol and, for one account's holding, the account.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct HoldingRef {
+    pub symbol: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
 }
 
 impl ThreadItem {
@@ -525,6 +673,7 @@ pub struct ClearOut {
 /// Every path the integration reads or writes, built in one place so the fake server, the
 /// polling fallback and the live client agree on them byte for byte.
 pub mod routes {
+    pub const QUESTIONS: &str = "/agent-requests/questions";
     pub const SUMMARY: &str = "/agent-requests/summary";
     pub const CONFIG: &str = "/config/agent-ui";
     pub const CREATE: &str = "/agent-requests";

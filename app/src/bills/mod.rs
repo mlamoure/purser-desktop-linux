@@ -36,7 +36,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn from_net(e: NetError) -> Self {
+    pub(crate) fn from_net(e: NetError) -> Self {
         let words = match &e {
             NetError::Status(_, detail) if !detail.is_empty() => detail.clone(),
             other => other.to_string(),
@@ -63,10 +63,7 @@ impl Backend {
                     net: None,
                 })?;
                 s.handle(method, &path, body.as_ref())
-                    .map_err(|(_, detail)| Failure {
-                        words: detail,
-                        net: None,
-                    })
+                    .map_err(|(status, detail)| Failure::from_net(NetError::Status(status, detail)))
             }
             Backend::Server(grant) => {
                 let m = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| Failure {

@@ -516,7 +516,10 @@ fn pointer_only_walkthrough(cx: &mut TestAppContext) {
     assert!(!app.keys_open());
 
     // A group header folds its accounts; an account opens its page.
-    app.click("nav-3"); // All accounts
+    let nav = |offset: usize| -> &'static str {
+        Box::leak(format!("nav-{}", Route::SECTIONS.len() + offset).into_boxed_str())
+    };
+    app.click(nav(0)); // All accounts
     assert_eq!(app.route(), Route::Accounts);
     app.click("page-item-1"); // Banking's header, then its first account
     assert!(matches!(app.route(), Route::Account { ref name, .. } if name == "Everyday Checking"));
@@ -526,17 +529,19 @@ fn pointer_only_walkthrough(cx: &mut TestAppContext) {
         app.cx.update(|_, cx| sidebar.read(cx).items(cx).len())
     };
     let before = count(&mut app);
-    app.click("nav-4"); // Banking
+    app.click(nav(1)); // Banking
     assert_eq!(
         count(&mut app),
         before - 2,
         "Banking folded its two accounts"
     );
-    app.click("nav-4");
+    app.click(nav(1));
     assert_eq!(count(&mut app), before);
 
-    // Sign out: the session's accounts go, and so does the account page.
-    app.click("sign-out");
+    // Sign out, from the account row's menu: the session's accounts go, and so does the
+    // account page.
+    app.click("sidebar-user");
+    app.click("menu-sign-out");
     let shell = app.shell.clone();
     let connection = app
         .cx
@@ -562,6 +567,10 @@ fn palette_lists_shared_commands_for_the_page(cx: &mut TestAppContext) {
         "Needs attention",
         "Bills & income",
         "Accounts",
+        "Transactions",
+        "Spending",
+        "Investments",
+        "Budgets",
         "Everyday Checking",
         "Ask Agent",
         "Have Agent change…",
@@ -644,6 +653,21 @@ fn the_palette_list_is_built_from_the_registry(cx: &mut TestAppContext) {
     );
     let unique: std::collections::HashSet<_> = names.iter().collect();
     assert_eq!(unique.len(), names.len());
+    // Go to: the pages, Accounts, Search and the accounts first, Settings' sections last (L112).
+    let at = |name: &str| names.iter().position(|n| *n == name).expect("listed");
+    let first = [
+        "Settings",
+        "Accounts",
+        "Search…",
+        "Everyday Checking",
+        "Add account…",
+        "Settings › Connections",
+    ];
+    assert!(first.map(at).is_sorted(), "{names:?}");
+    assert!(
+        at("Search…") < 11,
+        "in view when the palette opens: {names:?}"
+    );
 }
 
 #[gpui::test]
@@ -714,7 +738,10 @@ fn with_no_server_the_connect_screen_takes_the_window(cx: &mut TestAppContext) {
     assert_eq!(app.step(), Step::Link { error: None });
     assert!(app.drawn("connect-continue"));
     assert!(!app.drawn("sidebar-search"), "no pages before signing in");
-    assert!(!app.drawn("sign-out"));
+    assert!(
+        !app.drawn("sidebar-user"),
+        "no account row before signing in"
+    );
 
     // The palette and the page and agent keys do nothing here (the link field has the
     // focus, so `?` is text in it).
@@ -826,14 +853,14 @@ fn copy_logs_puts_the_bug_report_on_the_clipboard(cx: &mut TestAppContext) {
         .expect("a logs_copied event");
     assert_eq!(event["bytes"], copied.len());
     assert!(
-        app.drawn("status-notice"),
-        "the status line says the logs were copied"
+        app.drawn("shell-notice"),
+        "a notice over the page says the logs were copied"
     );
     // The notice goes by itself.
     app.cx
         .executor()
         .advance_clock(std::time::Duration::from_secs(7));
     app.cx.run_until_parked();
-    assert!(!app.drawn("status-notice"));
+    assert!(!app.drawn("shell-notice"));
     std::fs::remove_dir_all(state).unwrap();
 }

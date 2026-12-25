@@ -398,9 +398,8 @@ fn pointer_creates_a_schedule_with_split_lines(cx: &mut TestAppContext) {
     let lines = app.cx.update(|_, cx| sheet.read(cx).form.lines.lines.len());
     assert_eq!(lines, 3);
     app.click("bills-line-2-remove");
-    app.click("bills-form-advanced");
     app.choose("payee_match", "contains");
-    app.fill("bills-form-payee_match_text", "LUCERNE UTIL");
+    app.fill("bills-text-0", "LUCERNE UTIL");
     let sheet = app.sheet().unwrap();
     let why = app.cx.update(|_, cx| {
         let f = &sheet.read(cx).form;
@@ -431,6 +430,194 @@ fn pointer_creates_a_schedule_with_split_lines(cx: &mut TestAppContext) {
         .1;
     assert!(name.contains("semi-monthly on the 13 & 28"), "{name}");
     assert!(name.contains("estimated minus $95.00"), "{name}");
+}
+
+/// The form's three groups, everything in view: no part of it waits behind a disclosure, and the
+/// split is one button until it is opened (purser#1622).
+#[gpui::test]
+fn the_form_is_three_groups_with_nothing_hidden(cx: &mut TestAppContext) {
+    use purser_desktop::bills::form;
+    let mut app = open(cx);
+    app.keys("n");
+    let top = |app: &mut App, s: &'static str| app.cx.debug_bounds(s).expect(s).top();
+    let tops = [
+        "bills-group-what",
+        "bills-group-when",
+        "bills-group-matching",
+    ]
+    .map(|s| top(&mut app, s));
+    assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
+    assert_eq!(form::WHAT_IT_IS.0, "What it is");
+    assert_eq!(form::WHEN, "When it happens");
+    assert_eq!(
+        form::HOW_MATCHED.0,
+        "How Purser matches it to a transaction"
+    );
+    for field in [
+        "bills-form-account",
+        "bills-form-memo",
+        "bills-form-date_type",
+        "bills-form-payee_match",
+        "bills-form-amount_match",
+        "bills-form-match_days",
+        "bills-bank-text-words",
+    ] {
+        assert!(app.drawn(field), "{field}");
+    }
+    assert!(!app.drawn("bills-line-add"));
+    app.click("bills-form-split");
+    assert!(app.drawn("bills-line-0-amount") && app.drawn("bills-line-add"));
+    app.click("bills-line-clear");
+    assert!(
+        app.drawn("bills-form-split") && !app.drawn("bills-line-0-amount"),
+        "Remove split closes the box"
+    );
+}
+
+/// The three criteria, by keyboard and pointer: the preview follows what is typed, the texts are
+/// a list, and an edit opens with what was saved (purser#1622).
+#[gpui::test]
+fn the_criteria_and_the_preview_follow_the_form(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    app.keys("n");
+    app.choose("target", "expenses.utilities");
+    app.fill("bills-form-payee", "Lucerne Util");
+    app.fill("bills-form-amount", "-86.00");
+    app.fill("bills-form-day", "18");
+    let preview = |app: &mut App| {
+        app.cx
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(400));
+        app.cx.run_until_parked();
+        let sheet = app.sheet().unwrap();
+        app.cx
+            .update(|_, cx| sheet.read(cx).preview_for_test())
+            .expect("a preview")
+    };
+    let (count, rows) = preview(&mut app);
+    assert_eq!(count, "1 of 5 match");
+    assert_eq!(
+        rows,
+        [
+            "Dec 12, 2026, NORTHWIND GROCERS 0042, minus $64.20, bank text, amount and date differ",
+            "Dec 3, 2026, EXAMPLE STREAMING, minus $15.99, bank text, amount and date differ",
+            "Nov 18, 2026, LUCERNE UTIL ONLINE PMT, minus $86.00, matches",
+            "Nov 2, 2026, LUCERNE UTIL ONLINE PMT, minus $86.00, date differs",
+            "Oct 18, 2026, LUCERNE UTIL ONLINE PMT, minus $91.40, amount differs",
+        ]
+    );
+    // Give or take, as an amount; nothing typed yet is what Save waits for.
+    app.choose("amount_match", "within");
+    let sheet = app.sheet().unwrap();
+    assert_eq!(
+        app.cx.update(|_, cx| sheet.read(cx).form.problems()),
+        ["Enter an amount or a percent to save."]
+    );
+    app.fill("bills-form-within_amount", "10");
+    assert_eq!(preview(&mut app).0, "2 of 5 match");
+
+    // The texts: two, one also inside a longer word, and the first taken out again.
+    app.choose("payee_match", "contains");
+    assert_eq!(preview(&mut app).0, "0 of 5 match", "no text yet");
+    app.fill("bills-text-0", "NOT THIS ONE");
+    app.click("bills-text-add");
+    app.type_text("CERNE UT");
+    assert_eq!(preview(&mut app).0, "0 of 5 match", "whole words");
+    app.click("bills-text-1-anywhere");
+    assert_eq!(preview(&mut app).0, "2 of 5 match");
+    app.click("bills-text-0-remove");
+    assert!(!app.drawn("bills-text-1"));
+    app.click("bills-form-save");
+    let saved = app.last("bills_saved");
+    assert_eq!(saved["ok"], true, "{saved}");
+
+    // The edit opens with the same criteria.
+    let key = app.key_of("Lucerne Util");
+    app.menu_choose(&key, "edit");
+    let sheet = app.sheet().unwrap();
+    let (texts, within) = app.cx.update(|_, cx| {
+        let f = &sheet.read(cx).form;
+        (f.texts.clone(), f.get("within_amount"))
+    });
+    assert_eq!(
+        (texts.len(), texts[0].text.as_str(), texts[0].anywhere),
+        (1, "CERNE UT", true)
+    );
+    assert_eq!(within, "10.00");
+    assert_eq!(preview(&mut app).0, "2 of 5 match");
+}
+
+/// The split's buttons that go with a press hand the focus on inside the sheet, so its keys keep
+/// working (purser#1622).
+#[gpui::test]
+fn the_splits_buttons_keep_the_focus_in_the_sheet(cx: &mut TestAppContext) {
+    use gpui::Focusable as _;
+    let mut app = open(cx);
+    app.keys("n");
+    for button in ["bills-form-split", "bills-line-clear"] {
+        app.click(button);
+        app.cx.update(|window, cx| window.draw(cx).clear(cx));
+        let sheet = app.sheet().unwrap();
+        let on_a_control = app.cx.update(|window, cx| {
+            let sheet = sheet.focus_handle(cx);
+            sheet.contains_focused(window, cx) && !sheet.is_focused(window)
+        });
+        assert!(on_a_control, "{button}");
+    }
+    app.press("enter");
+    assert!(app.drawn("bills-line-0-amount"), "Split… has the focus");
+    app.keys("escape");
+    assert!(app.sheet().is_none(), "Esc still closes the sheet");
+}
+
+/// Ten texts at most, and each no longer than the server takes.
+#[gpui::test]
+fn the_bank_texts_keep_the_servers_limits(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    app.keys("n");
+    app.choose("payee_match", "contains");
+    app.fill("bills-text-0", &"A".repeat(200));
+    app.type_text("B");
+    let sheet = app.sheet().unwrap();
+    let first = app
+        .cx
+        .update(|_, cx| sheet.read(cx).form.texts[0].text.clone());
+    assert_eq!(first, "A".repeat(200));
+    for _ in 1..10 {
+        app.click("bills-text-add");
+    }
+    assert!(app.drawn("bills-text-9") && app.drawn("bills-text-add-off"));
+    app.click("bills-text-add-off");
+    assert!(!app.drawn("bills-text-10"));
+    app.click("bills-text-9-remove");
+    assert!(app.drawn("bills-text-add"));
+}
+
+/// A server of the release before the preview: the form has none, says no error, and saves a
+/// bank text in the field that server has.
+#[gpui::test]
+fn an_older_server_has_no_preview(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    app.keys("n");
+    assert!(app.drawn("bills-form-preview"));
+    app.keys("escape");
+    let page = app.page();
+    app.cx
+        .update(|_, cx| page.read(cx).synthetic_older_server(true));
+    app.keys("n");
+    app.cx
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(400));
+    app.cx.run_until_parked();
+    assert!(!app.drawn("bills-form-preview") && !app.drawn("bills-preview-error"));
+    app.choose("target", "expenses.utilities");
+    app.fill("bills-form-payee", "Lucerne Util");
+    app.fill("bills-form-amount", "-86.00");
+    app.choose("payee_match", "contains");
+    app.fill("bills-text-0", "LUCERNE");
+    app.click("bills-form-save");
+    let saved = app.last("bills_saved");
+    assert_eq!(saved["ok"], true, "{saved}");
 }
 
 #[gpui::test]
@@ -510,10 +697,16 @@ fn pointer_pause_resume_end_and_occurrence_actions(cx: &mut TestAppContext) {
     app.fill("bills-evidence-note", "Lease renewal letter");
     app.click("bills-evidence-save");
     assert_eq!(app.last("bills_occurrence_action")["verb"], "evidence");
-    assert!(app.drawn("bills-evidence-saved"));
-    // Chosen again, it closes the form.
+    // B5: saved, the form closes and the focus is back on the occurrence.
+    assert!(!app.drawn("bills-evidence-cancel"), "the form closed");
+    assert!(app.list_focused());
+    assert_eq!(app.focused().as_deref(), Some(last.as_str()));
+    // Its Cancel closes it without saving.
     app.menu_choose(&last, "evidence");
-    assert!(!app.drawn("bills-evidence-form"));
+    assert!(app.drawn("bills-evidence-cancel"));
+    app.click("bills-evidence-cancel");
+    assert!(!app.drawn("bills-evidence-cancel"));
+    assert_eq!(app.focused().as_deref(), Some(last.as_str()));
 
     // A card payment's occurrence takes its statement balance.
     let card = app.key_of("Transfer to Northwind Rewards Card");
@@ -668,6 +861,51 @@ fn links_stay_in_the_app(cx: &mut TestAppContext) {
     app.keys("enter");
     app.click("bills-forecast-0");
     assert!(matches!(app.route(), Route::Account { ref name, .. } if name == "Everyday Checking"));
+    // B4: with its 30-day forecast on and the chart shown, as the web's `?forecast=30`.
+    let shell = app.shell.clone();
+    let (forecast, shown) = app.cx.update(|_, cx| {
+        let page = shell
+            .read(cx)
+            .page_view()
+            .downcast::<purser_desktop::pages::account::AccountPage>()
+            .expect("the account page");
+        let page = page.read(cx);
+        (page.chart_forecast(cx), page.chart_shown())
+    });
+    assert_eq!(forecast, Some(30));
+    assert!(shown, "the chart shows");
+}
+
+/// B4: View forecast on an account whose chart opens without a forecast (a loan, a brokerage
+/// account) still turns it on.
+#[gpui::test]
+fn view_forecast_turns_the_forecast_on_for_any_account(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let shell = app.shell.clone();
+    let (id, name) = app.cx.update(|_, cx| {
+        let s = shell.read(cx).state().read(cx).session.clone();
+        let a = s
+            .groups
+            .iter()
+            .flat_map(|g| &g.accounts)
+            .find(|a| a.account_type == "brokerage")
+            .expect("a synthetic brokerage account")
+            .clone();
+        (a.id, a.name)
+    });
+    app.cx
+        .update(|w, cx| purser_desktop::pages::account::open_with_forecast(id, name, w, cx));
+    app.cx.run_until_parked();
+    let forecast = app.cx.update(|_, cx| {
+        shell
+            .read(cx)
+            .page_view()
+            .downcast::<purser_desktop::pages::account::AccountPage>()
+            .expect("the account page")
+            .read(cx)
+            .chart_forecast(cx)
+    });
+    assert_eq!(forecast, Some(30));
 }
 
 /// Needs attention's "Edit schedule" on a late bill (the web's `/schedules?edit=<id>`): the page
@@ -729,5 +967,139 @@ fn ask_kind(mode: purser_desktop::agent::api::Mode) -> AskKind {
     match mode {
         purser_desktop::agent::api::Mode::Change => AskKind::Change,
         _ => AskKind::Ask,
+    }
+}
+
+/// B1: a payee starts at its column's left edge, not centred in it, and with the form's sheet
+/// open the name column keeps its share of the row instead of giving way alone.
+#[gpui::test]
+fn a_payee_starts_at_the_left_and_keeps_its_share(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    let key = app.key_of("Example Property Co");
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    for width in [1600.0, 1100.0] {
+        app.cx
+            .simulate_resize(gpui::size(gpui::px(width), gpui::px(3200.0)));
+        app.cx.run_until_parked();
+        assert!(app.drawn(format!("bills-name-{key}")));
+        let column = app
+            .cx
+            .debug_bounds(leak(format!("bills-name-{key}")))
+            .unwrap();
+        let name = app
+            .cx
+            .debug_bounds(leak(format!("bills-name-label-{key}")))
+            .unwrap();
+        assert!(
+            name.left() - column.left() < gpui::px(2.0) && name.size.width < column.size.width,
+            "the name at the column's left edge at {width}: {name:?} in {column:?}"
+        );
+    }
+    app.keys("n");
+    assert!(app.sheet().is_some(), "the form's sheet is open");
+    let cells = app
+        .cx
+        .debug_bounds(leak(format!("bills-cells-{key}")))
+        .unwrap();
+    let name = app
+        .cx
+        .debug_bounds(leak(format!("bills-name-{key}")))
+        .unwrap();
+    assert!(
+        name.size.width >= cells.size.width * 0.2,
+        "the name keeps room beside the sheet: {name:?} of {cells:?}"
+    );
+}
+
+/// The form's dates are date fields (issue #81, L78): words, typing, Enter moves on.
+#[gpui::test]
+fn the_forms_dates_are_date_fields(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    app.keys("n");
+    assert!(app.sheet().is_some());
+    assert!(!app.form("dtstart").is_empty(), "Starts from begins today");
+    app.fill("bills-form-dtstart", "Jan 5 2027");
+    // Enter reads the date and moves to the next control (§17.4).
+    app.keys("enter");
+    assert_eq!(app.form("dtstart"), "2027-01-05");
+    app.choose("ends", "on");
+    assert!(app.drawn("bills-form-ends_on"));
+    app.fill("bills-form-ends_on", "12/31/27");
+    // Ctrl+Enter's save reads a date still being typed; here the field is read as it is left.
+    app.keys("tab");
+    app.drawn("bills-sheet");
+    let sheet = app.sheet().unwrap();
+    let typed = app
+        .cx
+        .update(|_, cx| sheet.read(cx).date_now_for_test("ends_on", cx));
+    assert_eq!(typed.as_deref(), Some("2027-12-31"));
+}
+
+#[gpui::test]
+fn the_forms_payee_completes_from_the_ledger(cx: &mut TestAppContext) {
+    // Server #1591: the payees of the schedule's account; the category is the person's.
+    let mut app = open(cx);
+    app.keys("j e");
+    let target = app.form("target");
+    app.fill("bills-form-payee", "cont");
+    app.cx
+        .executor()
+        .advance_clock(purser_desktop::kit::payee_field::PAUSE);
+    app.cx.run_until_parked();
+    app.cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(app.drawn("payee-option-0"));
+    app.keys("down enter");
+    assert_eq!(app.form("payee"), "Contoso Coffee");
+    assert_eq!(app.form("target"), target, "the category is not changed");
+}
+
+/// An occurrence and the form are named as the row they are opened from, never by the schedule's
+/// stored name, which is the memo when it has one (purser#1609).
+#[gpui::test]
+fn occurrences_and_the_form_are_named_as_their_row(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    let title = |app: &mut App| {
+        let sheet = app.sheet().expect("the sheet is open");
+        app.cx.update(|_, cx| sheet.read(cx).form.title())
+    };
+    let occurrence = |app: &mut App, key: &str| {
+        app.menu_choose(key, "occurrences");
+        app.keys("j a");
+        let label = app.question().expect("asked about the occurrence").1;
+        app.keys("escape");
+        app.menu_choose(key, "occurrences");
+        label
+    };
+
+    // A memo and no payee: the row reads by its category.
+    let key = app.key_of("Lucerne Utilities");
+    app.menu_choose(&key, "edit");
+    assert_eq!(title(&mut app), "Edit Lucerne Utilities");
+    app.fill("bills-form-payee", "");
+    app.fill("bills-form-memo", "Cedar plan");
+    app.keys("ctrl-enter");
+    assert_eq!(app.last("bills_saved")["ok"], true);
+    assert_eq!(app.key_of("Power"), key);
+    assert_eq!(
+        occurrence(&mut app, &key),
+        "Scheduled item · Power · Dec 18, 2026"
+    );
+    app.menu_choose(&key, "edit");
+    assert_eq!(title(&mut app), "Edit Power");
+    app.keys("escape");
+
+    // A transfer, from each of its sides.
+    for who in [
+        "Transfer to Northwind Rewards Card",
+        "Transfer from Everyday Checking",
+    ] {
+        let key = app.key_of(who);
+        assert_eq!(
+            occurrence(&mut app, &key),
+            format!("Scheduled item · {who} · Dec 25, 2026")
+        );
+        app.menu_choose(&key, "edit");
+        assert_eq!(title(&mut app), format!("Edit {who}"));
+        app.keys("escape");
     }
 }

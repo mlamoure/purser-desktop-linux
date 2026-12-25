@@ -161,3 +161,210 @@ mod tests {
         assert!(said.contains("Dining"), "{said}");
     }
 }
+
+/// Transactions and the Spending drill-down share the web's query parameters.
+/// Repeated posting filters and a single blank inclusion have distinct meanings.
+#[derive(Default, Clone, Debug)]
+pub struct Filters(pub Vec<(String, String)>);
+
+impl Filters {
+    pub fn parse(encoded: &str) -> Self {
+        let mut filters = Self(
+            url::form_urlencoded::parse(encoded.as_bytes())
+                .filter(|(k, _)| {
+                    matches!(
+                        k.as_ref(),
+                        "account"
+                            | "category"
+                            | "payee"
+                            | "status"
+                            | "q"
+                            | "start"
+                            | "end"
+                            | "needs_review"
+                            | "include_accounts"
+                            | "exclude_accounts"
+                            | "include_account_types"
+                            | "exclude_account_types"
+                    )
+                })
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect(),
+        );
+        match filters.get("status") {
+            "expected" => filters.set("status", "upcoming"),
+            "hand_entered" => filters.set("status", "unmatched"),
+            "upcoming" | "pending" | "posted" | "unmatched" => {}
+            _ => filters.set("status", ""),
+        }
+        filters
+    }
+    pub fn get(&self, key: &str) -> &str {
+        self.0
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or_default()
+    }
+    pub fn set(&mut self, key: &str, value: &str) {
+        self.0.retain(|(k, _)| k != key);
+        if !value.is_empty() {
+            self.0.push((key.into(), value.into()));
+        }
+    }
+    pub fn has(&self, key: &str, value: &str) -> bool {
+        self.0.iter().any(|(k, v)| k == key && v == value)
+    }
+    pub fn limited(&self, key: &str) -> bool {
+        self.0.iter().any(|(k, _)| k == key)
+    }
+    pub fn toggle_limit(&mut self, key: &str) {
+        if self.limited(key) {
+            self.set(key, "");
+        } else {
+            self.0.push((key.into(), String::new()));
+        }
+    }
+    pub fn toggle_posting(&mut self, key: &str, value: &str) {
+        let selected = self.has(key, value);
+        self.0
+            .retain(|(k, v)| k != key || (!v.is_empty() && v != value));
+        if !selected {
+            self.0.push((key.into(), value.into()));
+        } else if key.starts_with("include_") && !self.limited(key) {
+            // A blank inclusion means match no accounts. Omitting it would match all.
+            self.0.push((key.into(), String::new()));
+        }
+    }
+    pub fn review_path(&self) -> String {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in &self.0 {
+            if k == "account" || k.starts_with("include_") || k.starts_with("exclude_") {
+                query.append_pair(k, v);
+            }
+        }
+        query
+            .append_pair("status", "pending")
+            .append_pair("status", "posted")
+            .append_pair("needs_review", "true")
+            .append_pair("limit", "1");
+        format!("/transactions?{}", query.finish())
+    }
+    pub fn prepare(&self, tx: &Tx) -> Tx {
+        if self.get("account").is_empty() {
+            prepare(tx)
+        } else {
+            tx.clone()
+        }
+    }
+    pub fn encode(&self) -> String {
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(&self.0)
+            .finish()
+    }
+    pub fn pairs(&self, offset: usize, limit: usize) -> Vec<(String, String)> {
+        let mut pairs = self.0.clone();
+        if matches!(self.get("status"), "" | "all") {
+            pairs.retain(|(k, _)| k != "status");
+            pairs.extend(STATUSES.map(|s| ("status".to_string(), s.into())));
+        }
+        pairs.push(("limit".into(), limit.to_string()));
+        pairs.push(("offset".into(), offset.to_string()));
+        pairs
+    }
+    pub fn agent(&self) -> serde_json::Map<String, serde_json::Value> {
+        use serde_json::Value;
+        let mut m = serde_json::Map::new();
+        m.insert("status".into(), "all".into());
+        for (key, value) in &self.0 {
+            if key.starts_with("include_") || key.starts_with("exclude_") {
+                if let Value::Array(a) =
+                    m.entry(key.clone()).or_insert_with(|| Value::Array(vec![]))
+                {
+                    a.push(value.clone().into());
+                }
+            } else if key == "needs_review" {
+                m.insert(key.clone(), (value == "true").into());
+            } else {
+                m.insert(key.clone(), value.clone().into());
+            }
+        }
+        m
+    }
+}
+
+#[cfg(test)]
+mod filters_tests {
+    use super::*;
+    #[test]
+    fn account_scope_preserves_an_incoming_transfer_sign() {
+        let tx = Tx {
+            is_transfer: true,
+            transfer_account_path: Some("other".into()),
+            amount: Some("14.00".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            Filters::parse("account=checking").prepare(&tx).amount,
+            tx.amount
+        );
+        assert!(
+            Filters::default()
+                .prepare(&tx)
+                .amount
+                .unwrap()
+                .starts_with('-')
+        );
+    }
+    #[test]
+    fn posting_membership_preserves_empty_inclusion_and_review_scope() {
+        let mut f = Filters::parse("q=coffee&account=checking&start=2022-02-09&status=expected");
+        assert_eq!(f.get("status"), "upcoming");
+        assert_eq!(
+            Filters::parse("status=hand_entered").get("status"),
+            "unmatched"
+        );
+        f.toggle_limit("include_accounts");
+        assert!(f.has("include_accounts", ""));
+        f.toggle_posting("include_accounts", "one");
+        f.toggle_posting("include_accounts", "two");
+        assert_eq!(
+            f.review_path(),
+            "/transactions?account=checking&include_accounts=one&include_accounts=two&status=pending&status=posted&needs_review=true&limit=1"
+        );
+        for v in ["one", "two"] {
+            f.toggle_posting("include_accounts", v);
+        }
+        assert!(f.has("include_accounts", ""));
+        f.toggle_limit("include_accounts");
+        assert!(!f.limited("include_accounts"));
+        f.toggle_posting("exclude_accounts", "one");
+        f.toggle_posting("exclude_accounts", "one");
+        assert!(!f.limited("exclude_accounts"));
+    }
+    #[test]
+    fn spending_scope_survives_paging_and_changing_status() {
+        let mut f = Filters::parse(
+            "payee=A%26B&include_accounts=1&include_accounts=2&exclude_account_types=&offset=700",
+        );
+        assert_eq!(f.get("payee"), "A&B");
+        assert_eq!(
+            f.pairs(0, 200)
+                .iter()
+                .filter(|(k, _)| k == "status")
+                .count(),
+            3
+        );
+        f.set("status", "posted");
+        let f = Filters::parse(&f.encode());
+        assert_eq!(f.agent()["include_accounts"], serde_json::json!(["1", "2"]));
+        assert_eq!(f.agent()["exclude_account_types"], serde_json::json!([""]));
+        assert_eq!(
+            f.pairs(200, 200)
+                .iter()
+                .filter(|(k, _)| k == "offset" || k == "status")
+                .count(),
+            2
+        );
+    }
+}

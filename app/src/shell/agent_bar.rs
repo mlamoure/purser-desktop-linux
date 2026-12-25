@@ -15,7 +15,7 @@ use crate::commands::{Ask, AskAboutPage, CommandId, HaveChange, ToggleAgentPanel
 use crate::shell::agent_cards::PopoverKind;
 use crate::shell::agent_panel::{self, AskKind};
 use crate::ui;
-use gpui::{App, Entity, IntoElement, Role, Window, div, prelude::*};
+use gpui::{App, Entity, IntoElement, Pixels, Role, Window, div, prelude::*, rems};
 
 /// The agent's presence as the status line says it.
 pub fn presence_words(store: &AgentStore) -> String {
@@ -25,10 +25,69 @@ pub fn presence_words(store: &AgentStore) -> String {
     words::presence(store.summary.as_ref())
 }
 
+/// How much the bar says, by the room it has (issue #32): everything, then shorter tool labels,
+/// then without the status word beside the name (the badge still counts new answers). The
+/// accessible names and tooltips keep the whole words at every width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fit {
+    Full,
+    Short,
+    Shortest,
+}
+
+/// The tool labels at a fit: Ask, Have it change, Ask about this page.
+pub fn tool_labels(fit: Fit, name: &str) -> [String; 3] {
+    match fit {
+        Fit::Full => [
+            format!("Ask {name}"),
+            format!("Have {name} change…"),
+            "Ask about this page".into(),
+        ],
+        Fit::Short | Fit::Shortest => ["Ask".into(), "Change…".into(), "About this page".into()],
+    }
+}
+
+/// The widest fit whose labels all fit in `room` on one row, measured in the UI font.
+fn fit_for(
+    room: Pixels,
+    name: &str,
+    status: Option<&str>,
+    queue: Option<&str>,
+    toggle: &str,
+    window: &Window,
+    cx: &App,
+) -> Fit {
+    use crate::kit::table::text_width;
+    let rem = window.rem_size();
+    let w = |text: &str| text_width(text, rems(0.875), rems(0.0), window, cx).to_pixels(rem);
+    // The bar's padding and gaps, the presence dot, the badge and the group's border.
+    let fixed = rems(6.0).to_pixels(rem);
+    let needed = |fit: Fit| {
+        let mut total = fixed + w(name) + w(toggle);
+        if fit != Fit::Shortest
+            && let Some(s) = status
+        {
+            total += w(s);
+        }
+        if let Some(q) = queue {
+            total += w(q);
+        }
+        for l in tool_labels(fit, name) {
+            total += w(&l);
+        }
+        total
+    };
+    [Fit::Full, Fit::Short]
+        .into_iter()
+        .find(|f| needed(*f) <= room)
+        .unwrap_or(Fit::Shortest)
+}
+
 pub fn render(
     store: &Entity<AgentStore>,
     panel_open: bool,
-    _window: &Window,
+    room: Pixels,
+    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let t = tokens(cx);
@@ -55,18 +114,45 @@ pub fn render(
     let badge = summary.as_ref().map_or(0, |s| s.answered_unseen);
     let queued = s.queued();
     let hint = never.then_some(words::QUICK_CONNECT);
+    let toggle = if panel_open {
+        "Hide panel"
+    } else {
+        "Show panel"
+    };
+    let queue_words = (queued > 0).then(|| words::queue_chip(queued));
+    let fit = fit_for(
+        room,
+        &shown,
+        status.as_deref(),
+        queue_words.as_deref(),
+        toggle,
+        window,
+        cx,
+    );
+    let status = status.filter(|_| fit != Fit::Shortest);
+    let [ask_label, change_label, page_label] = tool_labels(fit, &name);
+    let [ask_name, change_name, page_name] = tool_labels(Fit::Full, &name);
     let dot = match state {
         Some(AgentState::Connected) => t.positive,
         Some(AgentState::Disconnected) => t.text_secondary,
         _ => t.border,
     };
 
-    let tool = |id: &'static str, text: String, cmd: CommandId, action: Box<dyn gpui::Action>| {
-        let mut b = ui::command_button(id, &text, cmd)
+    let tool = |id: &'static str,
+                text: String,
+                full: String,
+                cmd: CommandId,
+                action: Box<dyn gpui::Action>| {
+        let keys = crate::commands::display_keys(crate::commands::spec(cmd).keys);
+        let mut b = ui::quiet_command_button(id, &text, cmd)
+            // A shorter label still says the whole command to a screen reader and on hover.
+            .accessibility_label(format!("{full}, {keys}"))
             .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx));
-        if let Some(h) = hint {
-            b = b.tooltip(h);
-        }
+        b = match hint {
+            Some(h) => b.tooltip(h),
+            None if text != full => b.tooltip(format!("{full} ({keys})")),
+            None => b,
+        };
         // Dimmed, not disabled: a disabled control is created without its click action in the
         // accessibility tree and never gains it later (AT-SPI fixes an object's interfaces), and the
         // web app uses aria-disabled for the same tools. The click opens the connect steps.
@@ -75,6 +161,8 @@ pub fn render(
 
     div()
         .id("agent-bar")
+        .flex_wrap()
+        .flex_shrink_0()
         .role(Role::Toolbar)
         .aria_label(format!("{name} tools"))
         .flex()
@@ -103,6 +191,7 @@ pub fn render(
                 .child(
                     div()
                         .id("agent-presence")
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap_1()
@@ -112,7 +201,7 @@ pub fn render(
                         .child(div().w_2().h_2().rounded_full().bg(hsla(dot)))
                         .child(ui::tagged(
                             "agent-button",
-                            ui::button("agent-button", shown)
+                            ui::quiet_button("agent-button", shown)
                                 .accessibility_label(label.clone())
                                 .when_some(hint, |b, h| b.tooltip(h))
                                 .on_click(|_, window, cx| activate_agent(window, cx)),
@@ -142,7 +231,7 @@ pub fn render(
                 .when(queued > 0, |d| {
                     d.child(ui::tagged(
                         "agent-queue",
-                        ui::button("agent-queue", words::queue_chip(queued))
+                        ui::quiet_button("agent-queue", words::queue_chip(queued))
                             .accessibility_label(format!(
                                 "{}, waiting for {name}",
                                 words::queue_chip(queued)
@@ -154,19 +243,22 @@ pub fn render(
                 })
                 .child(tool(
                     "agent-ask",
-                    format!("Ask {name}"),
+                    ask_label,
+                    ask_name,
                     CommandId::Ask,
                     Box::new(Ask),
                 ))
                 .child(tool(
                     "agent-change",
-                    format!("Have {name} change…"),
+                    change_label,
+                    change_name,
                     CommandId::HaveChange,
                     Box::new(HaveChange),
                 ))
                 .child(tool(
                     "agent-page",
-                    "Ask about this page".into(),
+                    page_label,
+                    page_name,
                     CommandId::AskAboutPage,
                     Box::new(AskAboutPage),
                 )),
@@ -192,16 +284,8 @@ pub fn render(
         .child(div().flex_1())
         .child(ui::tagged(
             "agent-panel-toggle",
-            ui::command_button(
-                "agent-panel-toggle",
-                if panel_open {
-                    "Hide panel"
-                } else {
-                    "Show panel"
-                },
-                CommandId::ToggleAgentPanel,
-            )
-            .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx)),
+            ui::command_button("agent-panel-toggle", toggle, CommandId::ToggleAgentPanel)
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx)),
         ))
 }
 

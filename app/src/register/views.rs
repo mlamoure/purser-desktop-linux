@@ -3,6 +3,7 @@
 //! dates; Needs review; Show voided. They become `GET /transactions`'s query, and the agent's
 //! view filters (what the person is looking at travels with a question).
 
+use super::order::Order;
 use serde_json::{Map, Value, json};
 
 /// The register's three views (server #1186, decision 229), as tabs.
@@ -80,6 +81,8 @@ pub struct Filters {
     pub end: String,
     pub review_only: bool,
     pub show_voided: bool,
+    /// The column it is sorted by: not a filter, but kept and read with them.
+    pub order: Order,
 }
 
 impl Filters {
@@ -155,6 +158,7 @@ impl Filters {
         if !end.is_empty() {
             q.push(("end".into(), end));
         }
+        q.extend(self.order.pairs());
         q
     }
 
@@ -165,7 +169,8 @@ impl Filters {
         crate::bills::with_query("/transactions", &pairs)
     }
 
-    /// The agent's view filters (the web's `agentFilters`, plus the page's offset).
+    /// The agent's view filters (the web's `agentFilters`), with the order the rows are in and
+    /// the page's offset in it.
     pub fn agent_filters(&self, today: &str, offset: usize) -> Map<String, Value> {
         let mut m = Map::new();
         m.insert("status".into(), json!(self.status_key()));
@@ -185,6 +190,7 @@ impl Filters {
         if !end.is_empty() {
             m.insert("end".into(), json!(end));
         }
+        self.order.describe(&mut m);
         if offset > 0 {
             m.insert("offset".into(), json!(offset));
         }
@@ -241,6 +247,30 @@ pub const SEARCH_EXAMPLES: [(&str, &str); 13] = [
     ),
     ("-is:needs-review", "every row that does not need review"),
 ];
+
+/// The register's date presets (the "Any date" control, §17.3; the web has two date inputs and
+/// no presets): This month, Last month, Last 30 days, This year, Last year, from `today`
+/// (`YYYY-MM-DD`). Empty when today is not known yet.
+pub fn date_presets(today: &str) -> Vec<(&'static str, String, String)> {
+    use crate::kit::values::{days_in_month, ymd};
+    let Some((y, m, _)) = ymd(today) else {
+        return Vec::new();
+    };
+    let day = |y: i32, m: u32, d: u32| format!("{y:04}-{m:02}-{d:02}");
+    let (ly, lm) = if m == 1 { (y - 1, 12) } else { (y, m - 1) };
+    let thirty = crate::kit::date_field::step(today, -29).unwrap_or_else(|| today.to_string());
+    vec![
+        ("This month", day(y, m, 1), day(y, m, days_in_month(y, m))),
+        (
+            "Last month",
+            day(ly, lm, 1),
+            day(ly, lm, days_in_month(ly, lm)),
+        ),
+        ("Last 30 days", thirty, today.to_string()),
+        ("This year", day(y, 1, 1), day(y, 12, 31)),
+        ("Last year", day(y - 1, 1, 1), day(y - 1, 12, 31)),
+    ]
+}
 
 #[cfg(test)]
 mod tests {
@@ -319,10 +349,56 @@ mod tests {
     }
 
     #[test]
+    fn the_order_travels_with_the_filters_and_is_not_one() {
+        use crate::register::order::SortBy;
+        let f = Filters {
+            order: Order::default().pressed(SortBy::Payee),
+            ..Filters::default()
+        };
+        let q = f.query("a1", "2026-12-13", 200, 200);
+        assert_eq!(get(&q, "sort"), ["payee"]);
+        assert_eq!(get(&q, "direction"), ["asc"]);
+        assert_eq!(get(&q, "offset"), ["200"], "a sorted list pages by offset");
+        assert!(!f.filtered());
+        let m = f.agent_filters("2026-12-13", 400);
+        assert_eq!(
+            (&m["sort"], &m["direction"]),
+            (&json!("payee"), &json!("asc"))
+        );
+        assert_eq!(m["offset"], 400);
+        let usual = Filters::default().agent_filters("2026-12-13", 0);
+        assert!(!usual.contains_key("sort"));
+        assert!(get(&Filters::default().query("a1", "", 0, 50), "sort").is_empty());
+    }
+
+    #[test]
     fn typed_days_are_checked() {
         assert!(valid_day(""));
         assert!(valid_day("2026-12-13"));
         assert!(!valid_day("2026-13-01"));
         assert!(!valid_day("12/13/2026"));
+    }
+
+    #[test]
+    fn the_date_presets_are_whole_months_and_years() {
+        let p = date_presets("2026-03-14");
+        assert_eq!(
+            p[0],
+            ("This month", "2026-03-01".into(), "2026-03-31".into())
+        );
+        assert_eq!(
+            p[1],
+            ("Last month", "2026-02-01".into(), "2026-02-28".into())
+        );
+        assert_eq!(
+            p[2],
+            ("Last 30 days", "2026-02-13".into(), "2026-03-14".into())
+        );
+        assert_eq!(
+            p[4],
+            ("Last year", "2025-01-01".into(), "2025-12-31".into())
+        );
+        assert_eq!(date_presets("2027-01-05")[1].1, "2026-12-01");
+        assert!(date_presets("").is_empty());
     }
 }

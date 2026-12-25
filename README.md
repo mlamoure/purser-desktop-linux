@@ -1,7 +1,7 @@
 # Purser for Linux
 
-Review transactions, track bills and check your balance forecast from your Linux desktop.
-This early preview connects to your [Purser server](https://github.com/mlamoure/purser).
+Review transactions, track bills, manage budgets and investments, and administer Purser from your Linux desktop.
+It connects to your [Purser server](https://github.com/mlamoure/purser).
 Edits sync to your other devices.
 
 [Download the Flatpak](https://github.com/mlamoure/purser-desktop-linux/releases) · [Client guide](https://mlamoure.github.io/purser/how-to/clients/)
@@ -17,7 +17,7 @@ Edits sync to your other devices.
 
 </details>
 
-## Install the preview
+## Install
 
 You'll need Flatpak, Wayland or X11 with Vulkan support, and a **Purser HTTPS address trusted by
 both your desktop and browser**. If you use Purser's built-in certificate,
@@ -40,6 +40,30 @@ flatpak run io.github.mlamoure.Purser
 3. Check the server address. If asked, match the fingerprint against `purser admin connect-link`
    on the server. Stop if it differs or your browser shows a certificate warning.
 4. Sign in through your browser, then return to the app.
+
+If your server is new, enter its HTTPS address or connection link. Verify the
+server first, then use the setup code from its log to create the first administrator.
+Sign in and open **Settings → Setup** to record the encryption key, connect a feed,
+map bank accounts, import a file or connect an agent.
+
+Check the account and device before granting access in the browser. An approved
+device can use your role, including user management and API token creation for
+administrators. If your server still requires a browser for those actions, update it
+and sign out and back in to review the new permissions. Changing your password
+from Linux signs out every device, including this one.
+
+## Find your way around
+
+- Use **Transactions** to filter across accounts, select rows or review categories.
+  **Search** opens matching rows in their register. Press **Ctrl+K** to switch pages.
+- Open an account to reconcile a statement, manage its feed or review a correction.
+  In **Needs attention**, choose **Inspect transactions** to compare rows and **Back** to return.
+- Open **Spending** or **Budgets** for period totals. Use **Investments** for holdings,
+  performance, allocation, lots, sales estimates and tax reports.
+- **Import** accepts CSV, QIF and Quicken for Mac data. Review the mapping and preview
+  before committing. For broker lot data, use the lot import in **Investments**.
+- **Settings** contains categories, rules, bank feeds, market data, devices and agent
+  access. The server enforces your account permissions.
 
 ## Feedback
 

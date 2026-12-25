@@ -21,6 +21,8 @@ pub struct AccountSummary {
     /// A brokerage account's group (`brokerage`, `retirement`, `other`): the sidebar's
     /// sub-headings under Investments (server #1343).
     pub investment_group: Option<String>,
+    /// One of the household's favorites (server #1580): first in its group in the sidebar.
+    pub favorite: bool,
 }
 
 impl AccountSummary {
@@ -64,6 +66,10 @@ pub struct ApiAccount {
     /// decision 336); `None` on other accounts.
     #[serde(default)]
     pub investment_group: Option<String>,
+    /// When the household made it a favorite (server #1580); `None` when it is not one, and from
+    /// a server that does not have favorites.
+    #[serde(default)]
+    pub favorite_at: Option<String>,
 }
 
 /// `AccountOut.asset`, the field the Accounts list uses.
@@ -90,6 +96,7 @@ impl ApiAccount {
             balance: self.balance,
             currency: self.currency,
             investment_group: self.investment_group,
+            favorite: self.favorite_at.is_some(),
         })
     }
 }
@@ -165,7 +172,9 @@ pub fn group_of(account_type: &str) -> (&'static str, &'static str) {
 /// Group accounts as the web sidebar does, with the Accounts list's grouping
 /// ([`crate::accounts::group_rows`]): empty groups are left out, subtotals are exact decimal sums
 /// (never floats), a balance the server did not send counts as zero, and Investments has its
-/// sub-groups when its accounts span more than one.
+/// sub-groups when its accounts span more than one. Inside a group the accounts keep the server's
+/// order, which the palette lists them in; the sidebar puts the favorites first as it draws them
+/// ([`crate::accounts::favorites_first`]).
 pub fn group_accounts(accounts: &[AccountSummary]) -> Vec<AccountGroup> {
     use crate::accounts::{AccountRow, group_rows};
     let rows: Vec<AccountRow> = accounts.iter().map(AccountRow::from).collect();
@@ -313,6 +322,7 @@ pub fn synthetic_api_accounts() -> Vec<ApiAccount> {
         path: path.into(),
         asset: None,
         investment_group: (t == "brokerage").then(|| "brokerage".into()),
+        favorite_at: None,
     };
     vec![
         a(

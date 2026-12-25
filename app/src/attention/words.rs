@@ -66,6 +66,38 @@ pub fn comparison_date(iso: &str, other: &str) -> String {
     }
 }
 
+/// A suggestion's headline as the person reads it. The server writes it for agents too, with its
+/// amounts to the cent ("monthly -11.99", an estimate's "≈ \u{2212}95.00") and its dates as
+/// `2026-12-13`; those words, standing alone, are written as every other value (§17.4).
+pub fn headline(text: &str) -> String {
+    text.split(' ')
+        .map(|word| {
+            let core = word
+                .trim_start_matches('(')
+                .trim_end_matches([')', ',', ';', ':', '.']);
+            let shown = if core.len() == 10 && day_number(core).is_some() {
+                date(core)
+            } else if to_the_cent(core) {
+                money(Some(&core.replace('\u{2212}', "-")))
+            } else {
+                return word.to_string();
+            };
+            word.replacen(core, &shown, 1)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a word is a plain amount with cents: "2400.00", "-11.99".
+fn to_the_cent(word: &str) -> bool {
+    word.trim_start_matches(['-', '\u{2212}'])
+        .split_once('.')
+        .is_some_and(|(whole, cents)| {
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            digits(whole) && cents.len() == 2 && digits(cents)
+        })
+}
+
 /// Days since 1970-01-01 of an ISO date (Howard Hinnant's civil algorithm).
 pub fn day_number(iso: &str) -> Option<i64> {
     let mut it = iso.get(..10)?.splitn(3, '-');
@@ -539,6 +571,34 @@ pub fn repeat_reason(linked_before: u32, would_link: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// §17.4 "Values": a headline's amounts and dates are written as every other value.
+    #[test]
+    fn a_headline_reads_its_amounts_and_dates_in_words() {
+        assert_eq!(
+            headline("Spotify: monthly -11.99 on Example Card with Spotify"),
+            "Spotify: monthly -$11.99 on Example Card with Spotify"
+        );
+        assert_eq!(
+            headline("Payroll: every 2 weeks \u{2248} 2400.00 on Checking with Payroll"),
+            "Payroll: every 2 weeks \u{2248} $2,400.00 on Checking with Payroll"
+        );
+        assert_eq!(
+            headline("Power: monthly \u{2248} \u{2212}95.00 on Checking with Power"),
+            "Power: monthly \u{2248} -$95.00 on Checking with Power"
+        );
+        assert_eq!(
+            headline(
+                "Link 400.00 from Checking (2026-12-16) to Savings (2026-12-17) as one transfer"
+            ),
+            "Link $400.00 from Checking (Dec 16, 2026) to Savings (Dec 17, 2026) as one transfer"
+        );
+        // Words that only look like numbers stay as they are.
+        assert_eq!(
+            headline("Store 24.7: 3 lines, v2.10.1"),
+            "Store 24.7: 3 lines, v2.10.1"
+        );
+    }
 
     #[test]
     fn dates_round_trip_and_count() {

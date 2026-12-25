@@ -84,30 +84,16 @@ impl Row {
     }
 }
 
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-
 /// `2026-12-13` -> `Dec 13, 2026` (short) or `December 13, 2026`.
+/// A timestamp's day part is read the same way. The words are `kit::values`'.
 pub fn date_words(iso: &str, short: bool) -> Option<String> {
-    let mut it = iso.splitn(3, '-');
-    let y: u32 = it.next()?.parse().ok()?;
-    let m: usize = it.next()?.parse().ok()?;
-    let d: u32 = it.next()?.get(..2)?.parse().ok()?;
-    let name = MONTHS.get(m.checked_sub(1)?)?;
-    let name = if short { &name[..3] } else { name };
-    Some(format!("{name} {d}, {y}"))
+    let day = iso.get(..10)?;
+    crate::kit::values::ymd(day)?;
+    Some(if short {
+        crate::kit::values::date(day)
+    } else {
+        crate::kit::values::long_day(day)
+    })
 }
 
 /// One item of `GET /transactions` (`TransactionOut`), the fields the register shows.

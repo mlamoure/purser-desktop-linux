@@ -57,13 +57,13 @@ pub fn too_short(rows: f32, folded: bool) -> bool {
     }
 }
 
-/// The chart's height before it has been drawn with its read (logical pixels): the plot's share
-/// of the window as the chart kit sizes it, its row of scheduled days, and its title and tiles.
-/// Measured once drawn; this only keeps a page that opens in a short window from showing the
-/// chart for a moment before folding it.
-pub fn chart_estimate(window_height: f32) -> f32 {
-    let share = if window_height < 820.0 { 0.15 } else { 0.2 };
-    (window_height * share).clamp(100.0, 200.0) + 18.0 + 120.0
+/// The chart's height before it has been drawn with its read (logical pixels): the short chart
+/// the account page draws (#81, `ChartView::set_compact`): its 170 px plot, its row of scheduled
+/// days, its title row, legend and padding. Measured once drawn; this only keeps a page that
+/// opens in a short window from showing the chart for a moment before folding it, or folding it
+/// for a moment in a window where it fits.
+pub fn chart_estimate() -> f32 {
+    crate::charts::view::COMPACT_PLOT + 18.0 + 80.0
 }
 
 #[cfg(test)]

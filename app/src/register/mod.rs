@@ -10,9 +10,12 @@
 //! walkthroughs exercise it.
 
 pub mod category;
+pub mod correction;
 pub mod forms;
 pub mod layout;
 pub mod locate;
+pub mod order;
+pub mod recorded;
 pub mod rows;
 pub mod synthetic;
 pub mod views;
@@ -47,9 +50,8 @@ impl Backend {
                     net: None,
                 })?;
                 s.handle(method, &path, body.as_ref())
-                    .map_err(|(_, detail)| Failure {
-                        words: detail,
-                        net: None,
+                    .map_err(|(status, detail)| {
+                        Failure::from_net(crate::net::NetError::Status(status, detail))
                     })
             }
             Backend::Server(grant) => {

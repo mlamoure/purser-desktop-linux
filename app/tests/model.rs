@@ -12,6 +12,7 @@ fn acct(id: &str, t: &str, bal: Option<&str>, cur: &str) -> AccountSummary {
         balance: bal.map(String::from),
         currency: cur.into(),
         investment_group: None,
+        favorite: false,
     }
 }
 
@@ -103,11 +104,13 @@ fn start_pages_and_routes() {
         StartPage::parse("account:Everyday Checking"),
         Some(StartPage::AccountNamed("Everyday Checking".into()))
     );
-    assert_eq!(
-        StartPage::parse("transactions"),
-        None,
-        "not a beta page (L9)"
-    );
+    for route in Route::SECTIONS {
+        assert_eq!(
+            StartPage::parse(route.kind()),
+            Some(StartPage::Route(route))
+        );
+    }
+    assert_eq!(StartPage::parse("missing-page"), None);
     let a = Route::Account {
         id: "x".into(),
         name: "Everyday Checking".into(),
@@ -138,14 +141,19 @@ fn the_status_line_names_the_server_and_its_trust() {
         server_words(&s),
         "Server: purser.example.com:8443, signed in, pinned Purser CA"
     );
-    // The signed-in person is named here, the one place the app shows them (issue #34).
+    // The signed-in person is named at the sidebar's foot, not here (L81 amends L45).
     let named = Session {
         user: Some("alex@example.com".into()),
         ..s.clone()
     };
     assert_eq!(
         server_words(&named),
-        "Server: purser.example.com:8443, signed in as alex@example.com, pinned Purser CA"
+        "Server: purser.example.com:8443, signed in, pinned Purser CA"
+    );
+    // Drawn short; the words above are its accessible name and tooltip.
+    assert_eq!(
+        purser_desktop::shell::status_line::server_short(&named),
+        "purser.example.com:8443 · pinned certificate"
     );
     let memory = Session {
         memory_only: true,
@@ -157,4 +165,32 @@ fn the_status_line_names_the_server_and_its_trust() {
         ..s
     };
     assert!(server_words(&changed).contains("re-pair this server"));
+}
+
+#[test]
+fn a_favorite_is_read_and_the_session_keeps_the_servers_order() {
+    let raw = r#"[
+        {"id":"a","name":"Everyday Checking","type":"checking","balance":"1.00","favorite_at":null},
+        {"id":"b","name":"Rainy Day Savings","type":"savings","balance":"2.00","favorite_at":"2026-12-24T09:00:00Z"},
+        {"id":"c","name":"Old Server Cash","type":"cash","balance":"3.00"}
+    ]"#;
+    let list: Vec<ApiAccount> = serde_json::from_str(raw).unwrap();
+    let accounts: Vec<AccountSummary> = list
+        .into_iter()
+        .filter_map(ApiAccount::into_summary)
+        .collect();
+    let favorites: Vec<bool> = accounts.iter().map(|a| a.favorite).collect();
+    assert_eq!(
+        favorites,
+        [false, true, false],
+        "absent is not a favorite (2026.12.7)"
+    );
+    // The palette lists the accounts from the session: an account is picked there, so the
+    // order is the server's; the sidebar orders its own list.
+    let ids: Vec<String> = group_accounts(&accounts)[0]
+        .accounts
+        .iter()
+        .map(|a| a.id.clone())
+        .collect();
+    assert_eq!(ids, ["a", "b", "c"]);
 }

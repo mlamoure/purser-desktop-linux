@@ -9,6 +9,8 @@
 //!   shown, or "Mixed currencies". Investments, when its accounts span more than one group, has
 //!   sub-groups Brokerage, Retirement and Other with their own subtotals (server #1343,
 //!   decisions 321 and 336). A group folds to its header; the page remembers which.
+//! - **Favorites** (server #1580, decision 428) come first in their group or sub-group, by name,
+//!   each with a small star before its name ([`favorites_first`]).
 //! - **Show hidden / Show closed** read those accounts too; each lands in its own type's group.
 //! - **Sync now**, when a connection that is not removed exists: one `POST /connections/sync`
 //!   and a line saying what came in (server #1203).
@@ -47,6 +49,8 @@ pub struct AccountRow {
     pub closed: bool,
     pub asset_kind: Option<String>,
     pub investment_group: Option<String>,
+    /// One of the household's favorites: first in its group, a star before its name.
+    pub favorite: bool,
 }
 
 impl From<ApiAccount> for AccountRow {
@@ -62,6 +66,7 @@ impl From<ApiAccount> for AccountRow {
             closed: a.closed_at.is_some(),
             asset_kind: a.asset.and_then(|x| x.kind),
             investment_group: a.investment_group,
+            favorite: a.favorite_at.is_some(),
         }
     }
 }
@@ -80,6 +85,7 @@ impl From<&crate::model::AccountSummary> for AccountRow {
             closed: false,
             asset_kind: None,
             investment_group: a.investment_group.clone(),
+            favorite: a.favorite,
         }
     }
 }
@@ -218,9 +224,10 @@ impl AccountRow {
         icon_for(&self.account_type, self.asset_kind.as_deref())
     }
 
-    /// What a screen reader hears: "Rewards Card, Credit card, hidden, minus $380.00".
+    /// What a screen reader hears: "Rewards Card, Credit card, hidden, minus $380.00"; a favorite
+    /// starts with "Favorite, ".
     pub fn accessible_label(&self) -> String {
-        let mut parts = vec![self.name.clone(), self.type_label()];
+        let mut parts = vec![favorite_name(self.favorite, &self.name), self.type_label()];
         parts.extend(self.badges().into_iter().map(String::from));
         if let Some(a) = self.amount() {
             parts.push(a.spoken_in(&self.currency));
@@ -290,7 +297,7 @@ pub struct Subgroup {
 pub struct Group {
     pub key: &'static str,
     pub label: &'static str,
-    /// The rows, in the API's order; Investments' follow its sub-groups' order when it has them.
+    /// The rows, in the order given; Investments' follow its sub-groups' order when it has them.
     pub rows: Vec<AccountRow>,
     pub subtotal: Subtotal,
     /// Investments only, when its accounts span more than one group; empty otherwise.
@@ -320,8 +327,29 @@ fn investment_subgroups(members: &[AccountRow]) -> Vec<Subgroup> {
     if groups.len() > 1 { groups } else { Vec::new() }
 }
 
+/// An account's name as a screen reader hears it in a list: "Favorite, " before a favorite's.
+pub fn favorite_name(favorite: bool, name: &str) -> String {
+    if favorite {
+        format!("Favorite, {name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// The household's favorites by name, ignoring case, then the rest as they came (the web's
+/// `favoritesFirst`, server decision 428). `favorite` gives a favorite's name, `None` for the
+/// rest. Only the lists that show accounts by group use it: a list an account is picked from
+/// keeps the server's order.
+pub fn favorites_first<T: Clone>(rows: &[T], favorite: impl Fn(&T) -> Option<&str>) -> Vec<T> {
+    let (mut first, rest): (Vec<T>, Vec<T>) =
+        rows.iter().cloned().partition(|r| favorite(r).is_some());
+    first.sort_by_cached_key(|r| favorite(r).unwrap_or_default().to_lowercase());
+    first.extend(rest);
+    first
+}
+
 /// The rows in the web's groups (`groupAccounts`), in display order, empty groups dropped.
-/// Every row lands in exactly one group, keeping the API's order inside it.
+/// Every row lands in exactly one group, keeping its place among the rows given.
 pub fn group_rows(rows: &[AccountRow]) -> Vec<Group> {
     GROUPS
         .iter()
@@ -356,6 +384,13 @@ pub fn group_rows(rows: &[AccountRow]) -> Vec<Group> {
             })
         })
         .collect()
+}
+
+/// The Accounts list's groups: [`group_rows`] with each group's and sub-group's favorites first.
+pub fn listed_groups(rows: &[AccountRow]) -> Vec<Group> {
+    group_rows(&favorites_first(rows, |r| {
+        r.favorite.then_some(r.name.as_str())
+    }))
 }
 
 /// One entry of the page's list: the keyboard moves over these, in this order.

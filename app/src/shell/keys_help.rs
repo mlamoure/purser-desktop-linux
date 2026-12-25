@@ -94,9 +94,18 @@ impl Focusable for KeysHelp {
 }
 
 impl Render for KeysHelp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let n = self.lines.len();
+        // The widest keys in the UI font: a monospace one needs more than the 200 px.
+        let keys_width = self
+            .lines
+            .iter()
+            .map(|l| {
+                let (size, floor) = (gpui::rems(0.75), gpui::rems(12.5));
+                crate::kit::table::text_width(&l.keys, size, floor, window, cx).0
+            })
+            .fold(12.5, f32::max);
         let mut last_group = None;
         let mut rows = Vec::new();
         for (ix, l) in self.lines.iter().enumerate() {
@@ -129,7 +138,7 @@ impl Render for KeysHelp {
                     .on_click(cx.listener(move |this, _, _, cx| this.select(ix, cx)))
                     .child(
                         div()
-                            .w(px(200.0))
+                            .w(gpui::rems(keys_width))
                             .flex_shrink_0()
                             .flex()
                             .items_start()

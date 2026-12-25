@@ -39,6 +39,12 @@ actions!(
         GoToOverview,
         GoToNeedsAttention,
         GoToBillsAndIncome,
+        GoToTransactions,
+        GoToSpending,
+        GoToInvestments,
+        GoToBudgets,
+        GoToImport,
+        GoToSettings,
         GoToAccounts,
         SearchEveryAccount,
         Ask,
@@ -53,6 +59,7 @@ actions!(
         Dismiss,
         CopyLogs,
         SignOut,
+        SignInAgain,
         SelectNext,
         SelectPrev,
         SelectFirst,
@@ -61,6 +68,7 @@ actions!(
         SelectPageUp,
         OpenItem,
         ExtendNext,
+        SelectAll,
         ExtendPrev,
         Send,
         FocusNext,
@@ -77,8 +85,35 @@ actions!(
         EndSchedule,
         DetectNow,
         ToggleChart,
+        ToggleFavorite,
+        ExpandItem,
+        CollapseItem,
+        PrevPeriod,
+        NextPeriod,
+        OpenMenu,
+        CopyRows,
+        GoBack,
+        GoForward,
+        AddAccount,
+        AddAsset,
+        AccountOptions,
+        Reconcile,
+        RenameAccount,
+        RecordBalance,
+        WhatIfSell,
+        SetTarget,
+        ExportSales,
+        YourAccount,
+        About,
+        Quit,
     ]
 );
+
+/// One Settings section by its route name (`general`, `rules/rename`): the palette lists one
+/// entry per section of [`crate::nav::SETTINGS_SECTIONS`], all under this command.
+#[derive(Clone, Debug, PartialEq, Deserialize, gpui::Action)]
+#[action(namespace = purser, no_json)]
+pub struct GoToSettingsSection(pub String);
 
 /// The focused item's own actions, by number: `1` is its first button (Needs attention, issue
 /// #10, L33). One action whose number is its payload, so nine keys share one command.
@@ -105,6 +140,13 @@ pub const PANEL_SEPARATOR: &str = "PanelSeparator";
 /// A chart (the `charts` module): a [`LIST`] of days or bars that also steps with ← and →.
 /// A chart's element sets both (`"List Chart"`).
 pub const CHART: &str = "Chart";
+/// A table whose rows open in place (the kit's table, `kit::table`): → opens the focused row,
+/// ← closes it. Its element sets both (`"List Tree"`).
+pub const TREE: &str = "Tree";
+/// A report with a period (Spending): `[` and `]` step it, never while typing. The page's
+/// element sets `"Period"`.
+pub const PERIOD: &str = "Period";
+pub const PERIOD_NOT_TYPING: &str = "Period && !Input";
 
 /// How the key list and the palette group commands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -142,6 +184,12 @@ pub enum CommandId {
     GoToOverview,
     GoToNeedsAttention,
     GoToBillsAndIncome,
+    GoToTransactions,
+    GoToSpending,
+    GoToInvestments,
+    GoToBudgets,
+    GoToImport,
+    GoToSettings,
     GoToAccounts,
     SearchEveryAccount,
     Ask,
@@ -156,6 +204,7 @@ pub enum CommandId {
     Dismiss,
     CopyLogs,
     SignOut,
+    SignInAgain,
     SelectNext,
     SelectPrev,
     SelectFirst,
@@ -165,6 +214,7 @@ pub enum CommandId {
     OpenItem,
     ExtendNext,
     ExtendPrev,
+    SelectAll,
     ItemAction,
     Send,
     FocusNext,
@@ -181,6 +231,28 @@ pub enum CommandId {
     EndSchedule,
     DetectNow,
     ToggleChart,
+    ToggleFavorite,
+    ExpandItem,
+    CollapseItem,
+    PrevPeriod,
+    NextPeriod,
+    OpenMenu,
+    CopyRows,
+    GoBack,
+    GoForward,
+    GoToSettingsSection,
+    AddAccount,
+    AddAsset,
+    AccountOptions,
+    Reconcile,
+    RenameAccount,
+    RecordBalance,
+    WhatIfSell,
+    SetTarget,
+    ExportSales,
+    YourAccount,
+    About,
+    Quit,
 }
 
 /// A command's entry in the registry.
@@ -205,7 +277,9 @@ pub struct Spec {
 impl Spec {
     /// The name with the agent's name filled in.
     pub fn title(&self, agent: &str) -> String {
-        self.name.replace("{agent}", agent)
+        self.name
+            .replace("{agent}", agent)
+            .replace("{section}", "…")
     }
 
     pub fn action(&self) -> Box<dyn Action> {
@@ -248,6 +322,66 @@ pub const COMMANDS: &[Spec] = &[
         help: "Go to Bills & income",
     },
     Spec {
+        id: C::GoToTransactions,
+        group: Group::GoTo,
+        name: "Transactions",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "Sidebar: Transactions",
+        help: "Go to Transactions",
+    },
+    Spec {
+        id: C::GoToSpending,
+        group: Group::GoTo,
+        name: "Spending",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "Sidebar: Spending",
+        help: "Go to Spending",
+    },
+    Spec {
+        id: C::GoToInvestments,
+        group: Group::GoTo,
+        name: "Investments",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "Sidebar: Investments",
+        help: "Go to Investments",
+    },
+    Spec {
+        id: C::GoToBudgets,
+        group: Group::GoTo,
+        name: "Budgets",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "Sidebar: Budgets",
+        help: "Go to Budgets",
+    },
+    Spec {
+        id: C::GoToImport,
+        group: Group::GoTo,
+        name: "Import",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "Sidebar: Import",
+        help: "Go to Import",
+    },
+    Spec {
+        id: C::GoToSettings,
+        group: Group::GoTo,
+        name: "Settings",
+        keys: &["ctrl-,"],
+        context: SHELL,
+        palette: true,
+        pointer: "Sidebar: Settings",
+        help: "Go to Settings",
+    },
+    Spec {
         id: C::GoToAccounts,
         group: Group::GoTo,
         name: "Accounts",
@@ -266,6 +400,69 @@ pub const COMMANDS: &[Spec] = &[
         palette: true,
         pointer: "Sidebar: the Search every account field",
         help: "Search every account",
+    },
+    // One palette entry per section ("Settings › Connections"), L82.
+    Spec {
+        id: C::GoToSettingsSection,
+        group: Group::GoTo,
+        name: "Settings › {section}",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "Sidebar: Settings, then the section",
+        help: "Go to one Settings section",
+    },
+    Spec {
+        id: C::YourAccount,
+        group: Group::GoTo,
+        name: "Your account",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "Sidebar: your e-mail address, then Your account",
+        help: "Your account: your password and sign-in",
+    },
+    Spec {
+        id: C::AddAccount,
+        group: Group::GoTo,
+        name: "Add account…",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "Accounts list: Add account…",
+        help: "Add an account (opens the Accounts list with its form)",
+    },
+    Spec {
+        id: C::AddAsset,
+        group: Group::GoTo,
+        name: "Add asset…",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "Accounts list: Add asset…",
+        help: "Add an asset (opens the Accounts list with its form)",
+    },
+    // Back and Forward (DESIGN.md §17.4, L80): the page header's buttons and the mouse's side
+    // buttons; Alt+Left and Alt+Right as in every desktop app with a history.
+    Spec {
+        id: C::GoBack,
+        group: Group::GoTo,
+        name: "Back",
+        keys: &["alt-left"],
+        context: SHELL,
+        palette: true,
+        pointer: "Page header: Back; the mouse's back button",
+        help: "Back to the page before, as it was left",
+    },
+    Spec {
+        id: C::GoForward,
+        group: Group::GoTo,
+        name: "Forward",
+        keys: &["alt-right"],
+        context: SHELL,
+        palette: true,
+        pointer: "Page header: Forward; the mouse's forward button",
+        help: "Forward again, after Back",
     },
     // ---- Agent ---------------------------------------------------------------------------------
     Spec {
@@ -313,7 +510,7 @@ pub const COMMANDS: &[Spec] = &[
         id: C::Search,
         group: Group::Page,
         name: "Search",
-        keys: &["/"],
+        keys: &["/", "ctrl-f"],
         context: NOT_TYPING,
         palette: true,
         pointer: "The search field (the register's on an account page, the page's on Search, else the sidebar's)",
@@ -323,7 +520,7 @@ pub const COMMANDS: &[Spec] = &[
         id: C::AddItem,
         group: Group::Page,
         name: "Add transaction",
-        keys: &["n"],
+        keys: &["n", "ctrl-n"],
         context: NOT_TYPING,
         palette: true,
         pointer: "The page's Add button",
@@ -390,6 +587,17 @@ pub const COMMANDS: &[Spec] = &[
         pointer: "The account page header's Show chart or Hide chart button",
         help: "Show or hide the account's balance chart (the choice is remembered)",
     },
+    // The household's favorites (server #1580, L122).
+    Spec {
+        id: C::ToggleFavorite,
+        group: Group::Page,
+        name: "Add to or remove from favorites",
+        keys: &["f"],
+        context: NOT_TYPING,
+        palette: true,
+        pointer: "The star after the account's name in the account page header",
+        help: "Make the account a favorite, first in its group, or stop, on an account's page",
+    },
     Spec {
         id: C::SyncNow,
         group: Group::Page,
@@ -399,6 +607,80 @@ pub const COMMANDS: &[Spec] = &[
         palette: true,
         pointer: "The page header's Sync now button",
         help: "Sync now, on pages that have it",
+    },
+    // The account page's menu, reached from the palette too (L82).
+    Spec {
+        id: C::AccountOptions,
+        group: Group::Page,
+        name: "Account options…",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "The account page header's Account options button",
+        help: "Account options, on an account's page",
+    },
+    Spec {
+        id: C::Reconcile,
+        group: Group::Page,
+        name: "Reconcile…",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "The account page header's Account options, then Reconcile",
+        help: "Reconcile the account against a statement, on an account's page",
+    },
+    // The standard desktop key for Rename (§17.4), on an account's page.
+    Spec {
+        id: C::RenameAccount,
+        group: Group::Page,
+        name: "Rename account…",
+        keys: &["f2"],
+        context: NOT_TYPING,
+        palette: true,
+        pointer: "The account page header's Account options, then Rename",
+        help: "Rename the account, on an account's page",
+    },
+    // A loan's or an asset's main action (P2, L91).
+    Spec {
+        id: C::RecordBalance,
+        group: Group::Page,
+        name: "Record balance or value…",
+        keys: &["r"],
+        context: NOT_TYPING,
+        palette: true,
+        pointer: "The Record balance or Record value button in a loan's or an asset's card",
+        help: "Record a loan's balance or an asset's value, on its page",
+    },
+    // Investments' sheets and export (L96–L98), from the palette.
+    Spec {
+        id: C::WhatIfSell,
+        group: Group::Page,
+        name: "What if I sell…",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "Tax's What if I sell…, a holding's ⋯, or a holding row's ⋯",
+        help: "Estimate a sale: its proceeds, gain and tax term, on Investments",
+    },
+    Spec {
+        id: C::SetTarget,
+        group: Group::Page,
+        name: "Set a target…",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "Allocation's Set a target…",
+        help: "Set the target mix of asset classes, on Investments' Allocation",
+    },
+    Spec {
+        id: C::ExportSales,
+        group: Group::Page,
+        name: "Export sales…",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "Tax's Export sales…",
+        help: "Save the year's sales as a CSV file, on Investments' Tax",
     },
     // ---- App -----------------------------------------------------------------------------------
     Spec {
@@ -415,7 +697,7 @@ pub const COMMANDS: &[Spec] = &[
         id: C::ShowKeys,
         group: Group::App,
         name: "All keys",
-        keys: &["?"],
+        keys: &["?", "f1"],
         context: NOT_TYPING,
         palette: true,
         pointer: "Status line: All keys button",
@@ -449,8 +731,39 @@ pub const COMMANDS: &[Spec] = &[
         keys: &[],
         context: SHELL,
         palette: true,
-        pointer: "Sidebar: Sign out",
+        pointer: "Sidebar: your e-mail address, then Sign out",
         help: "Sign out of this server",
+    },
+    // Native apps only: a browser's sign-in always has the person's role (L113).
+    Spec {
+        id: C::SignInAgain,
+        group: Group::App,
+        name: "Sign in again…",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "The notice where this device may not use your account's permissions: Sign in again…",
+        help: "Sign this device out and in again, to let it use your account's permissions",
+    },
+    Spec {
+        id: C::About,
+        group: Group::App,
+        name: "About Purser",
+        keys: &[],
+        context: SHELL,
+        palette: true,
+        pointer: "Sidebar: your e-mail address, then About Purser",
+        help: "The app's version, licence, source and third-party notices",
+    },
+    Spec {
+        id: C::Quit,
+        group: Group::App,
+        name: "Quit",
+        keys: &["ctrl-q"],
+        context: SHELL,
+        palette: true,
+        pointer: "The window's Close button",
+        help: "Quit Purser",
     },
     // ---- Moving around ---------------------------------------------------------------------------
     Spec {
@@ -523,6 +836,27 @@ pub const COMMANDS: &[Spec] = &[
         pointer: "Click the item",
         help: "Open the focused item; on a chart day, filter the register to that day",
     },
+    // The desktop's menu keys and copy (DESIGN.md §17.4 "Menus and selection", L78).
+    Spec {
+        id: C::OpenMenu,
+        group: Group::Move,
+        name: "Open the menu",
+        keys: &["menu", "shift-f10"],
+        context: LIST,
+        palette: false,
+        pointer: "Right-click the row, or its ⋯ button",
+        help: "The focused row's menu, as its ⋯ button or a right-click",
+    },
+    Spec {
+        id: C::CopyRows,
+        group: Group::Move,
+        name: "Copy rows",
+        keys: &["ctrl-c"],
+        context: LIST_NOT_TYPING,
+        palette: false,
+        pointer: "The row's menu: Copy",
+        help: "Copy the selected rows (or the focused row) as tab-separated text",
+    },
     Spec {
         id: C::ExtendNext,
         group: Group::Move,
@@ -542,6 +876,16 @@ pub const COMMANDS: &[Spec] = &[
         palette: false,
         pointer: "Shift-click a row",
         help: "Add rows to the selection, upward (up to 20)",
+    },
+    Spec {
+        id: C::SelectAll,
+        group: Group::Move,
+        name: "Select All",
+        keys: &["ctrl-a"],
+        context: LIST,
+        palette: false,
+        pointer: "Select All, beside how many rows are selected",
+        help: "Select every transaction the filters match, on a register, Transactions and Search",
     },
     Spec {
         id: C::ItemAction,
@@ -644,6 +988,47 @@ pub const COMMANDS: &[Spec] = &[
         pointer: "Point at the day's mark under the chart",
         help: "On a balance forecast: the previous day with scheduled transactions",
     },
+    // Rows that open in place and a report's period (issue #81, L75).
+    Spec {
+        id: C::ExpandItem,
+        group: Group::Move,
+        name: "Open in place",
+        keys: &["right"],
+        context: TREE,
+        palette: false,
+        pointer: "The row's ▸",
+        help: "In a table whose rows open in place (Spending's categories): show the row's own rows",
+    },
+    Spec {
+        id: C::CollapseItem,
+        group: Group::Move,
+        name: "Close in place",
+        keys: &["left"],
+        context: TREE,
+        palette: false,
+        pointer: "The row's ▾",
+        help: "In a table whose rows open in place: hide the row's own rows, or go to its parent",
+    },
+    Spec {
+        id: C::PrevPeriod,
+        group: Group::Page,
+        name: "Previous period",
+        keys: &["["],
+        context: PERIOD_NOT_TYPING,
+        palette: true,
+        pointer: "A month's bar, or Custom dates",
+        help: "On Spending: the period before this one, of the same length",
+    },
+    Spec {
+        id: C::NextPeriod,
+        group: Group::Page,
+        name: "Next period",
+        keys: &["]"],
+        context: PERIOD_NOT_TYPING,
+        palette: true,
+        pointer: "A month's bar, or Custom dates",
+        help: "On Spending: the period after this one, up to today",
+    },
 ];
 
 /// The registry entry for `id`.
@@ -660,6 +1045,12 @@ pub fn action(id: CommandId) -> Box<dyn Action> {
         C::GoToOverview => Box::new(GoToOverview),
         C::GoToNeedsAttention => Box::new(GoToNeedsAttention),
         C::GoToBillsAndIncome => Box::new(GoToBillsAndIncome),
+        C::GoToTransactions => Box::new(GoToTransactions),
+        C::GoToSpending => Box::new(GoToSpending),
+        C::GoToInvestments => Box::new(GoToInvestments),
+        C::GoToBudgets => Box::new(GoToBudgets),
+        C::GoToImport => Box::new(GoToImport),
+        C::GoToSettings => Box::new(GoToSettings),
         C::GoToAccounts => Box::new(GoToAccounts),
         C::SearchEveryAccount => Box::new(SearchEveryAccount),
         C::Ask => Box::new(Ask),
@@ -674,6 +1065,7 @@ pub fn action(id: CommandId) -> Box<dyn Action> {
         C::Dismiss => Box::new(Dismiss),
         C::CopyLogs => Box::new(CopyLogs),
         C::SignOut => Box::new(SignOut),
+        C::SignInAgain => Box::new(SignInAgain),
         C::SelectNext => Box::new(SelectNext),
         C::SelectPrev => Box::new(SelectPrev),
         C::SelectFirst => Box::new(SelectFirst),
@@ -682,6 +1074,7 @@ pub fn action(id: CommandId) -> Box<dyn Action> {
         C::SelectPageUp => Box::new(SelectPageUp),
         C::OpenItem => Box::new(OpenItem),
         C::ExtendNext => Box::new(ExtendNext),
+        C::SelectAll => Box::new(SelectAll),
         C::ExtendPrev => Box::new(ExtendPrev),
         C::ItemAction => Box::new(ItemAction(1)),
         C::Send => Box::new(Send),
@@ -699,6 +1092,28 @@ pub fn action(id: CommandId) -> Box<dyn Action> {
         C::EndSchedule => Box::new(EndSchedule),
         C::DetectNow => Box::new(DetectNow),
         C::ToggleChart => Box::new(ToggleChart),
+        C::ToggleFavorite => Box::new(ToggleFavorite),
+        C::ExpandItem => Box::new(ExpandItem),
+        C::CollapseItem => Box::new(CollapseItem),
+        C::PrevPeriod => Box::new(PrevPeriod),
+        C::NextPeriod => Box::new(NextPeriod),
+        C::OpenMenu => Box::new(OpenMenu),
+        C::CopyRows => Box::new(CopyRows),
+        C::GoBack => Box::new(GoBack),
+        C::GoForward => Box::new(GoForward),
+        C::GoToSettingsSection => Box::new(GoToSettingsSection(String::new())),
+        C::AddAccount => Box::new(AddAccount),
+        C::AddAsset => Box::new(AddAsset),
+        C::AccountOptions => Box::new(AccountOptions),
+        C::Reconcile => Box::new(Reconcile),
+        C::RenameAccount => Box::new(RenameAccount),
+        C::RecordBalance => Box::new(RecordBalance),
+        C::WhatIfSell => Box::new(WhatIfSell),
+        C::SetTarget => Box::new(SetTarget),
+        C::ExportSales => Box::new(ExportSales),
+        C::YourAccount => Box::new(YourAccount),
+        C::About => Box::new(About),
+        C::Quit => Box::new(Quit),
     }
 }
 
@@ -707,10 +1122,17 @@ pub fn key_bindings(cx: &App) -> Vec<KeyBinding> {
     COMMANDS
         .iter()
         .flat_map(|s| {
-            let predicate = KeyBindingContextPredicate::parse(s.context)
-                .unwrap_or_else(|e| panic!("bad key context {:?}: {e}", s.context));
-            let predicate = Rc::new(predicate);
+            let parse = |context: &str| {
+                let p = KeyBindingContextPredicate::parse(context)
+                    .unwrap_or_else(|e| panic!("bad key context {context:?}: {e}"));
+                Rc::new(p)
+            };
+            let anywhere = parse(s.context);
+            // A key that types a character is text while a field in the list has the focus.
+            let not_typing = parse(&format!("({}) && !Input", s.context));
             s.keys.iter().map(move |k| {
+                let types = k.strip_prefix("shift-").unwrap_or(k).chars().count() == 1;
+                let predicate = if types { &not_typing } else { &anywhere };
                 // The number keys share one command; each carries its own number.
                 let action = match (s.id, k.parse::<usize>()) {
                     (C::ItemAction, Ok(n)) => Box::new(ItemAction(n)) as Box<dyn Action>,
@@ -752,6 +1174,7 @@ pub fn display_key(k: &str) -> String {
         "pageup" => "Page Up".into(),
         "pagedown" => "Page Down".into(),
         "space" => "Space".into(),
+        "f1" => "F1".into(),
         k if k.chars().count() == 1 && !parts.is_empty() => k.to_uppercase(),
         k => k.to_string(),
     };
@@ -797,6 +1220,7 @@ pub fn aria_keys(keys: &[&str]) -> String {
                 "pageup" => "PageUp".into(),
                 "pagedown" => "PageDown".into(),
                 "?" => "Shift+?".into(),
+                "f1" => "F1".into(),
                 k if k.chars().count() == 1 => k.to_uppercase(),
                 k => k.to_string(),
             });
@@ -810,6 +1234,13 @@ pub fn aria_keys(keys: &[&str]) -> String {
 pub fn id_of(action: &dyn Action) -> Option<CommandId> {
     if action.as_any().downcast_ref::<ItemAction>().is_some() {
         return Some(C::ItemAction);
+    }
+    if action
+        .as_any()
+        .downcast_ref::<GoToSettingsSection>()
+        .is_some()
+    {
+        return Some(C::GoToSettingsSection);
     }
     COMMANDS
         .iter()

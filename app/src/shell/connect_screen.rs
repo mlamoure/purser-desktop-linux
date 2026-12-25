@@ -11,6 +11,8 @@
 //!        [Continue]
 //! ```
 
+mod reset;
+mod setup;
 use crate::appearance::{hsla, tokens};
 use crate::auth::{self, format_fingerprint, spoken_fingerprint};
 use crate::commands::{CONNECT, Dismiss};
@@ -25,22 +27,21 @@ use gpui::{
 };
 use gpui_component::button::ButtonVariants as _;
 use gpui_component::input::{Input, InputEvent, InputState};
-use std::sync::OnceLock;
 
 pub struct ConnectScreen {
+    setup: setup::Setup,
+    reset: Option<reset::State>,
+    setup_epoch: u64,
     state: Entity<AppState>,
     link: Entity<InputState>,
     device: Entity<InputState>,
     focus: FocusHandle,
     /// The step last drawn, to move the focus when it changes.
     shown: &'static str,
-}
-
-fn mono_font() -> Option<SharedString> {
-    static F: OnceLock<Option<String>> = OnceLock::new();
-    F.get_or_init(|| crate::fonts::fc_match("monospace"))
-        .clone()
-        .map(SharedString::from)
+    /// A `purser://connect` link on the clipboard when the first screen showed, to offer.
+    clipboard: Option<String>,
+    /// "Copied." beside Copy sign-in link, after a copy.
+    copied: bool,
 }
 
 impl ConnectScreen {
@@ -72,13 +73,21 @@ impl ConnectScreen {
             },
         )
         .detach();
-        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        cx.observe_in(&state, window, |this, _, w, cx| {
+            this.setup_transition(w, cx)
+        })
+        .detach();
         ConnectScreen {
+            setup: setup::Setup::Initial,
+            reset: None,
+            setup_epoch: 0,
             state,
             link,
             device,
             focus: cx.focus_handle().tab_stop(true),
             shown: "",
+            clipboard: None,
+            copied: false,
         }
     }
 
@@ -100,6 +109,15 @@ impl ConnectScreen {
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.cancel_reset(cx) {
+            return;
+        }
+        if matches!(self.setup, setup::Setup::Form { .. }) {
+            self.setup = setup::Setup::Deferred;
+            self.shown = "";
+            cx.notify();
+            return;
+        }
         self.state.update(cx, |s, cx| match s.step {
             Step::Waiting => s.cancel_sign_in(cx),
             Step::Checking { .. } | Step::Confirm { .. } => s.cancel_link(cx),
@@ -113,9 +131,25 @@ impl ConnectScreen {
             return;
         }
         self.shown = step.kind();
+        self.copied = false;
+        // The first screen offers a connection link the person copied (from the web's Connect a
+        // device, or the command's output). The clipboard is read here, on this computer only.
+        self.clipboard = match step {
+            Step::Link { .. } => cx
+                .read_from_clipboard()
+                .and_then(|c| c.text())
+                .and_then(|t| connect::clipboard_link(&t)),
+            _ => None,
+        };
         let target = match step {
             Step::Link { .. } => Some(self.link.read(cx).focus_handle(cx)),
-            Step::SignIn { .. } => Some(self.device.read(cx).focus_handle(cx)),
+            Step::SignIn { .. } => match &self.reset {
+                Some(reset::State::Form { fields, .. }) => {
+                    Some(fields[0].read(cx).focus_handle(cx))
+                }
+                Some(reset::State::Submitting) => Some(self.focus.clone()),
+                _ => self.setup_focus(cx),
+            },
             Step::Done => None,
             _ => Some(self.focus.clone()),
         };
@@ -192,7 +226,7 @@ impl ConnectScreen {
                     .border_1()
                     .border_color(hsla(t.border))
                     .text_sm()
-                    .when(mono, |d| d.when_some(mono_font(), |d, f| d.font_family(f)))
+                    .when(mono, |d| d.font_family(crate::fonts::monospace()))
                     .child(value),
             )
     }
@@ -232,6 +266,35 @@ impl ConnectScreen {
                     self.text("connect-help", connect::LINK_HELP, cx)
                         .into_any_element(),
                 );
+                out.push(
+                    self.text("connect-new-server", connect::NEW_SERVER_HELP, cx)
+                        .into_any_element(),
+                );
+                if let Some(link) = self.clipboard.clone() {
+                    out.push(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(self.notice(
+                                "connect-clipboard",
+                                &connect::clipboard_words(&link),
+                                cx,
+                            ))
+                            .child(ui::tagged(
+                                "connect-use-clipboard",
+                                ui::button("connect-use-clipboard", "Use this link").on_press(
+                                    ui::pressed(cx, move |this, _, cx| {
+                                        let link = link.clone();
+                                        this.clipboard = None;
+                                        this.state.update(cx, |s, cx| s.submit_link(&link, cx));
+                                    }),
+                                ),
+                            ))
+                            .into_any_element(),
+                    );
+                }
                 out.push(
                     self.input("connect-link", connect::LINK_LABEL, &self.link, cx)
                         .into_any_element(),
@@ -363,6 +426,9 @@ impl ConnectScreen {
                 );
             }
             Step::SignIn { notice, error } => {
+                if self.reset_body(&host, &mut out, cx) || self.setup_body(&host, &mut out, cx) {
+                    return out;
+                }
                 out.push(
                     ui::heading("connect-heading", 1, format!("Sign in to {host}"))
                         .text_xl()
@@ -400,6 +466,11 @@ impl ConnectScreen {
                                 .primary()
                                 .on_press(ui::pressed(cx, |this, _, cx| this.sign_in(cx))),
                         ))
+                        .child(ui::tagged(
+                            "forgot-password",
+                            ui::button("forgot-password", "Forgot your password?")
+                                .on_press(ui::pressed(cx, |p, w, cx| p.reset_form(None, w, cx))),
+                        ))
                         .child(self.forget_button(cx))
                         .into_any_element(),
                 );
@@ -414,12 +485,52 @@ impl ConnectScreen {
                     self.text("connect-progress", connect::waiting_words(&host), cx)
                         .into_any_element(),
                 );
-                out.push(
-                    div()
-                        .flex()
-                        .child(self.cancel_button(cx))
-                        .into_any_element(),
-                );
+                let url = self.state.read(cx).sign_in_url.clone();
+                if url.is_some() {
+                    out.push(
+                        self.text("connect-waiting-help", connect::WAITING_HELP, cx)
+                            .into_any_element(),
+                    );
+                }
+                let mut buttons = div().flex().flex_wrap().items_center().gap_2();
+                if let Some(url) = url {
+                    let again = url.clone();
+                    buttons = buttons
+                        .child(ui::tagged(
+                            "connect-open-again",
+                            ui::button("connect-open-again", "Open the browser again").on_press(
+                                ui::pressed(cx, move |_, _, cx| {
+                                    let url = again.clone();
+                                    cx.spawn(async move |_, _| {
+                                        if let Err(e) = crate::desktop::open_uri(&url).await {
+                                            log::warn!("the browser could not be opened: {e}");
+                                        }
+                                    })
+                                    .detach();
+                                }),
+                            ),
+                        ))
+                        .child(ui::tagged(
+                            "connect-copy-link",
+                            ui::button("connect-copy-link", "Copy sign-in link").on_press(
+                                ui::pressed(cx, move |this, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        url.clone(),
+                                    ));
+                                    this.copied = true;
+                                    cx.notify();
+                                }),
+                            ),
+                        ));
+                    if self.copied {
+                        buttons = buttons.child(self.text(
+                            "connect-copied",
+                            "Copied. Paste it into your browser.",
+                            cx,
+                        ));
+                    }
+                }
+                out.push(buttons.child(self.cancel_button(cx)).into_any_element());
             }
             Step::Offline { error } => {
                 out.push(
@@ -538,6 +649,12 @@ impl Render for ConnectScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let step = self.state.read(cx).step.clone();
+        if matches!(step, Step::SignIn { .. }) {
+            if let Some(reset::State::Failed(error)) = &self.reset {
+                self.reset_form(Some(error.clone()), window, cx);
+            }
+            self.prepare_setup(window, cx);
+        }
         self.focus_step(&step, window, cx);
         let confirm = matches!(step, Step::Confirm { .. });
         let body = self.body(&step, cx);

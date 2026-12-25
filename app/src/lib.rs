@@ -35,6 +35,10 @@
 //!   the app-wide entity views subscribe through.
 //! - [`overview`]: the Overview (issue #9): its reads, every sentence it says and synthetic
 //!   answers; its charts are the chart kit's and its Needs attention card the attention model's.
+//! - [`totals`]: what a selection of transactions adds up to (server #1590): the request, the
+//!   server's answer and the words; `pages::selection_total` asks and draws.
+//! - [`payees`]: completing a payee as it is typed (server #1591): the read and where a form
+//!   reads it from; the field is `kit::payee_field`.
 //! - [`search`]: Search every account (issue #37): the web's transaction search read, a row
 //!   read across every account, and the page's words.
 //!
@@ -66,6 +70,7 @@ pub mod desktop;
 pub mod fonts;
 pub mod grant;
 pub mod instance;
+pub mod kit;
 pub mod live;
 pub mod model;
 pub mod money;
@@ -74,6 +79,7 @@ pub mod net;
 pub mod overview;
 pub mod pages;
 pub mod pairing;
+pub mod payees;
 pub mod reads;
 pub mod register;
 pub mod report;
@@ -83,6 +89,7 @@ pub mod shell;
 pub mod splits;
 pub mod theme;
 pub mod tls;
+pub mod totals;
 pub mod ui;
 /// The server-version window (DESIGN.md §12): `purser-release`'s, shared with the packages.
 pub use purser_release::version;

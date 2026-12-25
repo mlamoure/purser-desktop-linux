@@ -129,6 +129,7 @@ impl Model {
             card.actions
                 .push(act(ActId::UndoPair, "Undo both", Style::Outline));
             card.table = Some(pair_table(source, &counterpart, Some(pair.swapped), true));
+            self.offer_bank_text(&key, true, &mut card);
         } else {
             let choice = self.pair_choices.get(&source.id);
             card.badges
@@ -199,6 +200,19 @@ impl Model {
                 "Review individually",
                 Style::Ghost,
             ));
+        }
+        let ids: Vec<_> = [source, &counterpart]
+            .into_iter()
+            .flat_map(|s| {
+                ["expected_id", "posted_id"]
+                    .into_iter()
+                    .filter_map(|field| s.draft_str(field))
+                    .map(String::from)
+            })
+            .collect();
+        if !ids.is_empty() {
+            card.actions
+                .push(act(ActId::Selection(ids), "Details", Style::Link));
         }
         if self.busy.contains(&key) {
             for action in &mut card.actions {
@@ -300,9 +314,19 @@ impl Model {
             self.errors.insert(key, error);
         } else if undo {
             self.confirmed_pairs.remove(&id);
+            self.bank_texts.retain(|h| h.key.host != key);
         } else if let Some((source, other, swapped)) = pending {
-            match serde_json::from_value::<[ConfirmedMatch; 2]>(body) {
+            match serde_json::from_value::<[ConfirmedMatch; 2]>(body.clone()) {
                 Ok(matches) => {
+                    for m in body.as_array().into_iter().flatten() {
+                        let second = other.draft.get("expected_id") == m.get("expected_id");
+                        let counterpart = Suggestion {
+                            draft: other.draft.clone(),
+                            ..Suggestion::default()
+                        };
+                        let name = scheduled_name(if second { &counterpart } else { &source });
+                        self.keep_offer(&key, &name, m);
+                    }
                     self.confirmed_pairs.insert(
                         id,
                         ConfirmedPair {

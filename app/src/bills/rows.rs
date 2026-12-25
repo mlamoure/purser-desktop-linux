@@ -396,9 +396,16 @@ pub fn occurrence_status(i: &Instance) -> Option<&'static str> {
 /// Where an occurrence's amount comes from, when it is worth a badge.
 pub fn basis_badge(i: &Instance) -> Option<String> {
     match i.basis.as_str() {
-        "statement" => Some(match &i.statement_date {
-            Some(d) => format!("statement · closed {}", format_date(Some(d))),
-            None => "statement".into(),
+        // The statement's balance is on the badge, not only behind a hover (the web's hint).
+        "statement" => Some({
+            let mut b = match &i.statement_date {
+                Some(d) => format!("statement · closed {}", format_date(Some(d))),
+                None => "statement".into(),
+            };
+            if let Some(balance) = i.statement_balance.as_deref() {
+                b.push_str(&format!(" · balance {}", money(Some(balance))));
+            }
+            b
         }),
         _ if i.pinned => Some("pinned".into()),
         "counterparty_balance" => Some("current balance".into()),
@@ -429,13 +436,25 @@ pub fn certainty_label(c: &Certainty) -> String {
     s
 }
 
+/// Where a certainty's amount or date comes from, in words: the schedule's own rule, how the
+/// estimate is worked out ([`amount_basis_label`]), or the evidence a person or agent recorded.
+pub fn certainty_source(code: &str) -> String {
+    match code {
+        "recurrence_rule" => "the schedule's repeat rule".into(),
+        "fixed" => "the schedule's fixed amount".into(),
+        "statement_cycle" => "the card's statement cycle".into(),
+        "account_leg_removed" => "the entry no longer has this account".into(),
+        other => amount_basis_label(other),
+    }
+}
+
 /// The certainty's details, one line each, as the web's expanded certainty shows them.
 pub fn certainty_details(c: &Certainty) -> Vec<String> {
     let dim = |name: &str, d: &super::api::Dimension| {
         format!(
             "{name}: {} · {} · as of {}. {}",
             d.state,
-            d.source,
+            certainty_source(&d.source),
             d.as_of
                 .as_deref()
                 .map(|a| format_date(Some(a)))
@@ -456,7 +475,7 @@ pub fn certainty_details(c: &Certainty) -> Vec<String> {
             },
             money(Some(&o.amount)),
             format_date(Some(&o.date)),
-            o.amount_basis
+            certainty_source(&o.amount_basis)
         ));
     }
     if let Some(a) = &c.actual {
@@ -510,6 +529,30 @@ pub fn occurrence_spoken(i: &Instance) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certainty_details_say_where_a_value_comes_from_in_words() {
+        let c: Certainty = serde_json::from_value(serde_json::json!({
+            "status": "estimated",
+            "amount": {"state": "estimated", "source": "rolling_avg_3", "as_of": "2026-12-24"},
+            "date": {"state": "confirmed", "source": "recurrence_rule"},
+            "original": {"amount": "-95.0000", "amount_basis": "statement_cycle", "date": "2027-01-04"}
+        }))
+        .unwrap();
+        let lines = certainty_details(&c);
+        assert_eq!(
+            lines[0],
+            "Amount: estimated · 3-payment average · as of Dec 24, 2026."
+        );
+        assert_eq!(
+            lines[1],
+            "Date: confirmed · the schedule's repeat rule · as of not recorded."
+        );
+        assert_eq!(
+            lines[2],
+            "Original estimate: -$95.00 on Jan 4, 2027 · the card's statement cycle"
+        );
+    }
 
     pub fn schedule(id: &str, account: &str) -> Schedule {
         serde_json::from_value(serde_json::json!({

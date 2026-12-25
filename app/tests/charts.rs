@@ -5,7 +5,7 @@
 
 use gpui::{AppContext as _, Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext};
 use purser_desktop::appearance;
-use purser_desktop::charts::model::{Card, Chart, scheduled_step};
+use purser_desktop::charts::model::{self, Card, Chart, scheduled_step};
 use purser_desktop::charts::read::{BalanceQuery, Day, Money};
 use purser_desktop::charts::source::{self, Request};
 use purser_desktop::charts::{ChartEvent, ChartView, Opened, words};
@@ -39,6 +39,7 @@ fn all_synthetic() -> Vec<(&'static str, Chart)> {
             }
             .synthetic(),
         ),
+        ("balance-brokerage", req("syn-brokerage").synthetic()),
     ]
 }
 
@@ -49,6 +50,7 @@ fn raw(name: &str) -> &'static str {
         "net-worth" => source::SYNTHETIC_NET_WORTH,
         "spending" => source::SYNTHETIC_SPENDING,
         "budget" => source::SYNTHETIC_BUDGET,
+        "balance-brokerage" => source::SYNTHETIC_BALANCE_BROKERAGE,
         _ => unreachable!(),
     }
 }
@@ -63,6 +65,9 @@ fn allowed(json: &serde_json::Value, out: &mut BTreeSet<String>) {
                 out.insert(words::signed(&m));
                 out.insert(words::percent(&m));
                 out.insert(m.display().trim_start_matches('-').to_string());
+                // Whole units, as the budget bars and the gain label write them.
+                out.insert(words::whole(&m, "USD"));
+                out.insert(words::whole_signed(&m, "USD"));
             }
         }
         serde_json::Value::Number(n) => {
@@ -141,6 +146,15 @@ fn every_text(chart: &Chart) -> Vec<String> {
             t.detail.map(|d| d.0).unwrap_or_default()
         )
     }));
+    texts.extend(chart.gain_label().map(|(label, _)| label));
+    if let Chart::Budget(b) = chart {
+        texts.extend(
+            b.groups
+                .iter()
+                .flat_map(|g| &g.bars)
+                .map(model::budget_amounts),
+        );
+    }
     for item in 0..10_000 {
         let Some(card) = chart.card(item) else { break };
         texts.push(card.spoken());
@@ -1062,16 +1076,8 @@ fn a_flat_forecast_a_waiting_match_and_a_dip_say_so() {
     let keys: Vec<String> = chart.legend().into_iter().map(|k| k.label).collect();
     assert_eq!(
         keys,
-        [
-            "Balance",
-            "No scheduled transactions",
-            "2 matches to confirm"
-        ]
-    );
-    let matches = chart.legend().pop().unwrap();
-    assert_eq!(
-        matches.hint,
-        "Bills have bank rows waiting for you to confirm; the forecast already counts them as paid."
+        ["Balance", "No scheduled transactions",],
+        "a waiting match is on its row and in Needs attention, not here (L117)"
     );
     let (line, hint) = chart.could_dip().unwrap();
     assert!(line.starts_with("Could dip to $"), "{line}");
@@ -1079,4 +1085,292 @@ fn a_flat_forecast_a_waiting_match_and_a_dip_say_so() {
         hint,
         "If estimated amounts come in at the edge of their range."
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The design-language round (#81): value axis, legends, the brokerage line, empty charts, the
+// investment charts' keys, the shorter chart.
+// ---------------------------------------------------------------------------------------------
+
+fn decimal(m: &Money) -> rust_decimal::Decimal {
+    m.decimal()
+}
+
+#[test]
+fn the_value_axis_labels_the_reads_high_and_low_and_one_round_step() {
+    use purser_desktop::charts::axis::Edge;
+    use purser_desktop::charts::draw::{line_axis, line_values};
+    for (name, chart) in all_synthetic() {
+        let values = line_values(&chart);
+        if values.is_empty() {
+            continue; // the bar charts have no value axis
+        }
+        let json: serde_json::Value = serde_json::from_str(raw(name)).unwrap();
+        let mut sent = BTreeSet::new();
+        allowed(&json, &mut sent);
+        let hi = values.iter().map(|m| decimal(m)).max().unwrap();
+        let lo = values.iter().map(|m| decimal(m)).min().unwrap();
+        let high = values.iter().find(|m| decimal(m) == hi).unwrap();
+        let low = values.iter().find(|m| decimal(m) == lo).unwrap();
+        // The high and low the axis labels are values the read sent.
+        assert!(
+            sent.contains(&high.display()) && sent.contains(&low.display()),
+            "{name}"
+        );
+        let lines = line_axis(&chart, lo, hi, 120.);
+        assert_eq!(lines[0].edge, Edge::High);
+        assert_eq!(lines[0].label, words::compact(hi, "USD"), "{name}");
+        assert_eq!(lines[1].edge, Edge::Low);
+        assert_eq!(lines[1].label, words::compact(lo, "USD"), "{name}");
+        assert!(lines.len() <= 3, "{name}: two or three labels");
+        if let Some(step) = lines.get(2) {
+            assert_eq!(step.edge, Edge::Step);
+            assert!(step.value > lo && step.value < hi, "{name}");
+            // A round value: at most two significant digits.
+            let digits = step.value.abs().normalize().mantissa().to_string();
+            assert!(
+                digits.trim_end_matches('0').len() <= 2,
+                "{name}: {}",
+                step.value
+            );
+        }
+    }
+}
+
+#[test]
+fn a_brokerage_balance_draws_what_was_put_in_and_labels_the_gain() {
+    let (_, chart) = all_synthetic().pop().unwrap();
+    let Chart::Balance(b) = &chart else { panic!() };
+    assert!(b.has_put_in());
+    let keys: Vec<(String, String)> = chart
+        .legend()
+        .into_iter()
+        .map(|k| (k.label, k.hint))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            ("Value".into(), String::new()),
+            (
+                "Starting value plus money added".into(),
+                "The value with the market taken out: the gap above it is your gain.".into()
+            ),
+        ]
+    );
+    let last = b.points.len() - 1;
+    let card = chart.card(last).unwrap();
+    let rows: Vec<(&str, &str)> = card
+        .rows
+        .iter()
+        .map(|r| (r.label.as_str(), r.value.as_str()))
+        .collect();
+    let p = &b.points[last];
+    assert_eq!(
+        rows,
+        [
+            ("Value", p.value.display().as_str()),
+            (
+                "Starting value plus money added",
+                p.put_in.as_ref().unwrap().display().as_str()
+            ),
+            ("Gain", words::signed(p.gain.as_ref().unwrap()).as_str()),
+        ]
+    );
+    let gain = b.tiles.gain.as_ref().unwrap();
+    assert_eq!(
+        chart.gain_label().map(|g| g.0),
+        Some(format!("{} gain", words::whole_signed(gain, "USD")))
+    );
+    // With a forecast after the history the gain is not labelled, as on the web.
+    let mut ahead = b.clone();
+    ahead.points[last].forecast = true;
+    assert!(Chart::Balance(ahead).gain_label().is_none());
+    // An ordinary account draws no such line.
+    let (_, checking) = all_synthetic().remove(0);
+    assert!(checking.legend().iter().all(|k| k.id != "put-in"));
+    assert!(checking.gain_label().is_none());
+}
+
+#[test]
+fn the_budget_chart_says_each_bar_and_keys_every_mark() {
+    let (_, chart) = all_synthetic().remove(4);
+    let Chart::Budget(b) = &chart else { panic!() };
+    let labels: Vec<String> = chart.legend().into_iter().map(|k| k.label).collect();
+    assert_eq!(
+        labels,
+        [
+            "Budget",
+            "Actual",
+            "Scheduled to come",
+            "Where spending would be at an even pace",
+            "Over budget",
+            "Projected over: scheduled bills would take it past the budget",
+            "Where the budget ends, on a bar that runs past it",
+        ]
+    );
+    let bars: Vec<_> = b.groups.iter().flat_map(|g| &g.bars).collect();
+    assert_eq!(model::budget_amounts(bars[0]), "$612 of $900");
+    let transport = bars.iter().find(|x| x.name == "Transport").unwrap();
+    assert_eq!(model::budget_amounts(transport), "$301 of $250");
+    assert_eq!(model::budget_over(transport), (true, false));
+    // Income is never "over".
+    let salary = bars.iter().find(|x| x.kind == "income").unwrap();
+    assert_eq!(model::budget_over(salary), (false, false));
+    // One scale: the over-budget bar runs past its track; the others stay within theirs.
+    let shapes = model::budget_shapes(b);
+    let at = bars.iter().position(|x| x.name == "Transport").unwrap();
+    assert!(shapes[at].beyond());
+    assert!(shapes.iter().all(|s| s.actual <= 1.0 && s.track <= 1.0));
+    // Its group headings are the read's.
+    let headings: Vec<&str> = b.groups.iter().map(|g| g.label.as_str()).collect();
+    assert_eq!(headings, ["Spending", "Income"]);
+    // A budget with no pace, nothing scheduled and nothing over keys only what it draws.
+    let mut quiet = b.clone();
+    quiet.legend.paced = false;
+    quiet.legend.scheduled = false;
+    quiet.counts.projected_over = 0;
+    for g in &mut quiet.groups {
+        for bar in &mut g.bars {
+            bar.actual = bar.budget.clone();
+            bar.scheduled_remaining = None;
+            bar.expected_to_date = None;
+        }
+    }
+    let labels: Vec<String> = Chart::Budget(quiet)
+        .legend()
+        .into_iter()
+        .map(|k| k.label)
+        .collect();
+    assert_eq!(labels, ["Budget", "Actual", "Over budget"]);
+}
+
+#[test]
+fn a_chart_with_nothing_to_draw_says_why() {
+    let mut charts = all_synthetic();
+    for (name, chart) in charts.iter_mut() {
+        assert_eq!(chart.empty(), None, "{name} has something to draw");
+        match chart {
+            Chart::Balance(b) => b.points.truncate(1),
+            Chart::NetWorth(n) => n.points.truncate(1),
+            Chart::Spending(s) => {
+                s.bars.clear();
+                s.everything_else = None;
+            }
+            Chart::Budget(b) => b.groups.iter_mut().for_each(|g| g.bars.clear()),
+        }
+    }
+    let said: Vec<_> = charts.iter().map(|(_, c)| c.empty().unwrap()).collect();
+    assert_eq!(
+        said,
+        [
+            "No balance history yet.",
+            "No balance history yet.",
+            "Not enough history yet to draw a trend.",
+            "No spending in this period.",
+            "No lines for this period yet.",
+            "No balance history yet.",
+        ]
+    );
+    let Chart::NetWorth(mut n) = charts.remove(2).1 else {
+        panic!()
+    };
+    n.history_start = None;
+    assert_eq!(
+        Chart::NetWorth(n).empty(),
+        Some("No transactions yet: net worth history starts with the first one.")
+    );
+}
+
+#[gpui::test]
+fn the_account_pages_shorter_chart_is_170_pixels_of_plot(cx: &mut TestAppContext) {
+    let h = open_chart(cx, balance_request());
+    let tall = h.cx.debug_bounds("chart-balance-days").unwrap().size.height;
+    let chart = h.chart.clone();
+    h.cx.update(|_, cx| chart.update(cx, |c, cx| c.set_compact(true, cx)));
+    h.cx.run_until_parked();
+    let short = h.cx.debug_bounds("chart-balance-days").unwrap().size.height;
+    // 170 px of plot and the 18 px row of scheduled days.
+    assert_eq!(short, gpui::px(188.));
+    assert!(short <= tall + gpui::px(1.), "{short:?} {tall:?}");
+}
+
+fn investment_series(days: usize) -> serde_json::Value {
+    let series: Vec<_> = (0..days)
+        .map(|i| {
+            serde_json::json!({
+                "date": format!("2026-11-{:02}", i + 1),
+                "value": format!("{}.00", 1000 + i * 10),
+                "put_in": "1000.00",
+                "growth": format!("0.{:04}", i * 7),
+            })
+        })
+        .collect();
+    serde_json::json!({ "series": series })
+}
+
+#[gpui::test]
+fn investment_charts_step_by_day_on_the_keys_and_the_pointer(cx: &mut TestAppContext) {
+    use purser_desktop::charts::investments::InvestmentPlot;
+    let report = std::env::temp_dir().join(format!(
+        "purser-investment-test-{}-{:?}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+    ));
+    let r = report.clone();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        let bindings = commands::key_bindings(cx);
+        cx.bind_keys(bindings);
+        cx.set_global(report::Report::new(Some(r)));
+        appearance::init(false, false, cx);
+    });
+    let slot: Rc<RefCell<Option<Entity<InvestmentPlot>>>> = Rc::default();
+    let s = slot.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let plot = InvestmentPlot::new(&investment_series(30), "USD".into(), false).unwrap();
+        let plot = cx.new(|_| plot);
+        *s.borrow_mut() = Some(plot.clone());
+        gpui_component::Root::new(plot, window, cx)
+    });
+    vcx.run_until_parked();
+    let plot = slot.borrow().clone().unwrap();
+    let selected = |vcx: &mut VisualTestContext| vcx.update(|_, cx| plot.read(cx).selected());
+    assert_eq!(selected(vcx), 29, "the chart opens on the last day");
+
+    // The pointer: a click at the plot's left edge steps to the first day and takes the keys.
+    let bounds = vcx.debug_bounds("investment-history-plot").unwrap();
+    let at = bounds.origin + gpui::point(gpui::px(14.), bounds.size.height / 2.);
+    vcx.simulate_mouse_move(at, None, Modifiers::none());
+    vcx.run_until_parked();
+    vcx.simulate_click(at, Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(selected(vcx), 0);
+
+    for (keys, want) in [
+        ("right right", 2),
+        ("left", 1),
+        ("j j", 3),
+        ("k", 2),
+        ("pagedown", 9),
+        ("pageup", 2),
+        ("end", 29),
+        ("home", 0),
+    ] {
+        vcx.simulate_keystrokes(keys);
+        vcx.run_until_parked();
+        assert_eq!(selected(vcx), want, "{keys}");
+    }
+    // Each step says the day's card, with each line drawn and its value that day.
+    let steps: Vec<serde_json::Value> = std::fs::read_to_string(&report)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|e| e["event"] == "chart_step")
+        .map(|e| e["data"].clone())
+        .collect();
+    assert_eq!(
+        steps.last().unwrap()["label"],
+        "Nov 1, 2026, Value $1,000.00, Starting value plus money added $1,000.00"
+    );
+    let _ = std::fs::remove_file(&report);
 }

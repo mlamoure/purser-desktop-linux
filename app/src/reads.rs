@@ -16,6 +16,7 @@
 //! [`Reads`] global and watch again when the source is replaced (see `agent::store`).
 
 use crate::agent::backend::SharedBackend;
+use crate::net::NetError;
 use gpui::{App, AsyncApp, Global};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -26,9 +27,27 @@ use std::time::Duration;
 /// The polling fallback's interval (server design: the UI polls every 30 seconds).
 pub const POLL_EVERY: Duration = Duration::from_secs(30);
 
-/// A body, or why the read failed (the server's words).
-pub type Body = Result<Value, String>;
+/// A body, or why the read failed (with the server's refusal, whichever way it came).
+pub type Body = Result<Value, NetError>;
 pub type OnBody = Rc<dyn Fn(Body, &mut App)>;
+
+/// The refusal behind a [`crate::agent::backend::Backend`]'s error.
+pub fn net_error(e: anyhow::Error) -> NetError {
+    e.downcast::<NetError>()
+        .unwrap_or_else(|e| NetError::Other(format!("{e:#}")))
+}
+
+/// A `/live` answer (the socket's, or the live client's own polling) as a [`Body`].
+fn live_body(status: u16, body: &Value) -> Body {
+    if (200..300).contains(&status) {
+        Ok(body.clone())
+    } else {
+        Err(NetError::Status(
+            status,
+            crate::net::error_detail(body).unwrap_or_default(),
+        ))
+    }
+}
 
 /// Where watched reads come from. Implemented by [`Polling`] here and by the live client (#5).
 pub trait ReadSource {
@@ -129,7 +148,7 @@ impl Polling {
             let fut = self.backend.get(&path);
             let state = state.clone();
             cx.spawn(async move |cx: &mut AsyncApp| {
-                let body = fut.await.map_err(|e| format!("{e:#}"));
+                let body = fut.await.map_err(net_error);
                 // The watch may have gone while the read was in flight.
                 let cb = state.borrow().watches.get(&id).map(|w| w.1.clone());
                 if let Some(cb) = cb {
@@ -245,12 +264,7 @@ impl LiveReads {
                     .find(|w| w._sub.id() == id)
                     .map(|w| w.on_body.clone());
                 if let Some(cb) = cb {
-                    let body = if (200..300).contains(status) {
-                        Ok((**body).clone())
-                    } else {
-                        Err(format!("the server answered {status}"))
-                    };
-                    cb(body, cx);
+                    cb(live_body(*status, body), cx);
                 }
             },
         );
@@ -280,7 +294,7 @@ pub fn split(path_and_query: &str) -> (String, crate::live::protocol::Query) {
 impl ReadSource for LiveReads {
     fn watch(&self, path: &str, on_body: OnBody, cx: &mut App) -> u64 {
         let (p, query) = split(path);
-        let sub = crate::live::subscribe(cx, "agent", &p, query);
+        let sub = crate::live::subscribe_shared(cx, "agent", &p, query);
         let mut s = self.state.borrow_mut();
         s.next += 1;
         let id = s.next;
@@ -313,7 +327,7 @@ impl ReadSource for LiveReads {
         }
         let fut = self.backend.get(path);
         cx.spawn(async move |cx: &mut AsyncApp| {
-            let body = fut.await.map_err(|e| format!("{e:#}"));
+            let body = fut.await.map_err(net_error);
             cx.update(|cx| {
                 for cb in cbs {
                     cb(body.clone(), cx);
@@ -325,5 +339,23 @@ impl ReadSource for LiveReads {
 
     fn is_live(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kit::notice::must_sign_in_again;
+    use serde_json::json;
+
+    /// The refusal reads the same over the socket and over REST.
+    #[test]
+    fn a_refusal_keeps_its_code_whichever_way_it_came() {
+        let answer = json!({"detail": {"code": "browser_sign_in_required", "message": "no"}});
+        let live = live_body(403, &answer).unwrap_err();
+        let rest = NetError::Status(403, answer["detail"].to_string());
+        assert_eq!(live, net_error(rest.into()));
+        assert!(must_sign_in_again(&live));
+        assert_eq!(live_body(200, &answer), Ok(answer));
     }
 }

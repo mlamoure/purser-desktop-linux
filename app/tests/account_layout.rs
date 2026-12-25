@@ -175,7 +175,7 @@ impl App<'_> {
     /// Where the fixed parts are: the header, the column heads, the footer.
     fn fixed(&mut self) -> [Bounds<Pixels>; 3] {
         [
-            self.must("breadcrumb-accounts"),
+            self.must("page-header"),
             self.must("register-heads"),
             self.must("register-showing"),
         ]
@@ -278,6 +278,22 @@ fn the_chart_folds_by_key_and_pointer_and_the_choice_is_remembered(cx: &mut Test
     assert!(short.read(|p| p.chart_shown()));
     let event = short.events("chart_shown").last().cloned().unwrap();
     assert_eq!(event["chosen"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_laptop_window_shows_the_short_chart_and_eight_rows(cx: &mut TestAppContext) {
+    // The short chart with its figures beside it, the one-line header and the compact balance
+    // band leave the window the chart and at least eight register rows, so it is shown by
+    // default (#81, amends L55's fold). On the desktop that is a 1,000 px window (the review
+    // captures); the test platform's fonts draw every line taller, so its window is 1,150 px,
+    // and the summary band of this account (a bank feed's) is drawn as well.
+    let dir = temp("config");
+    let mut app = open(cx, 1150.0, &dir);
+    assert!(app.read(|p| p.chart_shown()), "the chart shows");
+    assert!(app.bounds("account-chart").is_some());
+    let rows = app.read(|p| p.rows_in_view());
+    assert!(rows >= 8, "eight rows beside the chart: {rows}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -511,5 +527,39 @@ fn the_agent_panel_docks_while_the_register_keeps_a_complete_row(cx: &mut TestAp
         (true, true),
         "the open panel lies over the page"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The favorite star after the account's name (server #1580): `f`, a click and the palette all
+/// change it, and it moves nothing in the header.
+#[gpui::test]
+fn the_favorite_star_has_a_key_and_a_pointer_path(cx: &mut TestAppContext) {
+    let dir = temp("favorite");
+    let mut app = open(cx, 1000.0, &dir);
+    let star = app.cx.debug_bounds("account-favorite").expect("the star");
+    let options = app.cx.debug_bounds("account-options").unwrap();
+    let header = app.cx.debug_bounds("page-header").unwrap();
+    app.cx.simulate_keystrokes("f");
+    app.settle();
+    let sent = |app: &App| -> Vec<bool> {
+        app.events("account_favorite")
+            .iter()
+            .map(|e| e["favorite"] == true)
+            .collect()
+    };
+    assert_eq!(sent(&app), [true]);
+    app.cx
+        .simulate_click(star.center(), gpui::Modifiers::none());
+    app.settle();
+    assert_eq!(sent(&app), [true, false], "the click removes what f added");
+    assert_eq!(app.cx.debug_bounds("account-favorite"), Some(star));
+    assert_eq!(app.cx.debug_bounds("account-options"), Some(options));
+    assert_eq!(app.cx.debug_bounds("page-header"), Some(header));
+    // From the palette, by its name.
+    app.cx.simulate_keystrokes("ctrl-k");
+    app.cx.simulate_input("favorites");
+    app.cx.simulate_keystrokes("enter");
+    app.settle();
+    assert_eq!(sent(&app), [true, false, true]);
     let _ = std::fs::remove_dir_all(&dir);
 }

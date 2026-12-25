@@ -453,6 +453,26 @@ fn pointer_only_walkthrough(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn recent_keeps_the_selected_row_in_view_on_a_short_window(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    let height = gpui::px(600.);
+    app.cx.simulate_resize(gpui::size(gpui::px(900.), height));
+    app.cx.run_until_parked();
+    app.tab_to("recent");
+    let last = app.labels().1.len() - 1;
+    assert!(last > 0);
+    for (key, index) in [("end", last), ("home", 0)] {
+        app.keys(key);
+        let selector = Box::leak(format!("overview-recent-{index}").into_boxed_str());
+        let row = app.cx.debug_bounds(selector).expect("recent row");
+        assert!(
+            row.top() >= gpui::px(0.) && row.bottom() <= height,
+            "{key} should reveal row {index} at {row:?}"
+        );
+    }
+}
+
+#[gpui::test]
 fn a_recent_splits_card_opens_from_the_keyboard_and_on_hover(cx: &mut TestAppContext) {
     let mut app = open(cx);
     // Keyboard: Recent transactions' second row is the split; its card opens on focus.
@@ -483,4 +503,51 @@ fn a_recent_splits_card_opens_from_the_keyboard_and_on_hover(cx: &mut TestAppCon
         .advance_clock(purser_desktop::pages::split_card::HOVER_OPEN);
     app.cx.run_until_parked();
     assert!(app.drawn("split-card"), "the hovered split's card");
+}
+
+/// L112: Needs attention on the Overview holds live reads of its own, which stop with the
+/// Overview's while it is out of sight.
+#[gpui::test]
+fn needs_attention_goes_out_of_sight_with_the_page(cx: &mut TestAppContext) {
+    use purser_desktop::pages::Page as _;
+    let mut app = open(cx);
+    let page = app.page();
+    app.cx.update(|_, cx| {
+        let page = page.read(cx);
+        assert_eq!(page.parts(), [page.attention().entity_id()]);
+    });
+}
+
+/// A screen reader follows a list that lands with a selected row, so only the list that has the
+/// focus announces one: here the Recent transactions, never the charts, Needs attention or
+/// Coming up.
+#[gpui::test]
+fn only_the_focused_list_announces_a_selected_row(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    app.cx.simulate_accessibility_activation();
+    let selected = |app: &mut App| -> Vec<String> {
+        app.cx.update(|window, cx| window.draw(cx).clear(cx));
+        app.cx.run_until_parked();
+        let json = app
+            .cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("an accessibility tree");
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let nodes = tree["nodes"].as_object().expect("nodes");
+        nodes
+            .values()
+            .filter(|n| n["aria"]["role"] == "ListBoxOption" && n["aria"]["selected"] == true)
+            .map(|n| n["aria"]["label"].as_str().unwrap_or_default().to_string())
+            // The sidebar's current page.
+            .filter(|l| !l.ends_with("current page"))
+            .collect()
+    };
+    // A Needs attention entry is spoken by its own words; the lists by their rows' labels.
+    for part in ["net-worth", "attention", "coming", "recent"] {
+        app.tab_to(part);
+        let said = selected(&mut app);
+        assert_eq!(said.len(), 1, "{part} has the focus: {said:?}");
+    }
+    let (_, recent) = app.labels();
+    assert_eq!(selected(&mut app), [recent[0].clone()]);
 }

@@ -127,9 +127,9 @@ pub(crate) fn agent_ask(kind: AskKind, anchor: Anchor, window: &mut Window, cx: 
     agent_panel::ask(kind, vec![anchor], window, cx);
 }
 
-/// The table's columns after the name: (width, narrowest). On a narrow page they shrink to their
-/// narrowest and cut their words short (the row's accessible name keeps them whole); the name
-/// column keeps [`NAME_MIN`].
+/// The table's columns after the name: (width, narrowest). On a narrow page the columns of words
+/// shrink to their narrowest and cut their words short (the row's accessible name keeps them
+/// whole), with the name column down to [`NAME_MIN`]; the amount and next due keep their width.
 const COLUMNS: [(f32, f32); 5] = [
     (120.0, 56.0),
     (170.0, 80.0),
@@ -138,6 +138,9 @@ const COLUMNS: [(f32, f32); 5] = [
     (70.0, 52.0),
 ];
 const NAME_MIN: f32 = 120.0;
+/// The name column's share before the window's spare width is added: it gives way with the
+/// other columns instead of alone, so a payee is not cut short while Category has room (B1).
+const NAME_BASIS: f32 = 220.0;
 /// The ⋯ button's column at a row's end.
 const MORE_W: f32 = 32.0;
 const CATEGORY: usize = 0;
@@ -146,18 +149,26 @@ const AMOUNT: usize = 2;
 const DUE: usize = 3;
 const STATUS: usize = 4;
 
-/// Column `i` at width `w` (its [`COLUMNS`] width, or the page's measured one).
+/// Column `i` at width `w` (its [`COLUMNS`] width, or the page's measured one). The amount and
+/// the next due date keep their measured width, so they are never cut (L52); the columns of
+/// words give way (B1).
 fn column_w(i: usize, w: f32) -> gpui::Div {
     let (_, min) = COLUMNS[i];
-    div()
-        .w(px(w))
-        .min_w(px(min))
-        .flex_shrink(1.0)
-        .overflow_hidden()
+    let d = div().w(px(w)).overflow_hidden();
+    if matches!(i, AMOUNT | DUE) {
+        d.flex_shrink_0()
+    } else {
+        d.min_w(px(min)).flex_shrink(1.0)
+    }
 }
 
 fn name_column() -> gpui::Div {
-    div().flex_1().min_w(px(NAME_MIN)).overflow_hidden()
+    div()
+        .flex_grow(1.0)
+        .flex_shrink(1.0)
+        .flex_basis(px(NAME_BASIS))
+        .min_w(px(NAME_MIN))
+        .overflow_hidden()
 }
 
 enum Load {
@@ -185,6 +196,8 @@ enum Read {
 }
 
 pub struct BillsPage {
+    /// The page's width as drawn: the form's sheet takes its share of it.
+    room: sheet::Room,
     state: Entity<AppState>,
     focus: FocusHandle,
     backend: Option<Backend>,
@@ -222,6 +235,8 @@ pub struct BillsPage {
     reveal: bool,
     /// The schedule whose form opens once the page has read it ([`Route::EditSchedule`]).
     edit_link: Option<String>,
+    /// The row Back comes back to (`Page::restore_view`), selected once it is listed.
+    restore_key: Option<Item>,
     categories_read: bool,
     /// New scheduled transaction asked for before the accounts were read: its form opens once
     /// they are, so `n` pressed as the page opens is not lost.
@@ -278,6 +293,7 @@ impl BillsPage {
             },
         );
         let mut this = BillsPage {
+            room: Default::default(),
             state,
             focus: cx.focus_handle().tab_stop(true),
             backend: None,
@@ -310,6 +326,7 @@ impl BillsPage {
             widths: COLUMNS.map(|(w, _)| w),
             reveal: false,
             edit_link,
+            restore_key: None,
             new_waiting: false,
             categories_read: false,
         };
@@ -580,10 +597,12 @@ impl BillsPage {
             }
         }
         self.items = items;
-        if let Some(c) = current
+        let wanted = self.restore_key.clone().or(current);
+        if let Some(c) = wanted
             && let Some(ix) = self.items.iter().position(|i| *i == c)
         {
             self.selected = ix;
+            self.restore_key = None;
         }
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
         // An open menu follows its item's data (an override's answer pins the occurrence, so
@@ -759,11 +778,19 @@ impl BillsPage {
         }
     }
 
+    /// What the row `key` is called on the page. Its occurrences and its form are named the
+    /// same, never by the schedule's stored name (server decision 229).
+    fn who(&self, key: &str) -> &str {
+        self.labels
+            .get(key)
+            .map_or("scheduled transaction", |l| &l.who)
+    }
+
     fn item_anchor(&self, item: &Item) -> Option<Anchor> {
         match item {
             Item::Schedule { key } => {
                 let (_, r) = self.row(key)?;
-                let who = &self.labels.get(key)?.who;
+                let who = self.who(key);
                 Some(agent_anchor(
                     &r.schedule.id,
                     None,
@@ -778,7 +805,7 @@ impl BillsPage {
                     i.occurrence_date.as_deref(),
                     format!(
                         "Scheduled item · {} · {}",
-                        p.name,
+                        self.who(&p.key),
                         dates::format_date(Some(&i.date))
                     ),
                 ))
@@ -933,9 +960,11 @@ impl BillsPage {
 
     // ---- the form sheet ----------------------------------------------------------------------
 
+    /// The form: a new scheduled transaction, or an edit of one, named as the row it is opened
+    /// from.
     fn open_sheet(
         &mut self,
-        existing: Option<Schedule>,
+        existing: Option<(Schedule, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -945,6 +974,7 @@ impl BillsPage {
         if self.accounts.is_empty() {
             return;
         }
+        let (existing, name) = existing.unzip();
         // A new scheduled transaction starts on the first open account listed.
         let default_account = self
             .groups
@@ -970,14 +1000,19 @@ impl BillsPage {
         } else {
             dates::today()
         };
-        let form = ScheduleForm::new(
+        let mut form = ScheduleForm::new(
             &self.accounts,
             existing.as_ref(),
             account_path.as_deref(),
             &today,
         );
+        if let Some(name) = name {
+            form.name = name;
+        }
         let (accounts, categories) = (self.accounts.clone(), self.categories.clone());
-        let sheet = cx.new(|cx| ScheduleSheet::new(form, b, accounts, categories, window, cx));
+        let room = self.room.clone();
+        let sheet =
+            cx.new(|cx| ScheduleSheet::new(form, b, accounts, categories, room, window, cx));
         cx.subscribe_in(
             &sheet,
             window,
@@ -1031,8 +1066,8 @@ impl BillsPage {
         if r.schedule.status == "ended" {
             return;
         }
-        let s = r.schedule.clone();
-        self.open_sheet(Some(s), window, cx);
+        let (s, name) = (r.schedule.clone(), self.who(key).to_string());
+        self.open_sheet(Some((s, name)), window, cx);
     }
 
     /// Open the linked schedule's form ([`Route::EditSchedule`]) once the schedules, accounts
@@ -1090,6 +1125,15 @@ impl BillsPage {
             Some("end")
         } else {
             None
+        }
+    }
+
+    /// Make the synthetic stand-in a server of the release before the list of bank texts (tests).
+    pub fn synthetic_older_server(&self, on: bool) {
+        if let Some(Backend::Synthetic(s)) = &self.backend
+            && let Ok(mut s) = s.lock()
+        {
+            s.one_text = on;
         }
     }
 
@@ -1151,18 +1195,10 @@ impl BillsPage {
     // ---- drawing -----------------------------------------------------------------------------
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .child(
-                ui::heading("page-title", 1, "Bills & income")
-                    .text_xl()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .flex_1(),
-            )
-            .child(
+        // The page header (§17.4): Back and Forward, the title, Show status as its fact, Detect
+        // now beside the one main action.
+        crate::kit::page_header::PageHeader::new("Bills & income")
+            .fact_el(
                 tag(
                     "bills-status",
                     self.status_choice
@@ -1170,7 +1206,7 @@ impl BillsPage {
                 )
                 .w(px(130.0)),
             )
-            .child(tag(
+            .menu(tag(
                 "bills-detect",
                 ui::command_button("bills-detect", "Detect now", CommandId::DetectNow)
                     .outline()
@@ -1181,7 +1217,7 @@ impl BillsPage {
                         }
                     })),
             ))
-            .child(tag(
+            .action(tag(
                 "page-add",
                 ui::command_button("page-add", "New scheduled transaction", CommandId::AddItem)
                     .primary()
@@ -1285,11 +1321,6 @@ impl BillsPage {
         }
         let by_agent = glow.is_some_and(|(g, _)| g.by_agent);
         let ended = s.status == "ended";
-        let status_colour = match s.status.as_str() {
-            "active" => t.positive,
-            "paused" => t.warning,
-            _ => t.text_secondary,
-        };
         let n = self.items.len();
         let k1 = key.clone();
         // The row's own actions are in its ⋯ menu at the row's end (L59).
@@ -1383,10 +1414,18 @@ impl BillsPage {
                                             .child(l.who.clone())
                                             .into_any_element()
                                     } else {
+                                        // The name starts at the column's left edge and
+                                        // ends in an ellipsis where it is too long (B1).
                                         tag(
                                             format!("bills-name-{key}"),
                                             ui::button(format!("bills-name-{key}"), l.who.clone())
                                                 .link()
+                                                .flex_shrink(1.0)
+                                                .min_w_0()
+                                                .debug_selector({
+                                                    let k = key.clone();
+                                                    move || format!("bills-name-label-{k}")
+                                                })
                                                 .accessibility_label(format!("Edit {}", l.who))
                                                 .on_press(ui::pressed(cx, move |this, w, cx| {
                                                     if agent_panel::picking(cx).is_none() {
@@ -1394,6 +1433,8 @@ impl BillsPage {
                                                     }
                                                 })),
                                         )
+                                        .flex()
+                                        .min_w_0()
                                         .into_any_element()
                                     })
                                     .when(by_agent, |d| {
@@ -1404,10 +1445,20 @@ impl BillsPage {
                                         )))
                                     }),
                             )
-                            .child(
+                            .child({
+                                // A long category ends in an ellipsis; its whole name is its
+                                // tooltip (and in the row's spoken name).
+                                let whole = l.category.clone();
                                 cell(CATEGORY, l.category.clone(), prev("category"), cx)
-                                    .text_color(hsla(t.text_secondary)),
-                            )
+                                    .id(SharedString::from(format!("bills-category-{key}")))
+                                    .text_color(hsla(t.text_secondary))
+                                    .when(!whole.is_empty(), |d| {
+                                        d.tooltip(move |w, cx| {
+                                            gpui_component::tooltip::Tooltip::new(whole.clone())
+                                                .build(w, cx)
+                                        })
+                                    })
+                            })
                             .child(cell(REPEATS, l.cadence.clone(), prev("cadence"), cx))
                             .child(
                                 self.column(AMOUNT)
@@ -1443,7 +1494,11 @@ impl BillsPage {
                                     .flex()
                                     .flex_col()
                                     .children(was(prev("status").as_deref(), cx))
-                                    .child(badge(s.status.clone(), status_colour, cx)),
+                                    .child(div().flex().child(crate::kit::controls::state_pill(
+                                        crate::kit::values::humanize(&s.status),
+                                        crate::kit::controls::Tone::of(&s.status),
+                                        cx,
+                                    ))),
                             ),
                     )
                     .child(
@@ -1558,9 +1613,41 @@ impl Focusable for BillsPage {
     }
 }
 
+/// Bills & income as the person left it, for Back (`Page::save_view`).
+struct BillsView {
+    filter: String,
+    item: Option<Item>,
+}
+
 impl Page for BillsPage {
     fn route(&self) -> Route {
         Route::BillsAndIncome
+    }
+
+    fn draws_header(&self) -> bool {
+        true
+    }
+
+    fn save_view(&self, _: &Window, _: &App) -> Option<crate::pages::ViewState> {
+        Some(crate::pages::ViewState::new(BillsView {
+            filter: self.filter.key().to_string(),
+            item: self.items.get(self.selected).cloned(),
+        }))
+    }
+
+    fn restore_view(
+        &mut self,
+        view: crate::pages::ViewState,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = view.take::<BillsView>() else {
+            return;
+        };
+        self.choose_status(&v.filter, cx);
+        self.restore_key = v.item.filter(|i| matches!(i, Item::Schedule { .. }));
+        self.rebuild_items();
+        cx.notify();
     }
 
     fn commands(&self) -> &'static [CommandId] {
@@ -1717,7 +1804,12 @@ impl Render for BillsPage {
                                             "bills_forecast",
                                             serde_json::json!({"account": route.title()}),
                                         );
-                                        crate::shell::navigate(route.clone(), w, cx)
+                                        // With its 30-day forecast on and the chart shown (B4).
+                                        if let Route::Account { id, name } = route.clone() {
+                                            crate::pages::account::open_with_forecast(
+                                                id, name, w, cx,
+                                            );
+                                        }
                                     }),
                             ))
                         }),
@@ -1810,6 +1902,25 @@ impl Render for BillsPage {
                     this.detect(cx)
                 }
             }))
+            // Measured as it is drawn; a width that changes the sheet's draws it again.
+            .child(
+                gpui::canvas(
+                    {
+                        let (room, sheet) = (self.room.clone(), self.sheet.clone());
+                        move |b, _, cx| {
+                            let was = room.replace(b.size.width);
+                            if sheet::width_in(was) != sheet::width_in(b.size.width)
+                                && let Some(sheet) = sheet
+                            {
+                                cx.defer(move |cx| sheet.update(cx, |_, cx| cx.notify()));
+                            }
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(content)
             .children(self.sheet.clone())
             .children(confirm)

@@ -67,6 +67,21 @@ pub struct AppState {
     /// The session's own live reads: the accounts (sidebar balances) and Needs attention.
     live_accounts: Option<live::Subscription>,
     live_attention: Option<live::Subscription>,
+    live_feeds: Option<live::Subscription>,
+    /// The server says this copy was started inert (`/auth/me`'s `inert`, decision 200): no bank
+    /// syncs and no outbound calls. Every page shows the web's warning.
+    pub inert: bool,
+    /// The signed-in session holds the admin scope (`/auth/me`'s `scopes`): admin-only controls
+    /// show, as the web's `useIsAdmin` (the server still enforces the scope).
+    pub admin: bool,
+    /// The bank feeds (`GET /connections`), for the status line; `None` before they are read or
+    /// when the read failed (the status line then says nothing about them).
+    pub feeds: Option<Vec<crate::accounts::ApiConnection>>,
+    /// Why the accounts could not be read, for the sidebar; cleared by the next answer.
+    pub accounts_error: Option<String>,
+    /// The browser sign-in's address while it is pending: the Connect screen's "Open the
+    /// browser again" and "Copy sign-in link".
+    pub sign_in_url: Option<String>,
 }
 
 impl AppState {
@@ -108,7 +123,17 @@ impl AppState {
             refresh_timer: None,
             live_accounts: None,
             live_attention: None,
+            live_feeds: None,
+            inert: false,
+            admin: false,
+            feeds: None,
+            accounts_error: None,
+            sign_in_url: None,
         };
+        if this.config.synthetic {
+            this.feeds = crate::overview::synthetic::answer("/connections")
+                .and_then(|v| serde_json::from_value(v).ok());
+        }
         this.show_server();
         this.step = step;
         this.session.connection = this.connection_for_step();
@@ -749,6 +774,9 @@ impl AppState {
         self.session.groups.clear();
         self.session.accounts_loaded = false;
         self.session.attention = None;
+        self.inert = false;
+        self.feeds = None;
+        self.accounts_error = None;
     }
 
     /// Leaving a server (another one replaces it, or the person forgets it): revoke this
@@ -809,16 +837,19 @@ impl AppState {
                 .await
                 .ok()
                 .map(|s| s.counted);
-            let user = api
-                .get_json::<serde_json::Value>("/auth/me")
-                .await
-                .ok()
-                .and_then(|v| {
-                    v.pointer("/user/email")
-                        .and_then(|e| e.as_str())
-                        .map(String::from)
-                });
-            Ok::<_, NetError>((accounts, attention, user))
+            let me = api.get_json::<serde_json::Value>("/auth/me").await.ok();
+            let user = me.as_ref().and_then(|v| {
+                v.pointer("/user/email")
+                    .and_then(|e| e.as_str())
+                    .map(String::from)
+            });
+            let inert = me.as_ref().is_some_and(|v| v["inert"] == true);
+            let admin = me.as_ref().is_some_and(|v| {
+                v["scopes"]
+                    .as_array()
+                    .is_some_and(|s| s.iter().any(|x| x == "admin"))
+            });
+            Ok::<_, NetError>((accounts, attention, user, inert, admin))
         });
         cx.spawn(async move |this, cx| {
             let result = rx
@@ -827,7 +858,7 @@ impl AppState {
                 .unwrap_or_else(|e| Err(NetError::Other(e.to_string())));
             this.update(cx, |this, cx| {
                 match result {
-                    Ok((accounts, attention, user)) => {
+                    Ok((accounts, attention, user, inert, admin)) => {
                         let accounts: Vec<AccountSummary> = accounts
                             .into_iter()
                             .filter_map(ApiAccount::into_summary)
@@ -841,8 +872,12 @@ impl AppState {
                         this.session.accounts_loaded = true;
                         this.session.attention = attention;
                         this.session.user = user;
+                        this.inert = inert;
+                        this.admin = admin;
+                        this.accounts_error = None;
                     }
                     Err(e) => {
+                        this.accounts_error = Some(crate::kit::notice::error_sentence(&e).0);
                         report::event(
                             cx,
                             "session_failed",
@@ -894,6 +929,12 @@ impl AppState {
             "/attention/summary",
             Default::default(),
         ));
+        self.live_feeds = Some(live::subscribe(
+            cx,
+            "feeds",
+            "/connections",
+            Default::default(),
+        ));
         self.schedule_refresh(expires_in, cx);
     }
 
@@ -901,6 +942,7 @@ impl AppState {
         live::stop(cx);
         self.live_accounts = None;
         self.live_attention = None;
+        self.live_feeds = None;
         self.refresh_timer = None;
         self.token_at = None;
     }
@@ -921,7 +963,19 @@ impl AppState {
                 {
                     self.session.attention = u32::try_from(n).ok();
                     cx.notify();
+                } else if self.live_feeds.as_ref().is_some_and(|s| s.id() == id) {
+                    let items = body.get("items").unwrap_or(body);
+                    self.feeds = serde_json::from_value(items.clone()).ok();
+                    cx.notify();
                 }
+            }
+            // A refused feeds read (a member's token without the scope, an older server): the
+            // status line leaves the feeds out rather than guess.
+            LiveEvent::Answer { id, .. }
+                if self.live_feeds.as_ref().is_some_and(|s| s.id() == id) =>
+            {
+                self.feeds = None;
+                cx.notify();
             }
             LiveEvent::TokenNeeded => self.token_needed(cx),
             // The socket closed with 4401: refresh once; a refused refresh signs out.
@@ -1080,6 +1134,12 @@ async fn sign_in_flow(
     let loopback = Loopback::bind().map_err(|e| other(&e))?;
     let redirect = loopback.redirect_uri.clone();
     let url = auth::authorize_url(&meta.authorization_endpoint, &redirect, &pkce, &device_name);
+    let shown = url.to_string();
+    this.update(cx, |s, cx| {
+        s.sign_in_url = Some(shown);
+        cx.notify();
+    })
+    .ok();
     // Listen before opening the browser, on a thread of its own.
     let (tx, rx) = async_channel::bounded(1);
     let (state, issuer, stop) = (pkce.state.clone(), meta.issuer.clone(), cancel.clone());

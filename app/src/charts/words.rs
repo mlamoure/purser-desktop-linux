@@ -149,3 +149,178 @@ pub fn alert_tag(a: &Alert) -> Option<&'static str> {
 pub fn spoken(m: &Money) -> String {
     m.amount().spoken()
 }
+
+/// The currency's sign as the money module writes it (`$`, `€`, `CA$`, `CHF `).
+fn symbol(currency: &str) -> String {
+    let zero = crate::money::Amount::parse("0")
+        .expect("zero parses")
+        .display_in(currency);
+    zero.trim_end_matches("0.00").to_string()
+}
+
+/// A value-axis label in short form, as the web's `formatMoneyCompact`: `$9k`, `$2.1k`,
+/// `-$450`, `$1.25M`. Thousands keep one decimal, millions and billions two, smaller values
+/// none; trailing zeros go, and a value that rounds to 1,000 of its unit takes the next
+/// (`$999,999` is `$1M`). Rounding for display only (half away from zero).
+pub fn compact(value: Decimal, currency: &str) -> String {
+    const SCALES: [(u32, &str, u32); 3] = [(9, "B", 2), (6, "M", 2), (3, "k", 1)];
+    let magnitude = value.abs();
+    let digits = magnitude.trunc().to_string().trim_start_matches('0').len() as u32;
+    let shift = |(power, unit, places): (u32, &'static str, u32)| {
+        let scaled = magnitude / Decimal::from(10u64.pow(power));
+        (
+            scaled.round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero),
+            unit,
+        )
+    };
+    let at = SCALES.iter().position(|(power, ..)| digits > *power);
+    let (mut shown, mut unit) = match at {
+        Some(i) => shift(SCALES[i]),
+        None => (
+            magnitude.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero),
+            "",
+        ),
+    };
+    let bigger = match at {
+        Some(i) => i.checked_sub(1),
+        None => Some(SCALES.len() - 1),
+    };
+    if shown >= Decimal::from(1000)
+        && let Some(b) = bigger
+    {
+        (shown, unit) = shift(SCALES[b]);
+    }
+    let text = shown.normalize().to_string();
+    let (int, frac) = text.split_once('.').unwrap_or((&text, ""));
+    let mut grouped = String::new();
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    let sign = if value.is_sign_negative() && !shown.is_zero() {
+        "-"
+    } else {
+        ""
+    };
+    let frac = if frac.is_empty() {
+        String::new()
+    } else {
+        format!(".{frac}")
+    };
+    format!("{sign}{}{grouped}{frac}{unit}", symbol(currency))
+}
+
+/// An amount in whole units, as the web's budget bars write it: `$106`, `$3,074`, `-$31`.
+/// Rounding for display only (half away from zero).
+pub fn whole(m: &Money, currency: &str) -> String {
+    let d = m
+        .decimal()
+        .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
+    let shown = crate::money::Amount::parse(&d.to_string())
+        .map(|a| a.display_in(currency))
+        .unwrap_or_else(|| m.display());
+    shown.trim_end_matches(".00").to_string()
+}
+
+/// A whole-unit amount with its sign always shown: `+$3,629`, `-$12`.
+pub fn whole_signed(m: &Money, currency: &str) -> String {
+    let shown = whole(m, currency);
+    if shown.starts_with('-') || shown.trim_start_matches(|c: char| !c.is_ascii_digit()) == "0" {
+        shown
+    } else {
+        format!("+{shown}")
+    }
+}
+
+/// A fraction the server sent as growth (`0.081234`) as a percent with two decimals, as a
+/// return is written (DESIGN.md §17.4): `8.12%`. Rounding for display only.
+pub fn growth_percent(fraction: Decimal) -> String {
+    let p = (fraction * Decimal::ONE_HUNDRED)
+        .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
+    let p = if p.is_zero() { Decimal::ZERO } else { p };
+    format!("{p:.2}%")
+}
+
+/// A share in percent on the value axis, with as few decimals as it needs: `25%`, `2.5%`.
+pub fn axis_percent(percent: Decimal) -> String {
+    format!(
+        "{}%",
+        percent
+            .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
+            .normalize()
+    )
+}
+
+/// A month on a monthly chart's axis: "Dec", with the year on the chart's first month and on
+/// each January ("Jan 2027"), as the web's Spending chart labels its months.
+pub fn month_label(year: i32, month: u32, first: bool) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let name = MONTHS[(month.clamp(1, 12) - 1) as usize];
+    if first || month == 1 {
+        format!("{name} {year}")
+    } else {
+        name.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr as _;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn compact_writes_the_webs_short_amounts() {
+        for (v, want) in [
+            ("9000", "$9k"),
+            ("2100.00", "$2.1k"),
+            ("18749.99", "$18.7k"),
+            ("14640.00", "$14.6k"),
+            ("-450.40", "-$450"),
+            ("0.30", "$0"),
+            ("-0.30", "$0"),
+            ("999999", "$1M"),
+            ("999.6", "$1k"),
+            ("1250000", "$1.25M"),
+            ("462500.00", "$462.5k"),
+            ("3000000000", "$3B"),
+        ] {
+            assert_eq!(compact(d(v), "USD"), want, "{v}");
+        }
+        assert_eq!(compact(d("2100"), "EUR"), "€2.1k");
+    }
+
+    #[test]
+    fn whole_amounts_round_half_away_from_zero() {
+        let m = |s: &str| Money::parse(s).unwrap();
+        assert_eq!(whole(&m("105.62"), "USD"), "$106");
+        assert_eq!(whole(&m("75.00"), "USD"), "$75");
+        assert_eq!(whole(&m("3073.58"), "USD"), "$3,074");
+        assert_eq!(whole(&m("-30.50"), "USD"), "-$31");
+        assert_eq!(whole_signed(&m("3629.20"), "USD"), "+$3,629");
+        assert_eq!(whole_signed(&m("-12.20"), "USD"), "-$12");
+        assert_eq!(whole_signed(&m("0.20"), "USD"), "$0");
+    }
+
+    #[test]
+    fn growth_is_a_return_with_two_decimals() {
+        assert_eq!(growth_percent(d("0.237807")), "23.78%");
+        assert_eq!(growth_percent(d("-0.02")), "-2.00%");
+        assert_eq!(growth_percent(d("-0.00001")), "0.00%");
+        assert_eq!(axis_percent(d("25.000")), "25%");
+    }
+
+    #[test]
+    fn months_carry_the_year_on_the_first_and_on_january() {
+        assert_eq!(month_label(2025, 12, true), "Dec 2025");
+        assert_eq!(month_label(2026, 1, false), "Jan 2026");
+        assert_eq!(month_label(2026, 2, false), "Feb");
+    }
+}

@@ -21,9 +21,10 @@ the suite's Purser image has them (the image the suite pins predates both):
   anything else                                   proxied to Purser as the person (the session
                                                   their password sign-in opened; see PERSON),
                                                   for a request carrying a live access token
-  GET  the chart reads (#1333), when Purser has   the app's synthetic chart reads (/charts, from
-       no such route                              app/src/charts/synthetic), until the suite's
-                                                  Purser image has the chart reads; each
+  GET  the chart reads (#1333)                    the app's synthetic chart reads (/charts, from
+                                                  app/src/charts/synthetic) in place of Purser's
+                                                  own, so every run draws the same figures; an
+                                                  error of Purser's is passed on; each
                                                   forecast event with decision 379's payee,
                                                   schedule_id and occurrence_date (#1442)
 
@@ -33,6 +34,7 @@ the suite's Purser image has them (the image the suite pins predates both):
                                                   unchanged, changed, auth_required (30 s) when a
                                                   refresh replaces the socket's token, 4401 when
                                                   the grant is revoked
+  POST /_suite/notice                             the notice of a write made past the stub
   POST /_suite/write, /_suite/live, ...           the live check's controls (header
                                                   X-Suite-Control): a server-side write; drop the
                                                   sockets, refuse the upgrade, auth_required,
@@ -53,7 +55,7 @@ Passwords are checked with Purser's own POST /auth/login. Every step is a JSON l
 /evidence/stub.log, with each request the app made through the stub (`proxy`) and each read a
 live subscription made (`live_read`) timed, so a slow live update shows what held the server. All names, keys and tokens are synthetic.
 """
-import base64, datetime, hashlib, html, http.cookies, http.server, json, os, queue, secrets, select
+import base64, concurrent.futures, datetime, hashlib, html, http.cookies, http.server, json, os, queue, secrets, select
 import re, socket, ssl, struct, subprocess, threading, time
 import urllib.error, urllib.parse, urllib.request
 
@@ -105,6 +107,20 @@ def chart_fixture(path):
                 with_event_ids(body)
             return body
     return None
+
+
+def chart_answer(target, status, ctype, data):
+    """A read's answer, with a chart read's figures replaced by the synthetic ones: Purser's own
+    follow the day the suite runs, and the checks and references need the same ones every run.
+    Purser is still asked, and an error of its is passed on. An image that predates the route
+    answers with its web app's page (an unknown GET path) or FastAPI's own 404."""
+    if status == 200 or (status == 404 and data.strip() == b'{"detail":"Not Found"}'):
+        path = urllib.parse.urlsplit(target).path
+        fixture = chart_fixture(path)
+        if fixture is not None:
+            log("chart_fixture", path=path)
+            return 200, "application/json", json.dumps(fixture).encode()
+    return status, ctype, data
 
 
 def with_event_ids(body):
@@ -291,6 +307,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                  b"\r\nConnection: close\r\n\r\n" + body)
                 return
             return LiveSocket(self).serve()
+        if url.path == "/auth/setup/status":
+            # This suite always pairs with a seeded administrator and ledger.
+            return self.send(200, {"setup_needed": False})
         if url.path == "/.well-known/oauth-authorization-server":
             base = self.origin()
             log("discovery", issuer=base)
@@ -413,6 +432,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(*suite_write(body))
             if url.path == "/_suite/live":
                 return self.send(*suite_live(body))
+            if url.path == "/_suite/notice":
+                # A write made past the stub (the scripted agent's): its notice.
+                threading.Thread(target=notify, args=({"type": "changed", "bulk": True},), daemon=True).start()
+                return self.send(200, {})
             if url.path == "/_suite/writes":
                 # The rows the live checks added to the shared seeded account and not yet removed.
                 return self.send(200, {"count": len(LIVE["writes"])})
@@ -564,7 +587,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         req.add_header("Accept", "application/json")
         if body is not None:
             req.add_header("Content-Type", self.headers.get("Content-Type", "application/json"))
-        if method != "GET":
+        # The server announces what a commit changed; a selection's total is a read sent as a POST.
+        if method != "GET" and not self.path.startswith("/transactions/selection/totals"):
             threading.Timer(0.0, notify, ({"type": "changed", "bulk": True},)).start()
         started = time.time()
         with LOCK:
@@ -581,17 +605,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 INFLIGHT["last_end"] = time.time()
         log("proxy", method=method, path=self.path[:160], status=status, start=round(started, 3),
             seconds=round(time.time() - started, 3))
-        # Purser has no such route: a chart read the suite's image predates. Purser then answers
-        # with its web app's page (an unknown GET path) or FastAPI's own 404. Answer it with the
-        # app's synthetic read instead.
-        no_route = (status == 200 and ctype.startswith("text/html")) or \
-            (status == 404 and data.strip() == b'{"detail":"Not Found"}')
-        if method == "GET" and no_route:
-            path = urllib.parse.urlsplit(self.path).path
-            fixture = chart_fixture(path)
-            if fixture is not None:
-                log("chart_fixture", path=path)
-                return self.send(200, fixture)
+        if method == "GET":
+            status, ctype, data = chart_answer(self.path, status, ctype, data)
         return self.send(status, data, ctype)
 
 
@@ -656,6 +671,28 @@ def upstream(method, path, body=None, as_person=False):
 
 SOCKETS = set()
 BURST_SECONDS = 0.3  # "Updates arrive about a third of a second after the change commits."
+LIVE_RUNS = 4  # the server's MAX_RUNS: re-runs in flight at once
+# Which reads a write re-runs, from the topics the server declares for each GET (`x-purser-live` in
+# its openapi.json): a transaction's or a schedule's write every read but these, and the 30 s tick
+# only those whose answer moves with time alone. Any other notice re-runs every read.
+NOT_ROWS = re.compile(r"/(agent-requests|agent-requests/(?!.*/changes$).+|auth/.+|clock|config(/.+)?|events/.+"
+                      r"|oauth/.+|plaid(/.+)?|prices(/.+)?|tokens|users|webhooks(/.+)?)")
+ON_CLOCK = re.compile(r"/(agent-requests/summary|categorize/status|clock|events/.+|plaid/links/.+|prices/status"
+                      r"|webhooks/.+/deliveries)")
+
+
+def touched_by(notice):
+    """Whether a read's path is re-run after `notice`."""
+    kinds = {e["type"] for e in notice.get("entities", [])}
+    if kinds and kinds <= {"transaction", "schedule"}:
+        return lambda path: not NOT_ROWS.fullmatch(path)
+    return lambda path: True
+
+
+def live_target(sub):
+    """The GET a subscription stands for."""
+    query = urllib.parse.urlencode(sub["query"], doseq=True)
+    return sub["path"] + ("?" + query if query else "")
 
 
 def live_sockets():
@@ -789,13 +826,21 @@ class LiveSocket:
         sub = self.subs.get(sub_id)
         if sub is None or self.reauth_by is not None:
             return
-        target = sub["path"] + ("?" + urllib.parse.urlencode(sub["query"], doseq=True) if sub["query"] else "")
+        self.deliver(sub_id, first, known, self.read(sub_id, live_target(sub), first))
+
+    def read(self, sub_id, target, first):
+        """One GET for a subscription (a re-run's answer goes to every subscription of the read)."""
         started = time.time()
         status, ctype, body = upstream("GET", target, as_person=True)
         log("live_read", id=sub_id, first=first, start=round(started, 3), seconds=round(time.time() - started, 3))
-        tag = etag(status, ctype, body)
-        if sub_id not in self.subs:
+        return chart_answer(target, status, ctype, body)
+
+    def deliver(self, sub_id, first, known, answer):
+        sub = self.subs.get(sub_id)
+        if sub is None:
             return
+        status, ctype, body = answer
+        tag = etag(status, ctype, body)
         if first and known == tag:
             sub["etag"] = tag
             return self.send({"type": "unchanged", "id": sub_id, "etag": tag})
@@ -809,14 +854,22 @@ class LiveSocket:
         self.send({"type": "snapshot" if first else "update", "id": sub_id, "etag": tag,
                    "status": status, "body": parsed})
 
-    def rerun(self):
-        """Each subscription re-read at once, in parallel, as the server's re-runs are."""
-        threads = [threading.Thread(target=self.answer, args=(sub_id, False), daemon=True)
-                   for sub_id in list(self.subs)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+    def rerun(self, touched):
+        """Each distinct read `touched` (by its path) once, at most LIVE_RUNS at a time, its answer to every subscription
+        of it: as the server's hub re-runs them (its MAX_RUNS)."""
+        reads = {}
+        for sub_id, sub in list(self.subs.items()):
+            if touched(sub["path"]):
+                reads.setdefault(live_target(sub), []).append(sub_id)
+
+        def run(read):
+            target, sub_ids = read
+            if self.reauth_by is None:
+                answer = self.read(sub_ids[0], target, False)
+                for sub_id in sub_ids:
+                    self.deliver(sub_id, False, None, answer)
+        with concurrent.futures.ThreadPoolExecutor(LIVE_RUNS) as pool:
+            list(pool.map(run, reads.items()))
 
     def serve(self):
         self.handshake()
@@ -871,11 +924,11 @@ class LiveSocket:
 
 
 def notify(notice):
-    """A commit: the row notice first, then each subscription re-run once after the burst."""
+    """A commit: the row notice first, then each read it touched re-run once after the burst."""
     for sock in live_sockets():
         sock.send(notice)
     time.sleep(BURST_SECONDS)
-    threads = [threading.Thread(target=sock.rerun, daemon=True) for sock in live_sockets()]
+    threads = [threading.Thread(target=sock.rerun, args=(touched_by(notice),), daemon=True) for sock in live_sockets()]
     for t in threads:
         t.start()
 
@@ -897,7 +950,7 @@ def clock():
                 sock.close(4401)
         if tick % 30 == 0:
             for sock in live_sockets():
-                sock.rerun()
+                sock.rerun(ON_CLOCK.fullmatch)
 
 
 # ---- test controls -----------------------------------------------------------------------------
@@ -936,9 +989,11 @@ def suite_cleanup():
     """Void the live checks' writes (pending rows), so the next desktop sees the seeded account."""
     left = []
     for tid in LIVE["writes"]:
-        # A posted row (the Accounts check's) needs a reason; a pending one takes it too.
-        status, _, raw = upstream("POST", f"/transactions/{tid}/void",
-                                  {"reason": "other", "note": "suite cleanup"})
+        void = {"note": "suite cleanup"}
+        status, _, raw = upstream("POST", f"/transactions/{tid}/void", void)
+        if status == 422:
+            # Servers up to 2026.12.7 need a reason for a posted row (the Accounts check's).
+            status, _, raw = upstream("POST", f"/transactions/{tid}/void", {**void, "reason": "other"})
         if status >= 300:
             left.append(tid)
             log("suite_cleanup", id=tid, ok=False, status=status, body=raw[:300].decode(errors="replace"))
@@ -1161,7 +1216,7 @@ def suite_split(body):
         if SPLIT["row"]:
             st, _, _ = upstream("DELETE", f"/transactions/{SPLIT['row']}/split")
             st2, _, _ = upstream("POST", f"/transactions/{SPLIT['row']}/void",
-                                 {"reason": "other", "note": "suite cleanup"})
+                                 {"note": "suite cleanup"})
             if st >= 300 or st2 >= 300:
                 failed.append(SPLIT["row"])
         if SPLIT["occurrence"]:
@@ -1232,7 +1287,7 @@ def suite_columns(body):
         failed = []
         if COLUMNS["row"]:
             st, _, _ = upstream("POST", f"/transactions/{COLUMNS['row']}/void",
-                                {"reason": "other", "note": "suite cleanup"})
+                                {"note": "suite cleanup"})
             if st >= 300:
                 failed.append(COLUMNS["row"])
         COLUMNS["row"] = None

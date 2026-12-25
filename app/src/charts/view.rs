@@ -29,6 +29,7 @@ use crate::commands::{
     Dismiss, NextDay, NextScheduled, OpenItem, PrevDay, PrevScheduled, SelectFirst, SelectLast,
     SelectNext, SelectPageDown, SelectPageUp, SelectPrev,
 };
+use crate::kit::controls;
 use crate::net::NetError;
 use crate::report;
 use crate::shell::agent_panel::{self, Anchor};
@@ -38,7 +39,6 @@ use gpui::{
     AccessibleAction, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, Render, Role, SharedString, Window, div, prelude::*, px,
 };
-use gpui_component::Selectable as _;
 use std::rc::Rc;
 
 /// The key context a chart's plot sets: a list that also steps with ← and →.
@@ -74,15 +74,30 @@ pub struct ChartView {
     title: Option<SharedString>,
     /// A line the page adds under the tiles (the Overview's budget line), and whether it warns.
     line: Option<(SharedString, bool)>,
+    /// The page's own part at the card's foot (the Overview's Including unvested lines).
+    footer: Option<gpui::AnyView>,
     /// The Balance legend's keys and the Could dip line: tab stops that show their hint while
     /// focused (purser#1490, L57).
     legend_focus: std::collections::HashMap<&'static str, FocusHandle>,
+    /// The page's sentence for a chart with nothing to draw, instead of the chart's own (the
+    /// Overview's "No spending yet this month.").
+    empty: Option<SharedString>,
+    /// A dated chart's plot height chosen by its page (the account page's shorter chart),
+    /// instead of a share of the window.
+    plot_height: Option<f32>,
+    /// The compact chart's figures in a column beside its plot, not a line above it (the
+    /// account page in a window wide enough, so the chart takes less height).
+    tiles_beside: bool,
 }
 
 impl EventEmitter<ChartEvent> for ChartView {}
 
 /// Below this window height (logical pixels) a chart draws its compact card.
 const SHORT_WINDOW: f32 = 820.;
+
+/// The compact chart's plot height (logical pixels), without the row of scheduled days: room
+/// for the value axis' three labels, the date axis and a day's card.
+pub const COMPACT_PLOT: f32 = 170.;
 
 /// A week of days, for Page Up and Page Down.
 const PAGE: usize = 7;
@@ -116,7 +131,11 @@ impl ChartView {
             started: false,
             title: None,
             line: None,
-            legend_focus: ["balance", "forecast", "band", "matches", "dip"]
+            footer: None,
+            empty: None,
+            plot_height: None,
+            tiles_beside: false,
+            legend_focus: ["balance", "put-in", "forecast", "band", "dip"]
                 .into_iter()
                 .map(|k| (k, cx.focus_handle().tab_stop(true)))
                 .collect(),
@@ -151,6 +170,56 @@ impl ChartView {
     pub fn set_line(&mut self, line: Option<(SharedString, bool)>, cx: &mut Context<Self>) {
         if self.line != line {
             self.line = line;
+            cx.notify();
+        }
+    }
+
+    /// A view of the page's drawn at the foot of the card, inside it.
+    pub fn set_footer(&mut self, footer: Option<gpui::AnyView>, cx: &mut Context<Self>) {
+        self.footer = footer;
+        cx.notify();
+    }
+
+    /// The page's own sentence for an empty chart (`None`: the chart's, from the web).
+    pub fn set_empty(&mut self, words: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.empty != words {
+            self.empty = words;
+            cx.notify();
+        }
+    }
+
+    /// The sentence the chart shows in place of its plot, when it has nothing to draw.
+    pub fn empty_words(&self) -> Option<SharedString> {
+        let chart = self.chart.as_ref()?;
+        chart.empty()?;
+        Some(
+            self.empty
+                .clone()
+                .unwrap_or_else(|| chart.empty().unwrap_or_default().into()),
+        )
+    }
+
+    /// A shorter chart for a page that shows it with a list under it (the account page): the
+    /// dated plot is [`COMPACT_PLOT`] high (plus the row of scheduled days) and the tiles sit on
+    /// one line each, whatever the window's height. `false`: a share of the window, as before.
+    pub fn set_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
+        let h = compact.then_some(COMPACT_PLOT);
+        if self.plot_height != h {
+            self.plot_height = h;
+            cx.notify();
+        }
+    }
+
+    /// The compact chart's figures in a column beside the plot (`true`), or on a line above it.
+    /// The page decides from its width; only a chart [`set_compact`](Self::set_compact) uses it.
+    pub fn tiles_beside(&self) -> bool {
+        self.tiles_beside
+    }
+
+    /// Set [`tiles_beside`](Self::tiles_beside).
+    pub fn set_tiles_beside(&mut self, beside: bool, cx: &mut Context<Self>) {
+        if self.tiles_beside != beside {
+            self.tiles_beside = beside;
             cx.notify();
         }
     }
@@ -501,7 +570,13 @@ impl ChartView {
             _ => return None,
         };
         let kind = chart.kind();
-        let mut row = div().flex().flex_wrap().items_center().gap_1();
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .min_w_0()
+            .max_w_full()
+            .items_center()
+            .gap_1();
         // Only the windows the history covers, in ladder order; none when there is one.
         let offered: Vec<&str> = HISTORY_RANGES
             .iter()
@@ -509,21 +584,23 @@ impl ChartView {
             .filter(|r| offered.iter().any(|o| o == r))
             .collect();
         if offered.len() > 1 {
+            let mut segments = Vec::new();
             for r in offered {
                 let id = format!("chart-{kind}-history-{r}");
                 let label = words::history_label(r);
                 let selected = answered.as_deref() == Some(r);
                 let name: SharedString = format!("History {}", words::history_phrase(r)).into();
-                row = row.child(
+                segments.push((
+                    selected,
                     div()
+                        .flex_shrink_0()
                         .debug_selector({
                             let id = id.clone();
                             move || id.clone()
                         })
                         .child(
-                            ui::button(id, label)
+                            controls::segment(id, label, selected, cx)
                                 .accessibility_label(name)
-                                .selected(selected)
                                 .map(|b| {
                                     ui::on_press(
                                         b,
@@ -533,9 +610,11 @@ impl ChartView {
                                         }),
                                     )
                                 }),
-                        ),
-                );
+                        )
+                        .into_any_element(),
+                ));
             }
+            row = row.child(controls::segment_tray(segments, cx));
         }
         if let Chart::Balance(b) = chart {
             row = row.child(
@@ -545,6 +624,7 @@ impl ChartView {
                     .text_color(hsla(tokens(cx).text_secondary))
                     .child("Forecast"),
             );
+            let mut segments = Vec::new();
             for days in FORECAST_RANGES {
                 let id = format!(
                     "chart-{kind}-forecast-{}",
@@ -555,16 +635,17 @@ impl ChartView {
                     None => "Forecast off".into(),
                     Some(d) => format!("Forecast {}", words::forecast_phrase(d)).into(),
                 };
-                row = row.child(
+                segments.push((
+                    selected,
                     div()
+                        .flex_shrink_0()
                         .debug_selector({
                             let id = id.clone();
                             move || id.clone()
                         })
                         .child(
-                            ui::button(id, words::forecast_label(days))
+                            controls::segment(id, words::forecast_label(days), selected, cx)
                                 .accessibility_label(name)
-                                .selected(selected)
                                 .map(|b| {
                                     ui::on_press(
                                         b,
@@ -574,9 +655,11 @@ impl ChartView {
                                         }),
                                     )
                                 }),
-                        ),
-                );
+                        )
+                        .into_any_element(),
+                ));
             }
+            row = row.child(controls::segment_tray(segments, cx));
         }
         Some(row)
     }
@@ -606,8 +689,7 @@ impl Focusable for ChartView {
 }
 
 impl ChartView {
-    /// One legend key: its swatch and words, its hint on hover and focus (L57). "N matches to
-    /// confirm" opens Needs attention, by Enter, Space, a click or a screen reader's press.
+    /// One legend key: its swatch and words, its hint on hover and focus (L57).
     fn legend_key(
         &self,
         k: super::model::LegendKey,
@@ -622,7 +704,9 @@ impl ChartView {
                 .h(px(10.0))
                 .rounded(px(2.0))
                 .bg(palette.swatch(super::model::Swatch::Band)),
-            LegendSwatch::Line(sw @ super::model::Swatch::Forecast) => {
+            LegendSwatch::Line(
+                sw @ (super::model::Swatch::Forecast | super::model::Swatch::PutIn),
+            ) => {
                 let colour = palette.swatch(sw);
                 div()
                     .w(px(16.0))
@@ -631,46 +715,58 @@ impl ChartView {
                     .children((0..3).map(move |_| div().w(px(4.0)).h(px(2.0)).bg(colour)))
             }
             LegendSwatch::Line(sw) => div().w(px(16.0)).h(px(2.0)).bg(palette.swatch(sw)),
-            LegendSwatch::Link => div().size(px(6.0)).rounded_full().bg(palette.warning),
+            // The budget bar's parts and marks, drawn as the bars draw them.
+            LegendSwatch::Part(part) => {
+                use super::model::BarPart;
+                let colour = match part {
+                    BarPart::Track => palette.border.opacity(0.6),
+                    BarPart::Actual => palette.accent,
+                    BarPart::Scheduled => palette.accent.opacity(0.35),
+                    BarPart::Over => palette.negative,
+                    BarPart::Projected => palette.warning.opacity(0.55),
+                };
+                div()
+                    .w(px(16.0))
+                    .h(px(10.0))
+                    .rounded(px(2.0))
+                    .bg(colour)
+                    .when(part == BarPart::Track, |d| {
+                        d.border_1().border_color(palette.secondary.opacity(0.35))
+                    })
+            }
+            LegendSwatch::Tick(tick) => div().w(px(2.0)).h(px(12.0)).bg(match tick {
+                super::model::BarTick::Pace => palette.warning,
+                super::model::BarTick::End => palette.text,
+            }),
         };
-        let link = k.swatch == LegendSwatch::Link;
-        let el = ui::hinted(
+        // A key without a hint (a brokerage account's "Value") is a plain label.
+        if k.hint.is_empty() {
+            return div()
+                .id(SharedString::from(format!("chart-legend-{}", k.id)))
+                .role(Role::Label)
+                .aria_label(k.label.clone())
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(swatch)
+                .child(k.label.clone())
+                .into_any_element();
+        }
+        ui::hinted(
             format!("chart-legend-{}", k.id),
             &self.legend_focus[k.id],
             k.hint.clone(),
             window,
             cx,
         )
-        .role(if link { Role::Link } else { Role::Label })
+        .role(Role::Label)
         .aria_label(k.label.clone())
         .flex()
         .items_center()
         .gap(px(6.0))
-        .when(link, |d| {
-            d.text_color(palette.warning)
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .cursor_pointer()
-        })
         .child(swatch)
-        .child(k.label.clone());
-        if !link {
-            return el.into_any_element();
-        }
-        let open = |window: &mut Window, cx: &mut App| {
-            crate::shell::navigate(
-                crate::nav::Route::NeedsAttention { type_key: None },
-                window,
-                cx,
-            )
-        };
-        ui::on_press(el, open)
-            .on_key_down(move |ev: &gpui::KeyDownEvent, window, cx| {
-                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                    cx.stop_propagation();
-                    open(window, cx);
-                }
-            })
-            .into_any_element()
+        .child(k.label.clone())
+        .into_any_element()
     }
 }
 
@@ -697,14 +793,19 @@ impl Render for ChartView {
         });
         let tone = |tone: Tone| palette.tone(tone).unwrap_or(palette.text);
 
+        // The compact chart with its figures beside the plot keeps its card tight, so it fits
+        // over a register's eight rows (#81).
+        let tight = self.tiles_beside && self.plot_height.is_some();
         let mut card = div()
             .id(SharedString::from(format!("chart-{kind}")))
+            .min_w_0()
+            .max_w_full()
             .role(Role::Group)
             .aria_label(title.clone())
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
+            .when(!tight, |d| d.gap_2().p_3())
+            .when(tight, |d| d.gap_1().px_3().py_2())
             .rounded_md()
             .border_1()
             .border_color(hsla(t.border))
@@ -751,19 +852,27 @@ impl Render for ChartView {
 
         // A short window (a laptop, a tiled half screen) gets the compact card: each tile on
         // one line, the notes as one small paragraph, a lower plot.
-        let short = window.viewport_size().height < px(SHORT_WINDOW);
+        let short = self.plot_height.is_some() || window.viewport_size().height < px(SHORT_WINDOW);
 
-        // The tiles above the plot.
-        card = card.child(div().flex().flex_wrap().gap_x_6().gap_y_1().children(
-            chart.tiles().into_iter().map(|tile| {
+        // The tiles above the plot, or in a column beside it.
+        let beside = self.tiles_beside && self.plot_height.is_some();
+        let tiles = div()
+            .flex()
+            .when(!beside, |d| d.flex_wrap().gap_x_6().gap_y_1())
+            .when(beside, |d| {
+                d.flex_col().gap_2().w(gpui::rems(16.)).flex_shrink_0()
+            })
+            .children(chart.tiles().into_iter().map(|tile| {
                 // Bounded by the card, so a long value (a large text size, a narrow window)
                 // wraps instead of running past the card's edge.
                 div()
                     .flex()
                     .min_w_0()
                     .max_w_full()
-                    .when(!short, |d| d.flex_col())
-                    .when(short, |d| d.flex_wrap().items_baseline().gap_x_2())
+                    .when(!short || beside, |d| d.flex_col())
+                    .when(short && !beside, |d| {
+                        d.flex_wrap().items_baseline().gap_x_2()
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -775,13 +884,17 @@ impl Render for ChartView {
                             .min_w_0()
                             .max_w_full()
                             .text_color(tone(tile.tone))
+                            .when(beside, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
                             .child(tile.value),
                     )
                     .when_some(tile.detail, |d, (words, t)| {
                         d.child(div().text_xs().text_color(tone(t)).child(words))
                     })
-            }),
-        ));
+            }));
+        let mut tiles = Some(tiles);
+        if !beside {
+            card = card.child(tiles.take().unwrap_or_else(div));
+        }
 
         if let Some((words, warn)) = self.line.clone() {
             card = card.child(
@@ -797,6 +910,25 @@ impl Render for ChartView {
             );
         }
 
+        // Nothing to draw: the web's sentence for this chart in place of the plot, never an
+        // empty plot or a row of empty bars. The focus keeps its home, as while loading.
+        if let Some(words) = self.empty_words() {
+            return card.children(tiles.take()).child(
+                div()
+                    .id(SharedString::from(format!("chart-{kind}-empty")))
+                    .track_focus(&self.focus)
+                    .rounded_md()
+                    .border_2()
+                    .border_color(ui::focus_border(focused, cx))
+                    .role(Role::Status)
+                    .aria_label(words.clone())
+                    .py_4()
+                    .text_sm()
+                    .text_color(palette.secondary)
+                    .child(words),
+            );
+        }
+
         // The plot: a focusable list of days (or bars), named by the summary.
         let steps = chart.steps();
         let item = self.item;
@@ -805,8 +937,10 @@ impl Render for ChartView {
             // the row of scheduled days adds its own height (#36).
             c @ (Chart::Balance(_) | Chart::NetWorth(_)) => {
                 let share = if short { 0.15 } else { 0.2 };
-                (window.viewport_size().height.as_f32() * share).clamp(100., 200.)
-                    + LinePlot::extra_height(c)
+                // At least room for the value axis' three labels and the date axis.
+                self.plot_height.unwrap_or_else(|| {
+                    (window.viewport_size().height.as_f32() * share).clamp(140., 200.)
+                }) + LinePlot::extra_height(c)
             }
             c => BarPlot::height(c),
         };
@@ -845,9 +979,9 @@ impl Render for ChartView {
                     .aria_label(card.spoken())
                     .aria_position_in_set(pos + 1)
                     .aria_size_of_set(steps.len())
-                    .aria_selected(true)
-                    // The active item only while the chart has the focus: a chart that loads
+                    // Selected, and the active item, only while the chart has the focus: a chart that loads
                     // must not pull a screen reader's focus away from where the person is.
+                    .aria_selected(focused)
                     .when(focused, |d| d.aria_active_descendant())
                     .absolute()
                     .map(|d| match (band, centre) {
@@ -870,68 +1004,57 @@ impl Render for ChartView {
                     }),
             )
         });
-        card = card.child(
-            div()
-                .id(SharedString::from(format!("chart-{kind}-days")))
-                .debug_selector(move || format!("chart-{kind}-days"))
-                .role(Role::ListBox)
-                .aria_label(chart.summary())
-                .track_focus(&self.focus)
-                .tab_stop(true)
-                .key_context(KEY_CONTEXT)
-                .on_action(cx.listener(|this, _: &NextDay, _, cx| this.step_by(1, cx)))
-                .on_action(cx.listener(|this, _: &PrevDay, _, cx| this.step_by(-1, cx)))
-                .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step_by(1, cx)))
-                .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.step_by(-1, cx)))
-                .on_action(
-                    cx.listener(|this, _: &SelectPageDown, _, cx| this.step_by(PAGE as isize, cx)),
-                )
-                .on_action(
-                    cx.listener(|this, _: &SelectPageUp, _, cx| this.step_by(-(PAGE as isize), cx)),
-                )
-                .on_action(
-                    cx.listener(|this, _: &SelectFirst, _, cx| this.step_by(isize::MIN / 2, cx)),
-                )
-                .on_action(
-                    cx.listener(|this, _: &SelectLast, _, cx| this.step_by(isize::MAX / 2, cx)),
-                )
-                .on_action(cx.listener(|this, _: &OpenItem, window, cx| this.open(window, cx)))
-                .on_action(
-                    cx.listener(|this, _: &NextScheduled, _, cx| this.scheduled_by(true, cx)),
-                )
-                .on_action(
-                    cx.listener(|this, _: &PrevScheduled, _, cx| this.scheduled_by(false, cx)),
-                )
-                // Esc lets go of a pinned card; otherwise it is the window's (#36).
-                .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
-                    if this.pinned {
-                        this.set_pinned(false, cx);
-                    } else {
-                        cx.propagate();
-                    }
-                }))
-                // A press anywhere else lets go of a pinned card (#36).
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.set_pinned(false, cx)))
-                .on_click(cx.listener(|this, event, window, cx| this.click(event, window, cx)))
-                .on_a11y_action(AccessibleAction::Focus, {
-                    let this = cx.entity().downgrade();
-                    move |_, window, cx| {
-                        this.update(cx, |this, cx| window.focus(&this.focus, cx))
-                            .ok();
-                    }
-                })
-                .relative()
-                .w_full()
-                .h(px(height))
-                .rounded_md()
-                .border_2()
-                .border_color(ui::focus_border(focused, cx))
-                .cursor_pointer()
-                .when(self.loading, |d| d.opacity(0.5))
-                .child(plot)
-                .when_some(point_node, |d, n| d.child(n)),
-        );
-
+        let plot_box = div()
+            .id(SharedString::from(format!("chart-{kind}-days")))
+            .debug_selector(move || format!("chart-{kind}-days"))
+            .role(Role::ListBox)
+            .aria_label(chart.summary())
+            .track_focus(&self.focus)
+            .tab_stop(true)
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &NextDay, _, cx| this.step_by(1, cx)))
+            .on_action(cx.listener(|this, _: &PrevDay, _, cx| this.step_by(-1, cx)))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step_by(1, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.step_by(-1, cx)))
+            .on_action(
+                cx.listener(|this, _: &SelectPageDown, _, cx| this.step_by(PAGE as isize, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectPageUp, _, cx| this.step_by(-(PAGE as isize), cx)),
+            )
+            .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.step_by(isize::MIN / 2, cx)))
+            .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.step_by(isize::MAX / 2, cx)))
+            .on_action(cx.listener(|this, _: &OpenItem, window, cx| this.open(window, cx)))
+            .on_action(cx.listener(|this, _: &NextScheduled, _, cx| this.scheduled_by(true, cx)))
+            .on_action(cx.listener(|this, _: &PrevScheduled, _, cx| this.scheduled_by(false, cx)))
+            // Esc lets go of a pinned card; otherwise it is the window's (#36).
+            .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
+                if this.pinned {
+                    this.set_pinned(false, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            // A press anywhere else lets go of a pinned card (#36).
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.set_pinned(false, cx)))
+            .on_click(cx.listener(|this, event, window, cx| this.click(event, window, cx)))
+            .on_a11y_action(AccessibleAction::Focus, {
+                let this = cx.entity().downgrade();
+                move |_, window, cx| {
+                    this.update(cx, |this, cx| window.focus(&this.focus, cx))
+                        .ok();
+                }
+            })
+            .relative()
+            .w_full()
+            .h(px(height))
+            .rounded_md()
+            .border_2()
+            .border_color(ui::focus_border(focused, cx))
+            .cursor_pointer()
+            .when(self.loading, |d| d.opacity(0.5))
+            .child(plot)
+            .when_some(point_node, |d, n| d.child(n));
         // Alerts, the Could dip line, the legend (purser#1490, decision 416) and any error under
         // the plot.
         let notes = chart.notes();
@@ -969,38 +1092,64 @@ impl Render for ChartView {
                         .map(|k| self.legend_key(k, &palette, window, cx)),
                 )
         });
-        card.child(
-            div()
-                .flex()
-                .when(!short, |d| d.flex_col().gap_1().text_sm())
-                .when(short, |d| d.flex_wrap().gap_x_2().text_xs())
-                .children(notes.into_iter().map(|n| {
+        let notes_row = div()
+            .flex()
+            .when(!short, |d| d.flex_col().gap_1().text_sm())
+            .when(short, |d| d.flex_wrap().gap_x_2().text_xs())
+            .children(notes.into_iter().map(|n| {
+                div()
+                    // A long note wraps inside the card, whichever layout.
+                    .max_w_full()
+                    .text_color(palette.warning)
+                    .child(n)
+            }))
+            .children(dip)
+            .children(legend_row)
+            .when_some(self.forecast_error.clone(), |d, e| {
+                d.child(
                     div()
-                        // A long note wraps inside the card, whichever layout.
-                        .max_w_full()
-                        .text_color(palette.warning)
-                        .child(n)
-                }))
-                .children(dip)
-                .children(legend_row)
-                .when_some(self.forecast_error.clone(), |d, e| {
-                    d.child(
-                        div()
-                            .text_color(palette.negative)
-                            .child(format!("Could not load the forecast: {e}")),
-                    )
-                })
-                .when_some(self.error.clone(), |d, e| {
-                    d.child(
-                        div()
-                            .id(SharedString::from(format!("chart-{kind}-error")))
-                            .role(Role::Status)
-                            .aria_label(format!("Could not load the chart: {e}"))
-                            .text_color(palette.negative)
-                            .child(format!("Could not load the chart: {e}")),
-                    )
-                }),
-        )
+                        .text_color(palette.negative)
+                        .child(format!("Could not load the forecast: {e}")),
+                )
+            })
+            .when_some(self.error.clone(), |d, e| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("chart-{kind}-error")))
+                        .role(Role::Status)
+                        .aria_label(format!("Could not load the chart: {e}"))
+                        .text_color(palette.negative)
+                        .child(format!("Could not load the chart: {e}")),
+                )
+            });
+        match tiles.take() {
+            // Beside: the figures at the left; the plot, its legend and the page's footer (the
+            // account page's "Upcoming and estimate details") at the right.
+            Some(tiles) => card.child(
+                div().flex().items_start().gap_4().child(tiles).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(plot_box)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x_4()
+                                .child(notes_row)
+                                .children(self.footer.clone()),
+                        ),
+                ),
+            ),
+            None => card
+                .child(plot_box)
+                .child(notes_row)
+                .children(self.footer.clone()),
+        }
     }
 }
 
@@ -1015,6 +1164,7 @@ pub fn chart_anchor(chart: &Chart, item: usize, label: &str) -> Option<ApiAnchor
         Chart::Balance(b) => {
             let p = b.points.get(item)?;
             ApiAnchor::Chart {
+                fields: Default::default(),
                 chart: if p.forecast {
                     "forecast"
                 } else {
@@ -1030,6 +1180,7 @@ pub fn chart_anchor(chart: &Chart, item: usize, label: &str) -> Option<ApiAnchor
             }
         }
         Chart::NetWorth(n) => ApiAnchor::Chart {
+            fields: Default::default(),
             chart: "net_worth".into(),
             range: day(&n.points.get(item)?.date),
             account_id: None,
@@ -1039,6 +1190,7 @@ pub fn chart_anchor(chart: &Chart, item: usize, label: &str) -> Option<ApiAnchor
             label,
         },
         Chart::Spending(s) => ApiAnchor::Chart {
+            fields: Default::default(),
             chart: "spending".into(),
             range: span(&s.start, &s.end),
             account_id: None,
@@ -1060,6 +1212,7 @@ pub fn chart_anchor(chart: &Chart, item: usize, label: &str) -> Option<ApiAnchor
                     label,
                 },
                 None => ApiAnchor::Chart {
+                    fields: Default::default(),
                     chart: "budget".into(),
                     range: span(&b.start, &b.end),
                     account_id: None,

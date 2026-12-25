@@ -1,11 +1,13 @@
-//! The Accounts list (issue #12): the web app's Accounts page, minus account setup ("Add asset"
-//! is out of the beta with the rest of account setup, DESIGN.md §5).
+//! The Accounts list, including native account and asset creation.
 //!
 //! The page reads `GET /accounts` with balances (and hidden or closed accounts when asked),
 //! groups the rows as the sidebar does with exact decimal subtotals and Investments'
 //! sub-groups ([`crate::accounts`]), and subscribes to the same read on the `/live` socket so
 //! balances change in place and glow. Sync now appears when a connection that is not removed
-//! exists.
+//! exists. The list is the kit's table (`kit::table`, DESIGN.md §17.4) with the web's columns
+//! (`components/AccountsTable.tsx`): Account (the type's icon names the type on hover, the
+//! hidden and closed badges, the ledger path), Synced through (the feed's provider, or
+//! "Entered by hand"), Last synced (for a connected account), Balance.
 //!
 //! Keys: j/k (arrows, Home/End, Page Up/Down) move over the group headers, sub-group headings
 //! and accounts; Enter opens an account or folds a group; `a`/`c` ask about the focused account
@@ -17,14 +19,19 @@ use crate::accounts::{
 };
 use crate::appearance::{hsla, tokens};
 use crate::commands::{
-    CommandId, LIST, OpenItem, SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp,
+    CommandId, OpenItem, SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp,
     SelectPrev, SyncNow,
 };
+use crate::kit::page_header::PageHeader;
+use crate::kit::table::{self, Column, Row, Table};
+use crate::kit::values;
 use crate::live::{self, LiveEvent};
 use crate::model::ApiAccount;
 use crate::nav::Route;
 use crate::net::NetError;
 use crate::pages::Page;
+use crate::pages::account::options::{Finished, Options, Task as AccountTask};
+use crate::pages::columns::{Sample, Text};
 use crate::pages::sync_now::{self, SyncNow as SyncControl};
 use crate::report;
 use crate::shell;
@@ -33,14 +40,15 @@ use crate::shell::state::AppState;
 use crate::ui;
 use crate::ui::PressExt as _;
 use gpui::{
-    AccessibleAction, App, Context, Entity, FocusHandle, Focusable, IntoElement, Render, Role,
-    ScrollHandle, SharedString, Window, div, prelude::*, px,
+    App, Context, Entity, FocusHandle, Focusable, IntoElement, Render, Role, ScrollHandle,
+    SharedString, Window, div, prelude::*, px, rems,
 };
 use gpui_component::Icon;
 use gpui_component::Sizable as _;
 use gpui_component::checkbox::Checkbox;
 use gpui_kit_assets::IconName;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Instant;
 
 /// How many items Page Up and Page Down move.
@@ -54,7 +62,53 @@ enum Load {
     Failed(String),
 }
 
+/// Where an account's transactions come from (the web's Synced through and Last synced).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct Feed {
+    #[serde(default)]
+    feed_provider: Option<String>,
+    #[serde(default)]
+    connection_id: Option<String>,
+}
+
+/// The web's Synced through (the feed's provider, or "Entered by hand") and, for an account a
+/// connection fills, Last synced ("Today 6:02 AM · 5 minutes ago", or "Not synced yet"); no
+/// Last synced until the connections are read.
+fn synced_words(feed: &Feed, connections: &[ApiConnection], now: i64) -> (String, Option<String>) {
+    let through = feed
+        .feed_provider
+        .as_deref()
+        .map(accounts::provider_name)
+        .unwrap_or_else(|| "Entered by hand".into());
+    let last = feed.connection_id.as_deref().and_then(|id| {
+        let c = connections.iter().find(|c| c.id == id)?;
+        Some(match c.last_fetch_at.as_deref() {
+            Some(ts) => values::timestamp_ago(ts, now),
+            None => "Not synced yet".into(),
+        })
+    });
+    (through, last)
+}
+
+/// `GET /accounts` items as the list's rows and their feeds, by account id.
+fn read_rows(
+    items: Vec<serde_json::Value>,
+) -> Result<(Vec<AccountRow>, HashMap<String, Feed>), NetError> {
+    let mut rows = Vec::with_capacity(items.len());
+    let mut feeds = HashMap::new();
+    for item in items {
+        let feed: Feed = serde_json::from_value(item.clone()).unwrap_or_default();
+        let a: ApiAccount = serde_json::from_value(item)
+            .map_err(|e| NetError::Other(format!("GET /accounts: {e}")))?;
+        feeds.insert(a.id.clone(), feed);
+        rows.push(AccountRow::from(a));
+    }
+    Ok((rows, feeds))
+}
+
 pub struct AccountsPage {
+    options: Option<Entity<Options>>,
+    feeds: HashMap<String, Feed>,
     state: Entity<AppState>,
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -78,6 +132,49 @@ pub struct AccountsPage {
 }
 
 impl AccountsPage {
+    /// Add account or Add asset in the side sheet over the list (L90); a new asset opens.
+    pub(crate) fn open_create(
+        &mut self,
+        task: AccountTask,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = self.state.read(cx);
+        let Some(b) = crate::pages::account::backend(
+            s.config.synthetic,
+            s.config.synthetic_rows,
+            s.api.clone(),
+            cx,
+        ) else {
+            return;
+        };
+        let page = cx.new(|cx| {
+            Options::new(
+                b,
+                String::new(),
+                task,
+                serde_json::Value::Null,
+                false,
+                window,
+                cx,
+            )
+        });
+        cx.subscribe_in(&page, window, move |this, _, f: &Finished, w, cx| {
+            this.options = None;
+            this.reload(cx);
+            // Add asset opens the new asset, as the web does.
+            if task == AccountTask::Asset
+                && let Some((id, name)) = f.created.clone()
+            {
+                crate::shell::navigate(crate::nav::Route::Account { id, name }, w, cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        self.options = Some(page);
+        cx.notify();
+    }
+
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let collapsed_dir = state.read(cx).config.config_dir.clone();
         let collapsed = collapsed_dir
@@ -99,6 +196,8 @@ impl AccountsPage {
         })
         .detach();
         let mut this = AccountsPage {
+            options: None,
+            feeds: HashMap::new(),
             state,
             focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
@@ -159,7 +258,8 @@ impl AccountsPage {
         ));
         let path = accounts::read_path(self.show_hidden, self.show_closed);
         let rx = crate::net::spawn(async move {
-            let rows: Vec<ApiAccount> = api.get_list(&path).await?;
+            let items: Vec<serde_json::Value> = api.get_list(&path).await?;
+            let rows = read_rows(items)?;
             // Sync now only needs the connections; a refused read just hides it.
             let connections: Vec<ApiConnection> =
                 api.get_list("/connections").await.unwrap_or_default();
@@ -175,9 +275,10 @@ impl AccountsPage {
                     return;
                 }
                 match result {
-                    Ok((rows, connections)) => {
+                    Ok(((rows, feeds), connections)) => {
                         this.sync.set_connections(connections);
-                        this.set_rows(rows.into_iter().map(AccountRow::from).collect(), false, cx);
+                        this.feeds = feeds;
+                        this.set_rows(rows, false, cx);
                         this.load = Load::Loaded;
                         this.report_loaded("server", cx);
                     }
@@ -200,6 +301,7 @@ impl AccountsPage {
     }
 
     fn signed_out(&mut self, cx: &mut Context<Self>) {
+        self.options = None;
         self.attempt += 1;
         self.live = None;
         self.load = Load::Waiting;
@@ -249,7 +351,7 @@ impl AccountsPage {
             Vec::new()
         };
         self.rows = rows;
-        self.groups = accounts::group_rows(&self.rows);
+        self.groups = accounts::listed_groups(&self.rows);
         self.rebuild_items();
         if let Some(key) = keep
             && let Some(ix) = self.items.iter().position(|i| self.item_key(i) == key)
@@ -298,10 +400,10 @@ impl AccountsPage {
                     return;
                 }
                 let items = body.get("items").unwrap_or(body);
-                let Ok(rows) = serde_json::from_value::<Vec<ApiAccount>>(items.clone()) else {
+                let Some(Ok((rows, feeds))) = items.as_array().map(|a| read_rows(a.clone())) else {
                     return;
                 };
-                let rows: Vec<AccountRow> = rows.into_iter().map(AccountRow::from).collect();
+                self.feeds = feeds;
                 if rows == self.rows {
                     return;
                 }
@@ -430,6 +532,11 @@ impl AccountsPage {
         }
     }
 
+    fn synced(&self, r: &AccountRow, now: i64) -> (String, Option<String>) {
+        let feed = self.feeds.get(&r.id).cloned().unwrap_or_default();
+        synced_words(&feed, self.sync.connections(), now)
+    }
+
     fn save_collapsed(&self) {
         if let Some(dir) = &self.collapsed_dir
             && let Err(e) = accounts::save_collapsed(dir, &self.collapsed)
@@ -555,6 +662,16 @@ pub(crate) fn icon_name(icon: AccountIcon) -> IconName {
     }
 }
 
+/// The small star before a favorite's name in the lists that group accounts (server #1580): not
+/// a control, and the row's spoken name says "Favorite" for it.
+pub(crate) fn favorite_mark(selector: String, cx: &App) -> impl IntoElement {
+    div()
+        .debug_selector(move || selector)
+        .flex_shrink_0()
+        .text_color(hsla(tokens(cx).accent))
+        .child(Icon::new(IconName::StarFill).size(rems(0.75)))
+}
+
 impl Focusable for AccountsPage {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -564,6 +681,10 @@ impl Focusable for AccountsPage {
 impl Page for AccountsPage {
     fn route(&self) -> Route {
         Route::Accounts
+    }
+
+    fn draws_header(&self) -> bool {
+        true
     }
 
     fn commands(&self) -> &'static [CommandId] {
@@ -582,31 +703,19 @@ impl Page for AccountsPage {
     }
 }
 
-const TYPE_W: f32 = 160.0;
-/// The balance column's least width; it is measured from the UI font for seven figures (L52)
-/// and grows for a larger balance (the name gives the room) rather than drawing over the type.
+/// The balance column's least width; it is measured from the UI font for seven figures (L52).
 const BALANCE_W: f32 = 150.0;
-const ROW_H: f32 = 44.0;
-const HEADER_H: f32 = 30.0;
 
 impl Render for AccountsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let balance_w = crate::pages::columns::fit(
-            crate::pages::columns::Sample::Balance,
-            crate::pages::columns::Text::BASE,
-            BALANCE_W,
-            window,
-            cx,
-        );
         let t = tokens(cx);
         let focused = self.focus.contains_focused(window, cx);
-        let now = Instant::now();
+        let now_glow = Instant::now();
         let reduced_motion = crate::appearance::Appearance::global(cx).reduced_motion;
-        if self.glows.prune(now) && !reduced_motion {
+        if self.glows.prune(now_glow) && !reduced_motion {
             window.request_animation_frame();
         }
         let agent = agent_panel::agent_name(cx);
-        let n = self.items.len();
         let offers_sync = self.sync.offers();
 
         let state_words: Option<SharedString> = match &self.load {
@@ -617,43 +726,31 @@ impl Render for AccountsPage {
             _ => None,
         };
 
-        let mut list = div()
-            .id("accounts-list")
-            .role(Role::ListBox)
-            .aria_label(format!("Accounts, {} accounts", self.rows.len()))
-            .track_focus(&self.focus)
-            .tab_stop(true)
-            .key_context(LIST)
-            .on_action(
-                cx.listener(|this, _: &SelectNext, _, cx| this.select(this.selected + 1, cx)),
-            )
-            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
-                this.select(this.selected.saturating_sub(1), cx)
-            }))
-            .on_action(cx.listener(|this, _: &SelectPageDown, _, cx| {
-                this.select(this.selected + PAGE_STEP, cx)
-            }))
-            .on_action(cx.listener(|this, _: &SelectPageUp, _, cx| {
-                this.select(this.selected.saturating_sub(PAGE_STEP), cx)
-            }))
-            .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.select(0, cx)))
-            .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.select(usize::MAX, cx)))
-            .on_action(cx.listener(|this, _: &OpenItem, window, cx| this.open_selected(window, cx)))
-            .track_scroll(&self.scroll)
-            .overflow_y_scroll()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .p_1()
-            .rounded_md()
-            .border_2()
-            .border_color(ui::focus_border(focused, cx));
-
+        let now = crate::agent::time::now();
+        // Last synced is for connected accounts: without one the column says nothing.
+        let any_synced = self.rows.iter().any(|r| self.synced(r, now).1.is_some());
+        let mut columns = vec![
+            Column::fill("account", "Account"),
+            Column::words("synced-through", "Synced through", rems(10.)),
+        ];
+        if any_synced {
+            columns.push(Column::words("last-synced", "Last synced", rems(15.)));
+        }
+        columns.extend([Column::new(
+            "balance",
+            "Balance",
+            table::Width::Measured(Sample::Balance, Text::BASE, BALANCE_W),
+            table::Align::End,
+        )]);
+        let mut rows = Vec::with_capacity(self.items.len());
         for (ix, item) in self.items.iter().enumerate() {
-            let selected = ix == self.selected;
             let mut label = self.item_label(item);
-            let glow = self.row(item).and_then(|r| self.glows.get(&r.id, now));
+            let glow = self.row(item).and_then(|r| self.glows.get(&r.id, now_glow));
+            if let Some(r) = self.row(item)
+                && let (through, Some(last)) = self.synced(r, now)
+            {
+                label.push_str(&format!(", synced through {through}, last synced {last}"));
+            }
             if let Some((g, _)) = glow {
                 label.push_str(", just changed");
                 if g.by_agent {
@@ -664,90 +761,54 @@ impl Render for AccountsPage {
                     label.push_str(&g.previous.spoken());
                 }
             }
-            let base = div()
-                .id(("account-item", ix))
-                .role(Role::ListBoxOption)
-                .aria_label(label)
-                .aria_position_in_set(ix + 1)
-                .aria_size_of_set(n)
-                .aria_selected(selected)
-                .when(selected, |d| d.aria_active_descendant())
-                .debug_selector(move || format!("page-item-{ix}"))
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .rounded_md()
-                .cursor_pointer()
-                .when(selected, |d| d.bg(hsla(t.selected_row)))
-                .hover(move |s| s.bg(hsla(t.selected_row)))
-                // In the scrolled list: a screen reader's press must reach a row out of view
-                // (#38). Selecting scrolls the row into view.
-                .on_press(ui::pressed(cx, move |this, window, cx| {
-                    window.focus(&this.focus, cx);
-                    this.select(ix, cx);
-                    this.open_selected(window, cx);
-                }))
-                .on_a11y_action(AccessibleAction::Focus, {
-                    let this = cx.entity().downgrade();
-                    move |_, window, cx| {
-                        this.update(cx, |this, cx| {
-                            window.focus(&this.focus, cx);
-                            this.select(ix, cx);
-                        })
-                        .ok();
-                    }
-                });
-            let el = match *item {
+            let muted = hsla(t.text_secondary);
+            let row = match *item {
                 Item::Group { group } => {
                     let g = &self.groups[group];
                     let open = !self.collapsed.contains(g.key);
-                    base.h(px(HEADER_H))
-                        .mt_2()
-                        .bg(hsla(t.raised))
-                        .when(selected, |d| d.bg(hsla(t.selected_row)))
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(hsla(t.text_secondary))
-                        .child(
-                            Icon::new(if open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .small(),
-                        )
-                        .child(g.label.to_uppercase())
-                        .child(
+                    Row::group(format!("item-{ix}"), label)
+                        .cell(
                             div()
-                                .flex_1()
-                                .font_weight(gpui::FontWeight::NORMAL)
-                                .child(format!("· {}", g.rows.len())),
-                        )
-                        .child(
-                            div()
-                                .min_w(balance_w)
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
                                 .flex()
-                                .justify_end()
-                                .child(g.subtotal.display()),
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(
+                                    Icon::new(if open {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .small(),
+                                )
+                                .child(g.label.to_uppercase())
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::NORMAL)
+                                        .child(format!("· {}", g.rows.len())),
+                                ),
                         )
+                        .cell(div())
+                        .when(any_synced, |r| r.cell(div()))
+                        .cell(div().text_xs().child(g.subtotal.display()))
                 }
                 Item::Subgroup { group, subgroup } => {
                     let s = &self.groups[group].subgroups[subgroup];
-                    base.h(px(HEADER_H))
-                        .pl(px(24.0))
-                        .text_xs()
-                        .text_color(hsla(t.text_secondary))
-                        .child(div().flex_1().child(s.label))
-                        .child(
+                    Row::item(format!("item-{ix}"), label)
+                        .cell(
                             div()
-                                .min_w(balance_w)
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .flex()
-                                .justify_end()
+                                .pl(px(24.0))
+                                .text_xs()
+                                .text_color(muted)
+                                .child(s.label),
+                        )
+                        .cell(div())
+                        .when(any_synced, |r| r.cell(div()))
+                        .cell(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
                                 .child(s.subtotal.display()),
                         )
                 }
@@ -765,6 +826,7 @@ impl Render for AccountsPage {
                     let balance = r.balance_display().unwrap_or_else(|| "—".into());
                     let badge = |text: String, colour: gpui::Hsla| {
                         div()
+                            .flex_shrink_0()
                             .px_1()
                             .rounded_sm()
                             .border_1()
@@ -773,33 +835,44 @@ impl Render for AccountsPage {
                             .text_xs()
                             .child(text)
                     };
-                    base.h(px(ROW_H))
-                        .pl(px(16.0))
-                        .when_some(tint, |d, c| d.bg(c))
+                    let (through, last) = self.synced(r, now);
+                    let type_words = r.type_label();
+                    let name = div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .pl(px(8.0))
                         .child(
                             div()
-                                .text_color(hsla(t.text_secondary))
+                                .id(SharedString::from(format!("account-type-{ix}")))
+                                .flex_shrink_0()
+                                .text_color(muted)
+                                .tooltip(move |w, cx| {
+                                    gpui_component::tooltip::Tooltip::new(type_words.clone())
+                                        .build(w, cx)
+                                })
                                 .child(Icon::new(icon_name(r.icon())).small()),
                         )
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
                                 .flex()
                                 .flex_col()
+                                .min_w_0()
                                 .child(
                                     div()
                                         .flex()
                                         .gap_2()
+                                        .items_center()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .when_some(previous.name.clone(), |d, old| {
                                             d.child(
-                                                div()
-                                                    .line_through()
-                                                    .text_color(hsla(t.text_secondary))
-                                                    .child(old),
+                                                div().line_through().text_color(muted).child(old),
                                             )
+                                        })
+                                        .when(r.favorite, |d| {
+                                            d.child(favorite_mark(format!("favorite-{ix}"), cx))
                                         })
                                         .child(
                                             div()
@@ -809,6 +882,10 @@ impl Render for AccountsPage {
                                                 .text_ellipsis()
                                                 .child(r.name.clone()),
                                         )
+                                        .when(r.hidden, |d| d.child(badge("hidden".into(), muted)))
+                                        .when(r.closed, |d| {
+                                            d.child(badge("closed".into(), hsla(t.warning)))
+                                        })
                                         .when(by_agent, |d| {
                                             d.child(badge(agent.to_string(), hsla(t.agent)))
                                         }),
@@ -816,44 +893,28 @@ impl Render for AccountsPage {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_family("monospace")
-                                        .text_color(hsla(t.text_secondary))
+                                        .font_family(crate::fonts::monospace())
+                                        .text_color(muted)
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
                                         .child(r.path.clone()),
                                 ),
-                        )
-                        .child(
+                        );
+                    Row::item(format!("item-{ix}"), label)
+                        .tint(tint)
+                        .cell(name)
+                        .cell(div().text_sm().truncate().child(through))
+                        .when(any_synced, |row| {
+                            row.cell(div().text_sm().truncate().child(last.unwrap_or_default()))
+                        })
+                        .cell(
                             div()
-                                .w(px(TYPE_W))
-                                .flex_shrink_0()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(badge(r.type_label(), hsla(t.text_secondary)))
-                                .when(r.hidden, |d| {
-                                    d.child(badge("hidden".into(), hsla(t.text_secondary)))
-                                })
-                                .when(r.closed, |d| {
-                                    d.child(badge("closed".into(), hsla(t.warning)))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .min_w(balance_w)
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
                                 .flex()
                                 .gap_2()
-                                .justify_end()
+                                .whitespace_nowrap()
                                 .when_some(previous.balance.clone(), |d, old| {
-                                    d.child(
-                                        div()
-                                            .line_through()
-                                            .text_color(hsla(t.text_secondary))
-                                            .child(old),
-                                    )
+                                    d.child(div().line_through().text_color(muted).child(old))
                                 })
                                 .child(
                                     div()
@@ -867,8 +928,52 @@ impl Render for AccountsPage {
                         )
                 }
             };
-            list = list.child(el);
+            // A screen reader's press reaches a row out of view (#38); selecting scrolls it
+            // into view. Its focus selects the row without opening it.
+            let row = row
+                .on_press(Rc::new(ui::pressed(cx, move |this, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.select(ix, cx);
+                    this.open_selected(window, cx);
+                })))
+                .on_focus(Rc::new(ui::pressed(cx, move |this, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.select(ix, cx);
+                })));
+            rows.push(row);
         }
+        let mut list = Table::new(
+            "accounts-list",
+            format!("Accounts, {} accounts", self.rows.len()),
+            columns,
+        )
+        .rows(rows)
+        .focused((!self.items.is_empty()).then_some(self.selected))
+        .track_focus(&self.focus)
+        .scroll(&self.scroll)
+        .row_selector("page-item")
+        .end_width(rems(0.))
+        .render(window, cx)
+        .tab_stop(true)
+        .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.select(this.selected + 1, cx)))
+        .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
+            this.select(this.selected.saturating_sub(1), cx)
+        }))
+        .on_action(
+            cx.listener(|this, _: &SelectPageDown, _, cx| {
+                this.select(this.selected + PAGE_STEP, cx)
+            }),
+        )
+        .on_action(cx.listener(|this, _: &SelectPageUp, _, cx| {
+            this.select(this.selected.saturating_sub(PAGE_STEP), cx)
+        }))
+        .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.select(0, cx)))
+        .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.select(usize::MAX, cx)))
+        .on_action(cx.listener(|this, _: &OpenItem, window, cx| this.open_selected(window, cx)))
+        .p_1()
+        .rounded_md()
+        .border_2()
+        .border_color(ui::focus_border(focused, cx));
         if let Some(words) = state_words.clone() {
             list = list.child(
                 div()
@@ -883,23 +988,6 @@ impl Render for AccountsPage {
                     .child(words),
             );
         }
-
-        let columns = div()
-            .flex()
-            .gap_2()
-            .px(px(14.0))
-            .text_sm()
-            .text_color(hsla(t.text_secondary))
-            .child(div().flex_1().child("Account"))
-            .child(div().w(px(TYPE_W)).child("Type"))
-            .child(
-                div()
-                    .w(balance_w)
-                    .flex_shrink_0()
-                    .flex()
-                    .justify_end()
-                    .child("Balance"),
-            );
 
         let hidden = self.show_hidden;
         let closed = self.show_closed;
@@ -929,11 +1017,41 @@ impl Render for AccountsPage {
                     })),
             ));
 
+        // The page header (§17.4), as every page's: Back and Forward, the title, what adds to it.
+        let header = PageHeader::new("Accounts").menu(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(ui::tagged(
+                    "add-account",
+                    ui::button("add-account", "Add account…")
+                        .on_press(ui::pressed(cx, |this, w, cx| {
+                            this.open_create(AccountTask::Add, w, cx)
+                        })),
+                ))
+                .child(ui::tagged(
+                    "add-asset",
+                    ui::button("add-asset", "Add asset…")
+                        .on_press(ui::pressed(cx, |this, w, cx| {
+                            this.open_create(AccountTask::Asset, w, cx)
+                        })),
+                ))
+                .when_some(self.sync.button(), |d, b| {
+                    d.child(ui::tagged(
+                        "page-sync-now",
+                        b.on_press(ui::pressed(cx, |this, _, cx| this.sync_now(cx))),
+                    ))
+                }),
+        );
+
         div()
             .id("page")
             .role(Role::Main)
             .aria_label("Accounts")
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .gap_3()
@@ -941,27 +1059,54 @@ impl Render for AccountsPage {
             .when(offers_sync, |d| {
                 d.on_action(cx.listener(|this, _: &SyncNow, _, cx| this.sync_now(cx)))
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        ui::heading("page-title", 1, "Accounts")
-                            .text_xl()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .flex_1(),
-                    )
-                    .when_some(self.sync.button(), |d, b| {
-                        d.child(ui::tagged(
-                            "page-sync-now",
-                            b.on_press(ui::pressed(cx, |this, _, cx| this.sync_now(cx))),
-                        ))
-                    }),
-            )
+            .child(header)
             .children(self.sync.result_el(cx))
-            .child(columns)
             .child(list)
             .child(toggles)
+            // Add account and Add asset: the side sheet over the list.
+            .children(self.options.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rows_keep_where_their_transactions_come_from() {
+        let (rows, feeds) = read_rows(vec![
+            json!({"id": "a1", "name": "Everyday Checking", "type": "checking",
+                   "balance": "10.00", "feed_provider": "simplefin", "connection_id": "c1"}),
+            json!({"id": "a2", "name": "Cash Jar", "type": "cash", "balance": "5.00"}),
+        ])
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        let connections = vec![ApiConnection {
+            id: "c1".into(),
+            provider: "simplefin".into(),
+            status: "active".into(),
+            next_fetch_at: None,
+            last_fetch_at: Some("2026-12-24T09:00:00Z".into()),
+        }];
+        let now = crate::agent::time::parse("2026-12-24T09:05:00Z").unwrap();
+        let (through, last) = synced_words(&feeds["a1"], &connections, now);
+        assert_eq!(through, "SimpleFIN");
+        assert!(last.unwrap().ends_with("5 minutes ago"));
+        assert_eq!(
+            synced_words(&feeds["a2"], &connections, now),
+            ("Entered by hand".into(), None)
+        );
+        // Not read yet: no Last synced; a connection that never fetched says so.
+        assert_eq!(synced_words(&feeds["a1"], &[], now).1, None);
+        let never = vec![ApiConnection {
+            last_fetch_at: None,
+            ..connections[0].clone()
+        }];
+        assert_eq!(
+            synced_words(&feeds["a1"], &never, now).1.as_deref(),
+            Some("Not synced yet")
+        );
+        assert!(read_rows(vec![json!({"name": "no id"})]).is_err());
     }
 }

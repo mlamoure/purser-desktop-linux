@@ -1,6 +1,6 @@
 pkgbase = purser-desktop
 	pkgdesc = Purser for Linux: your financial picture, with your own AI agent to ask about it
-	pkgver = 2026.12.6
+	pkgver = 2026.12.8
 	pkgrel = 1
 	url = https://github.com/mlamoure/purser-desktop-linux
 	arch = x86_64
@@ -21,7 +21,7 @@ pkgbase = purser-desktop
 	optdepends = org.freedesktop.secrets: stay signed in (GNOME Keyring, KeePassXC or another Secret Service)
 	optdepends = vulkan-driver: GPU rendering (Mesa or the vendor driver)
 	options = !lto
-	source = purser-desktop-2026.12.6.tar.gz::https://github.com/mlamoure/purser-desktop-linux/archive/refs/tags/v2026.12.6.tar.gz
+	source = purser-desktop-2026.12.8.tar.gz::https://github.com/mlamoure/purser-desktop-linux/archive/refs/tags/v2026.12.8.tar.gz
 	sha256sums = SKIP
 
 pkgname = purser-desktop

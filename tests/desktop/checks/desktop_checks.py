@@ -31,6 +31,7 @@ gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from event_log import records, reports_write  # noqa: E402
 from scripted_agent import SUFFIX, ScriptedAgent  # noqa: E402
 
 EVIDENCE = "/evidence"
@@ -44,7 +45,8 @@ APP_FLATPAK = os.environ.get("SUITE_APP_FLATPAK")
 TIMEOUT_SCALE = float(os.environ.get("SUITE_TIMEOUT_SCALE", "1"))
 START_ACCOUNT = "Everyday Checking"
 REGISTER = f"{START_ACCOUNT} register"
-ROWS_EXPECTED = 50_000
+# The review ledger (SUITE_SEED_PROFILE=review) has fewer rows; review/up.py says how many.
+ROWS_EXPECTED = int(os.environ.get("SUITE_ROWS", "50000"))
 # The seed leaves its newest week uncleared: those imported rows are `expected`, which the web's
 # views (and the register, issue #7) list under Upcoming, not All activity.
 SEED_UPCOMING = 7
@@ -109,11 +111,7 @@ def speech_lines() -> list[str]:
 
 
 def report_events(name: str | None = None) -> list[dict]:
-    try:
-        with open(os.path.join(EVIDENCE, "app-report.jsonl")) as fh:
-            ev = [json.loads(l) for l in fh if l.strip()]
-    except FileNotFoundError:
-        return []
+    ev = records(os.path.join(EVIDENCE, "app-report.jsonl"))
     return [e for e in ev if name is None or e["event"] == name]
 
 
@@ -181,19 +179,34 @@ def find_all(role: str, root=None):
     return [n for n in walk(root) if n.get_role_name() == role] if root else []
 
 
+def status_line_node():
+    """The status line's own node, so a button found in it is one of its parts."""
+    return find("status bar", "Status line")
+
+
 def status(prefix: str) -> str:
     """The text of the status-bar item that starts with `prefix`. Retries: while the register
     scrolls (the frame-timing run), the tree replaces objects every frame and a read can land on
     one that is gone."""
     for attempt in range(5):
         try:
-            n = find("status bar", prefix)
+            # A status-line part that opens its page is a button (L81); the others are status.
+            n = (find("status bar", prefix) or find("button", prefix, status_line_node())
+                 or find("push button", prefix, status_line_node()))
             return n.get_name() if n else ""
         except Exception:
             if attempt == 4:
                 raise
             time.sleep(0.2)
     return ""
+
+
+def list_row(listbox, index: int):
+    """The list's row at `index`. A list that sorts has its column headings (buttons) in the tree
+    before its rows, so a child's position is not its row's."""
+    rows = [c for c in (listbox.get_child_at_index(i) for i in range(listbox.get_child_count()))
+            if c is not None and c.get_role_name() == "list item"]
+    return rows[index] if index < len(rows) else None
 
 
 def find_text(words: str, root=None):
@@ -369,7 +382,7 @@ def ensure_keyboard(d: Desktop) -> None:
     """Make sure typed keys reach the signed-in app, once (not on the Connect screen: there the
     focus is in a text field and `?` is text)."""
     if d.has_keyboard_injection() and not KEYBOARD_READY:
-        keyboard_ready(d)
+        keyboard_ready(d, attempts=10 if d.name == "hyprland" else 5)
         KEYBOARD_READY.append(True)
 
 
@@ -392,7 +405,7 @@ def keyboard_ready(d: Desktop, attempts: int = 5) -> None:
         wait_for(lambda: any(e["event"] == "overlay" and e["data"]["open"] is None
                              for e in report_events()[m:]), 5, what="the key list to close")
         return
-    log("keys never reached the app; keyboard checks will fail")
+    raise TimeoutError("The app never acknowledged the keyboard readiness probe")
 
 
 def check_chrome(d: Desktop, args) -> dict:
@@ -637,7 +650,8 @@ def check_oidc(d: Desktop, args) -> dict:
         # The live check ended by revoking the grant: already at the sign-in step.
         facts["started_signed_out_by_live_check"] = True
     else:
-        click(wait_for(lambda: button("Sign out"), 10, what="Sign out"))
+        click(wait_for(account_row, 10, what="the sidebar's account row"))
+        click(wait_for(account_menu_item("Sign out"), 10, what="Sign out in the account menu"))
         wait_event(m, "connect_step", lambda e: e["step"] == "sign_in", what="the sign-in step")
         facts["revoked_at_server"] = bool(wait_for(
             lambda: any(e["step"] == "grant_revoked" and e.get("reason") == "client_revoke"
@@ -744,7 +758,7 @@ def check_orca(d: Desktop, args) -> dict:
     facts: dict = {}
     listbox = wait_for(lambda: find("list box", REGISTER), 20, what="the register list box")
     # The rows reach the tree a frame or two after the register reports them loaded.
-    row = wait_for(lambda: listbox.get_child_at_index(2), 10, what="the register's rows in the tree")
+    row = wait_for(lambda: list_row(listbox, 2), 10, what="the register's rows in the tree")
     label = row.get_name()
     parts = [p.strip() for p in label.split(", ")]
     # payee, amount, "Month D", "YYYY", cleared state
@@ -763,7 +777,7 @@ def check_orca(d: Desktop, args) -> dict:
     facts["row_has_cleared_state"] = re.search(rf"\b{re.escape(cleared)}\b", said) is not None
 
     if d.has_keyboard_injection():
-        nxt = listbox.get_child_at_index(3).get_name()
+        nxt = list_row(listbox, 3).get_name()
         mark = len(speech_lines())
         d.press("j")
         log("pressed j (keyboard path)")
@@ -953,7 +967,10 @@ def check_scaling(d: Desktop, args) -> dict:
 # ---- the app shell (issue #3) ------------------------------------------------------------------------
 
 # The palette's shared names (server #1334) that must be there on the account page.
-PALETTE_NAMES = ["Overview", "Needs attention", "Bills & income", "Accounts", START_ACCOUNT]
+# In view when the palette opens: the pages, the Accounts list and Search. The accounts come next,
+# past the list's end when there are many pages; typing a name brings one up.
+PALETTE_NAMES = ["Overview", "Needs attention", "Bills & income", "Transactions", "Spending",
+                 "Investments", "Budgets", "Import", "Settings", "Accounts", "Search…"]
 
 
 def mark() -> int:
@@ -1013,7 +1030,22 @@ def check_palette(d: Desktop, args) -> dict:
     facts["entry_named"] = box is not None and bool(find("entry", "Command palette", box))
     facts["options_shown"] = options
     facts["shared_names_present"] = all(n in options for n in PALETTE_NAMES)
+    # An account by its name, as a person looks for one (typed, else set through AT-SPI).
+    m = mark()
     if d.has_keyboard_injection():
+        d.type_text(START_ACCOUNT)
+    elif not set_text(find("entry", "Command palette", box), START_ACCOUNT):
+        raise RuntimeError("the palette's field takes no text through AT-SPI")
+    facts["account_found_by_name"] = bool(wait_for(
+        inside(lambda: dialog("Command palette"), "list item", START_ACCOUNT), 10,
+        what="the account in the palette"))
+    if d.has_keyboard_injection():
+        d.press("Escape")  # clears what was typed
+        d.press("Escape")
+        wait_event(m, "overlay", lambda e: e["open"] is None, what="Esc to close the palette")
+        m = mark()
+        d.press("ctrl+k")
+        wait_event(m, "overlay", lambda e: e["open"] == "palette", what="the palette again")
         # Filter and choose: go to Overview, then to Bills & income, and run its page command
         # "New scheduled transaction" (the Overview's one page command, Sync now, needs a bank
         # connection, which the suite's server has none of).
@@ -1049,7 +1081,7 @@ def check_palette(d: Desktop, args) -> dict:
     else:
         close_overlay_by_button("Command palette")
         facts["close_button_closes"] = True
-    ok = facts["entry_named"] and facts["shared_names_present"] and all(
+    ok = facts["entry_named"] and facts["shared_names_present"] and facts["account_found_by_name"] and all(
         v for k, v in facts.items() if k in ("went_to_overview", "page_command_ran", "esc_closes", "close_button_closes"))
     return {"status": "pass" if ok else "fail", "facts": facts, "evidence": [shot, "app-report.jsonl"]}
 
@@ -1096,6 +1128,8 @@ def check_keyboard(d: Desktop, args) -> dict:
     on the focused item, n, Ctrl+., ?, Esc and /, each confirmed by the app's report."""
     if not d.has_keyboard_injection():
         return {"status": "skip", "reason": f"no keyboard injection on {d.name} in the suite yet"}
+    if d.name == "hyprland":
+        KEYBOARD_READY.clear()
     ensure_keyboard(d)
     steps = {}
 
@@ -1406,6 +1440,22 @@ def check_charts(d: Desktop, args) -> dict:
         pass  # the reference comparison shows what was still loading
     time.sleep(0.5)
     shots.append(d.screenshot("charts-overview"))
+    if d.name == "sway":
+        # Exercise a tiled laptop window. Keep the reference resolution for later checks.
+        try:
+            run("swaymsg output HEADLESS-1 mode 900x600")
+            wait_for(lambda: json.loads(run("swaymsg -t get_outputs -r"))[0]["rect"]["width"] == 900,
+                     5, what="narrow display")
+            time.sleep(0.5)
+            shots.append(d.screenshot("charts-overview-narrow"))
+            if hide := button("Hide panel"):
+                click(hide)
+                wait_for(lambda: button("Show panel"), 5, what="the uncovered chart")
+                shots.append(d.screenshot("charts-overview-uncovered"))
+                click(button("Show panel"))
+                wait_for(lambda: button("Hide panel"), 5, what="the restored panel")
+        finally:
+            run("swaymsg output HEADLESS-1 mode 1600x1000")
     # Back to the account page, which the live check uses next.
     click(wait_for(inside(nav, "list item", START_ACCOUNT), 10, what="the account in the sidebar"))
     required = ["register_loaded", "balance_from_the_server", "summary_says_the_lowest", "orca_read_the_summary", "orca_read_the_focused_day",
@@ -1692,6 +1742,21 @@ def menu_item(label: str):
     return find_it
 
 
+def account_row():
+    """The row at the sidebar's foot that names the signed-in person and opens the account menu
+    (never the account page's "Account options for …" button)."""
+    return button("Account, signed in as ")
+
+
+def account_menu_item(label: str):
+    """An item of the open account menu (Your account, About Purser, Sign out), by its exact
+    words."""
+    def find_it():
+        menu = find_exact("menu", "Account")
+        return find_exact("menu item", label, menu) if menu is not None else None
+    return find_it
+
+
 def focus_node(node) -> None:
     """Move the keyboard focus to a node, as assistive technology does (Component.grab_focus)."""
     comp = node.get_component_iface()
@@ -1771,11 +1836,13 @@ def check_bills(d: Desktop, args) -> dict:
 
         # 1. Create.
         if typing:
+            if d.name == "hyprland":
+                KEYBOARD_READY.clear()
             ensure_keyboard(d)
             act("New scheduled transaction", lambda: button("New scheduled transaction"), "bills_sheet",
                 lambda e: e["open"] == "new")
             sheet = lambda: dialog("New scheduled transaction")
-            fill(d, inside(sheet, "entry", "Payee"), payee, "the Payee field")
+            fill(d, inside(sheet, "combo box", "Payee"), payee, "the Payee field")
             fill(d, inside(sheet, "entry", "Amount (negative = money out)"), "-45.00", "the Amount field")
             fill(d, inside(sheet, "entry", "Day of month (1–28)"), "28", "the day field")
             evidence.append(d.screenshot("bills-form"))
@@ -1791,7 +1858,7 @@ def check_bills(d: Desktop, args) -> dict:
         act_menu(row_more(payee), "Edit…", "bills_sheet", lambda e: e["open"] == "edit")
         sheet = lambda: find("dialog", "Edit ")
         if typing:
-            fill(d, inside(sheet, "entry", "Payee"), edited, "the Payee field")
+            fill(d, inside(sheet, "combo box", "Payee"), edited, "the Payee field")
             name = edited
         else:
             tap(inside(sheet, "check box", "Enter automatically on the due date"), "the auto-enter box")
@@ -1838,6 +1905,9 @@ def check_bills(d: Desktop, args) -> dict:
 
         # 5. A change made elsewhere (the agent's claimed request) glows on the open page.
         if sid:
+            # The app's own Enter re-reads the schedules: a slow re-read would show this change
+            # before its notice names the agent, so the server is idle first (as in the live check).
+            facts["live_idle_wait_info"] = server_idle()
             m = mark()
             c = control("/_suite/schedule-change", {"id": sid, "patch": {"amount": "-49.00"}, "agent": True})
             ev = wait_for(lambda: next((e for e in timed_events(m, "bills_live")
@@ -1967,6 +2037,14 @@ def ask_via(d: Desktop, tool: str, text: str) -> dict:
     return wait_event(m, "agent_request_sent", timeout=20, what="the request to be sent")
 
 
+def agent_works(agent: ScriptedAgent) -> list[dict]:
+    """The scripted agent handles what is queued. It writes to Purser itself, not through the
+    stub, so the stub is told to send the notice the server sends for such a write."""
+    done = agent.run_once()
+    control("/_suite/notice", {})
+    return done
+
+
 def check_agent(d: Desktop, args) -> dict:
     """The agent integration against a scripted agent (checks/scripted_agent.py): asked while
     the agent is away, a change request waits in the queue (chip); the agent then changes the
@@ -1982,9 +2060,9 @@ def check_agent(d: Desktop, args) -> dict:
     # The pointer check ends by opening the account again: its register reloads (50,000 rows).
     def loaded_register():
         box = find("list box", REGISTER)
-        return box if box is not None and box.get_child_count() > 0 else None
+        return box if box is not None and list_row(box, 0) is not None else None
     listbox = wait_for(loaded_register, 180, what="the register")
-    listbox.get_child_at_index(0).grab_focus()
+    list_row(listbox, 0).grab_focus()
     time.sleep(0.5)
     if d.has_keyboard_injection():
         d.press("shift+j")  # Shift+J adds the next row to the selection
@@ -2001,7 +2079,7 @@ def check_agent(d: Desktop, args) -> dict:
 
     # The agent comes back and does it: the row glows, Request done, a pin.
     m = mark()
-    done = agent.run_once()
+    done = agent_works(agent)
     facts["agent_did"] = done
     change = next(x for x in done if x["mode"] == "change")
     try:
@@ -2009,6 +2087,7 @@ def check_agent(d: Desktop, args) -> dict:
     finally:
         # Put the payee back: the next desktop's screenshots show this row.
         agent.call("PATCH", f"/transactions/{change['transaction']}", {"payee": change["old"]})
+        control("/_suite/notice", {})
 
 
 def agent_after_change(d, agent, listbox, summary, change, m, facts, shots) -> dict:
@@ -2026,11 +2105,11 @@ def agent_after_change(d, agent, listbox, summary, change, m, facts, shots) -> d
     shots.append(d.screenshot("agent-done"))
 
     # A question, answered while the agent is connected; the answer opens in the panel.
-    listbox.get_child_at_index(3).grab_focus()
+    list_row(listbox, 3).grab_focus()
     time.sleep(0.5)
     m = mark()
     asked = ask_via(d, "Ask Agent", "How does this compare")
-    agent.run_once()
+    agent_works(agent)
     answered = wait_event(m, "agent_thread",
                           lambda e: e["id"] == asked["id"] and "Nothing looks unusual" in (e.get("answer") or ""),
                           timeout=50, what="the answer in the panel")
@@ -2114,7 +2193,7 @@ def write_and_wait(payee: str, amount: str, timeout: float, agent: bool = False)
     w = control("/_suite/write", {"payee": payee, "amount": amount, "agent": agent})
     tid = w["id"]
     ev = wait_for(lambda: next((e for e in timed_events(m, "register_live")
-                                if tid in e["data"]["glowing"] or tid in e["data"].get("by_agent", [])), None),
+                                if reports_write(e["data"], tid, agent)), None),
                   timeout, what=f"the write {tid} to reach the register")
     return {"id": tid, "latency_s": round(ev["t"] - w["committed"], 3), "event": ev["data"],
             "idle_wait_s": idle_wait}
@@ -2176,6 +2255,12 @@ def check_live(d: Desktop, args) -> dict:
 
         # 4. auth_required: the app refreshes and sends the new token within the 30 s window,
         #    on the same socket; updates keep coming.
+        # In a standalone live run, sign-in can be recent enough for the client
+        # to resend its current token (TOKEN_FRESH in shell/state.rs). Exercise
+        # rotation only after that window, before starting any timed checks.
+        issued = max((e["t"] for e in report_events()
+                      if e["event"] in ("signed_in", "token_refreshed")), default=0)
+        time.sleep(max(0, min(26, issued + 26 - time.time())))
         m = mark()
         control("/_suite/live", {"action": "auth_required"})
         live_wait(m, "live_auth_required", what="auth_required")
@@ -2208,9 +2293,11 @@ def check_live(d: Desktop, args) -> dict:
         control("/_suite/live", {"action": "revoke"})
         live_wait(m, "live_unauthorized", what="the 4401 close")
         live_wait(m, "access_ended", timeout=10, what="the refresh refused")
-        wait_for(lambda: "not signed in" in status("Server"), 10, what="the sign-in step")
+        # The status line and the sign-in form can reach AT-SPI in separate frames.
+        wait_for(lambda: "not signed in" in status("Server") and
+                 find("button", "Sign in with your browser"), 10, what="the sign-in step")
         facts["revocation_closes_socket"] = True
-        facts["back_to_sign_in_server_kept"] = bool(find("button", "Sign in with your browser"))
+        facts["back_to_sign_in_server_kept"] = "purser.suite.test:8443" in status("Server")
         facts["status_line_off"] = status("Live updates") == "Live updates: off"
         evidence.append(d.screenshot("live-revoked"))
     finally:
@@ -2526,6 +2613,43 @@ def named_exactly(name: str, root=None):
     return None
 
 
+def check_sorting(d: Desktop, box, query: list, event: str, shot: str) -> dict:
+    """The headers of the list `box()` (server #1589): Payee and Amount sort on a press and say so,
+    Date returns to the usual order; the rows are the server's own sorted read, in its order. With a
+    server that does not sort, the headers are plain words."""
+    api = ScriptedAgent(os.environ["SUITE_PURSER"], os.environ["SUITE_AGENT_TOKEN"])
+    read = lambda more: api.call("GET", "/transactions?" + urllib.parse.urlencode([*query, ("limit", "50"), *more]))
+    if "next_cursor" not in read([]):
+        return {"plain_headers_without_a_sorting_server": find("button", "Sort by ") is None}
+    facts: dict = {}
+    head = lambda name: named_exactly(f"Sort by {name}")
+    usual = "Sort by Date, sorted descending"
+    facts["the_usual_order_is_said"] = bool(wait_for(lambda: named_exactly(usual), 10, what="Date's header"))
+    for column, direction, said in (("payee", "asc", "ascending"), ("amount", "desc", "descending")):
+        name = column.capitalize()
+        m = mark()
+        click(wait_for(lambda: head(name), 10, what=f"{name}'s header"))
+        wait_event(m, event, timeout=60, what=f"the list sorted by {column}")
+        facts[f"{column}_says_its_order"] = bool(
+            wait_for(lambda: named_exactly(f"Sort by {name}, sorted {said}"), 10, what=f"{name}'s order"))
+        server = read([("sort", column), ("direction", direction)])["items"]
+        time.sleep(0.8)
+        names = [n.get_name() or "" for n in find_all("list item", box())]
+        # Search says money in with "plus", the register without.
+        mism = [(n, r.get("payee"), r["date"]) for n, r in zip(names, server)
+                if not (long_day(r["date"]) in n and spoken_amount(r).removeprefix("plus ") in n)]
+        facts[f"{column}_rows_are_the_servers"] = bool(names) and not mism
+        facts[f"{column}_mismatch_info"] = mism[:5]
+        facts[f"{column}_rows_say_no_balance"] = not any(", balance " in n for n in names)
+        d.screenshot(f"{shot}-by-{column}")
+    m = mark()
+    click(wait_for(lambda: head("Date"), 10, what="Date's header"))
+    wait_event(m, "register_loaded" if event == "register_read" else event, timeout=60, what="the usual order")
+    facts["date_returns_to_the_usual_order"] = bool(
+        wait_for(lambda: named_exactly(usual), 10, what="Date's header"))
+    return facts
+
+
 def check_register(d: Desktop, args) -> dict:
     """The account page against the test server: the register reads the first page only and
     says "Showing 1–200 of N"; the views, Status, Needs review and Show voided read again; a
@@ -2592,6 +2716,12 @@ def check_register(d: Desktop, args) -> dict:
     wait_event(m, "register_loaded", timeout=30, what="Needs review off")
     facts["needs_review_toggles"] = True
 
+    # The headers sort (#1589).
+    api = ScriptedAgent(os.environ["SUITE_PURSER"], os.environ["SUITE_AGENT_TOKEN"])
+    account = next(a for a in api.call("GET", "/accounts") if a["name"] == START_ACCOUNT)["id"]
+    statuses = [("status", "pending"), ("status", "posted"), ("status", "unmatched")]
+    facts |= check_sorting(d, register_box, [("account", account), *statuses], "register_read", "register")
+
     # A row's menu: the agent's items first; History in the side sheet.
     # A row's accessible "click" opens it, as Enter does: its menu.
     m = mark()
@@ -2619,8 +2749,8 @@ def check_register(d: Desktop, args) -> dict:
     m = mark()
     click(wait_for(lambda: find_named("Add transaction, "), 10, what="Add transaction"))
     wait_event(m, "add_transaction", lambda e: e.get("open") is True, what="the Add form")
-    facts["add_form"] = bool(wait_for(lambda: find("form", "Add transaction"), 10, what="the form"))
-    click(wait_for(inside(lambda: find("form", "Add transaction"), "button", "Cancel"), 10, what="Cancel"))
+    facts["add_form"] = bool(wait_for(lambda: find("dialog", "Add transaction"), 10, what="the form"))
+    click(wait_for(inside(lambda: find("dialog", "Add transaction"), "button", "Cancel"), 10, what="Cancel"))
 
     # The keyboard: j moves, Enter opens the menu, Esc closes it; `/` searches.
     if d.has_keyboard_injection():
@@ -2633,6 +2763,39 @@ def check_register(d: Desktop, args) -> dict:
         facts["keyboard_menu"] = bool(wait_event(m, "row_menu", lambda e: e.get("open") is True,
                                                  what="Enter to open the menu"))
         d.press("esc")
+
+        # Ctrl+A: every row the filters match, counted and added by the server (#1590); j leaves it.
+        m = mark()
+        d.press("ctrl+a")
+        said = wait_event(m, "selection_total", lambda e: e["all"], timeout=60, what="the selection's total")["words"]
+        query = urllib.parse.urlencode([("account", account), *statuses])
+        server = api.call("POST", f"/transactions/selection/totals?{query}", {})
+        facts["select_all_info"] = said
+        facts["select_all_counts_every_row"] = said.startswith(f"All {server['count']:,} selected")
+        facts["select_all_total_is_the_servers"] = all(money(t["total"]) in said for t in server["totals"])
+        time.sleep(0.5)
+        evidence.append(d.screenshot("register-select-all"))
+        d.press("j")
+
+        # A payee completes in Add transaction (#1591): Down announces it, Enter takes it.
+        d.press("n")
+        sheet = lambda: find("dialog", "Add transaction")
+        wait_for(inside(sheet, "combo box", "Payee"), 10, what="the Payee field")
+        d.type_text("contoso")
+        time.sleep(1.0)
+        d.press("Down")
+        moved = wait_for(lambda: find_text(", 1 of "), 10, what="the payee moved to, announced")
+        payee = (moved.get_name() or "").split(", 1 of ")[0]
+        facts["payee_announced_info"] = moved.get_name()
+        evidence.append(d.screenshot("payee-list"))
+        d.press("Return")
+        typed = lambda: Atspi.Text.get_text(find("combo box", "Payee", sheet()), 0, -1)
+        facts["payee_taken"] = bool(payee) and bool(wait_for(lambda: typed() == payee, 10,
+                                                             what="the payee in its field"))
+        d.press("esc")
+
+        wait_for(lambda: find("list item", "", register_box()), 10, what="a row").grab_focus()
+        time.sleep(0.3)
         m = mark()
         d.press("/")
         d.type_text("Contoso")
@@ -2945,6 +3108,10 @@ def check_search(d: Desktop, args) -> dict:
     facts["first_row_info"] = names[0]
     time.sleep(0.5)
     evidence.append(d.screenshot("search"))
+
+    # The headers sort (#1589).
+    statuses = [("status", "pending"), ("status", "posted"), ("status", "unmatched")]
+    facts |= check_sorting(d, search_results, [*statuses, ("q", SEARCH_QUERY)], "search_results", "search")
 
     # Orca reads a result: payee, amount, date and its account.
     start_orca()
@@ -3261,6 +3428,8 @@ def hover_along(d: Desktop, node_fn, opened, while_open=lambda: None):
             pointer.scroll(5)
             time.sleep(0.6)
             e = node_fn().get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+        log(f"hover: the row at x={e.x} y={e.y} w={e.width} h={e.height}, window at {origin}, "
+            f"output {pointer.size}")
         # Across the whole row in small steps: the columns move with the window's width and font.
         for x in range(e.x + 8, e.x + e.width - 8, 14):
             pointer.move(origin[0] + x, origin[1] + e.y + e.height // 2)
@@ -3268,8 +3437,12 @@ def hover_along(d: Desktop, node_fn, opened, while_open=lambda: None):
                 found = wait_for(opened, 0.6, interval=0.1, what="the card on hover")
             except TimeoutError:
                 continue
+            log(f"hover: the card opened at x={x}")
             while_open()
             return found
+        now = node_fn().get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+        log(f"hover: no card along the row, which is now at y={now.y}")
+        d.screenshot("hover-nothing-opened")
         return None
     finally:
         pointer.close()
@@ -3573,8 +3746,12 @@ def check_columns(d: Desktop, args) -> dict:
             facts["cleanup_info"] = control("/_suite/columns", {"action": "cleanup"})
         except Exception as exc:
             facts["cleanup_info"] = f"cleanup failed: {exc}"
-        # Leave the account page open, as the checks after this one expect.
+        # Leave the account page open, as the checks after this one expect (from another page, so
+        # it opens again even when the check stopped on it).
         try:
+            m = mark()
+            click(wait_for(inside(nav, "list item", "Overview"), 10, what="Overview in the sidebar"))
+            wait_event(m, "page_shown", lambda e: e["route"] == "overview", what="the Overview")
             m = mark()
             click(wait_for(inside(nav, "list item", START_ACCOUNT), 10, what="the account in the sidebar"))
             wait_event(m, "register_loaded", timeout=180, what="the register again")
@@ -3763,7 +3940,7 @@ def offscreen_areas(d: Desktop, facts: dict, evidence: list) -> dict:
     # The sidebar: All accounts, below the footer.
     nav = lambda: find("list box", "Pages and accounts")
     press_hidden(facts, "sidebar", inside(nav, "list item", "All accounts"),
-                 top_of(lambda: button("Sign out"), "Sign out"), "All accounts",
+                 top_of(account_row, "the sidebar's account row"), "All accounts",
                  lambda m: wait_event(m, "page_shown", lambda e: e["route"] == "accounts",
                                       what="the Accounts page"))
     if (last_event("page_shown") or {}).get("route") != "accounts":
@@ -3778,17 +3955,24 @@ def offscreen_areas(d: Desktop, facts: dict, evidence: list) -> dict:
                                       what="the account page"))
 
     # Bills & income: a schedule's ⋯ menu (when the list has one out of view) and its Show
-    # occurrences, and the form's Advanced disclosure, below the form's footer.
+    # occurrences, and the form's auto-enter box, below the form's footer.
     m = mark()
     palette_go(d, "bills", "bills")
     loaded = wait_event(m, "bills_loaded", timeout=20, what="the scheduled transactions")
     facts["bills_rows_info"] = loaded.get("rows")
-    # Every status, so the schedules the Bills check ended are listed too.
+    # Set up the list at normal height. With a wrapped agent bar the status popup
+    # cannot fit in 240px. Restore the short window before measuring or pressing
+    # the out-of-view row, and leave it short for the form and thread checks.
     if not loaded.get("rows"):
-        m = mark()
-        if choose_status("All"):
+        short_window(d, False)
+        try:
+            m = mark()
+            if not choose_status("All"):
+                raise RuntimeError("could not select All scheduled transactions")
             facts["bills_rows_info"] = wait_event(m, "bills_loaded", lambda e: e["status"] == "all",
                                                   timeout=20, what="every status").get("rows")
+        finally:
+            short_window(d, True)
     time.sleep(0.5)
 
     def occurrences_out_of_view():
@@ -3826,16 +4010,25 @@ def offscreen_areas(d: Desktop, facts: dict, evidence: list) -> dict:
     else:
         facts["bills_row_info"] = "no schedule's ⋯ out of view (the server's schedules fit)"
     if (last_event("bills_loaded") or {}).get("status") == "all":
-        choose_status("Active")
+        short_window(d, False)
+        try:
+            m = mark()
+            if not choose_status("Active"):
+                raise RuntimeError("could not restore active scheduled transactions")
+            wait_event(m, "bills_loaded", lambda e: e["status"] == "active", what="active schedules")
+        finally:
+            short_window(d, True)
 
     m = mark()
     click(wait_for(lambda: button("New scheduled transaction"), 10, what="New scheduled transaction"))
     wait_event(m, "bills_sheet", lambda e: e["open"] == "new", what="the form")
     sheet = lambda: find("dialog", "New scheduled transaction")
-    press_hidden(facts, "bills_form", inside(sheet, "button", "Advanced, collapsed"),
-                 top_of(inside(sheet, "button", "Cancel"), "the form's Cancel"), "Advanced",
-                 lambda m: wait_for(inside(sheet, "button", "Advanced, expanded"), 5,
-                                    what="Advanced to expand"))
+    auto_enter = inside(sheet, "check box", "Enter automatically on the due date")
+    was_on = "checked" in probe(lambda: states(wait_for(auto_enter, 10, what="the auto-enter box")))
+    press_hidden(facts, "bills_form", auto_enter,
+                 top_of(inside(sheet, "button", "Cancel"), "the form's Cancel"), "the auto-enter box",
+                 lambda m: wait_for(lambda: ("checked" in states(auto_enter())) != was_on, 5,
+                                    what="the auto-enter box to change"))
     m = mark()
     click(wait_for(inside(sheet, "button", "Cancel"), 10, what="the form's Cancel"))
     wait_event(m, "bills_sheet", lambda e: e["open"] is None, what="the form to close")
@@ -3958,6 +4151,7 @@ def main() -> int:
             except Exception as exc:
                 results["checks"][name] = {"status": "fail", "error": f"{type(exc).__name__}: {exc}",
                                            "traceback": traceback.format_exc()}
+                log(f"{name}: {type(exc).__name__}: {exc}")
                 try:
                     d.screenshot(f"{name}-failure")
                 except Exception:

@@ -7,8 +7,9 @@
 //! view (nearest first, with one page ahead), never more than [`IN_FLIGHT`] at once, so a
 //! fast scroll through 50,000 rows reads only the pages it stops near. At most [`KEEP_PAGES`]
 //! pages are held; the least recently shown go first. New filters start a new generation and
-//! answers for an older one are dropped. A page whose answer changes the total means the
-//! offsets moved (a row was added or removed above): the other held pages are dropped and read
+//! answers for an older one are dropped; another order ([`Paged::reorder`]) does too and keeps
+//! the length. A page whose answer changes the total, or which rows are on it, means the
+//! offsets moved (a row was added, removed or moved): the other held pages are dropped and read
 //! again as they come into view.
 //!
 //! A register's first read is [`HEAD`] rows (issue #33: a fifth of a page answers in about half
@@ -46,7 +47,10 @@ pub struct Change {
     /// (before, after) of rows whose values changed.
     pub changed: Vec<(Tx, Tx)>,
     pub removed: Vec<String>,
-    /// The total moved, so other pages were dropped.
+    /// Of `removed`, the rows that left the list: the total fell and no held page has them (a
+    /// row pushed to the next page is only `removed`).
+    pub left: Vec<String>,
+    /// Rows moved between pages, so the other pages were dropped.
     pub shifted: bool,
 }
 
@@ -67,6 +71,13 @@ pub struct Paged {
     /// The first page holds only its head ([`HEAD`] rows) and the read of the whole page is
     /// on its way (the head stays shown meanwhile).
     filling: bool,
+    /// A page arrived since the last [`Paged::reset`] or [`Paged::reorder`].
+    answered: bool,
+    /// The server can sort the list (its last answer said so).
+    sorts: bool,
+    /// The selected rows as they were read, kept through another order: their pages may not be
+    /// read again.
+    aside: Vec<Tx>,
 }
 
 impl Paged {
@@ -78,11 +89,49 @@ impl Paged {
         self.used.clear();
         self.did_you_mean = None;
         self.filling = false;
+        self.answered = false;
+        self.aside.clear();
         self.generation
+    }
+
+    /// The same rows in another order: forget where they were, and answers still on their way.
+    /// How many there are does not change, so the list keeps its length and draws placeholders
+    /// until its first page arrives. The rows `selected` stay readable ([`Paged::row`]).
+    pub fn reorder<'a>(&mut self, selected: impl IntoIterator<Item = &'a str>) -> u64 {
+        let total = self.total;
+        let aside = selected
+            .into_iter()
+            .filter_map(|id| self.row(id).cloned())
+            .collect();
+        self.reset();
+        self.total = total;
+        self.aside = aside;
+        self.generation
+    }
+
+    /// Nothing has arrived yet for these filters and this order.
+    pub fn is_waiting(&self) -> bool {
+        !self.answered
+    }
+
+    /// The server can sort this list.
+    pub fn sorts(&self) -> bool {
+        self.sorts
     }
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// A window of one row (a hosted account page acting on a row another list shows).
+    pub fn hold(tx: Tx) -> Paged {
+        Paged {
+            total: Some(1),
+            answered: true,
+            pages: HashMap::from([(0, Slot::Loaded(vec![tx]))]),
+            used: VecDeque::from([0]),
+            ..Paged::default()
+        }
     }
 
     /// The read's total, once the first answer came.
@@ -134,7 +183,7 @@ impl Paged {
 
     /// The `limit` to read `page` with: [`HEAD`] for the register's first read, else [`PAGE`].
     pub fn limit(&self, page: usize) -> usize {
-        if page == 0 && self.total.is_none() {
+        if page == 0 && self.is_waiting() {
             HEAD
         } else {
             PAGE
@@ -231,12 +280,13 @@ impl Paged {
                 return Some(Change::default());
             }
         };
+        // The head filling up to its page brings rows nobody moved.
+        let whole = self.is_loaded(page);
+        self.answered = true;
+        self.sorts = answer.sorts;
         let mut change = Change::default();
-        if self.total.is_some_and(|t| t != answer.total) {
-            change.shifted = true;
-            self.pages
-                .retain(|p, s| *p == page || keep.contains(p) || matches!(s, Slot::Loading(_)));
-        }
+        let fell = self.total.is_some_and(|t| answer.total < t);
+        change.shifted = self.total.is_some_and(|t| t != answer.total);
         self.total = Some(answer.total);
         if page == 0 {
             self.did_you_mean = answer.did_you_mean.clone();
@@ -256,10 +306,25 @@ impl Paged {
                 .filter(|o| !now.contains(o.id.as_str()))
                 .map(|o| o.id.clone())
                 .collect();
+            // A row that came or went with the total as it was moved to or from another page
+            // (its date, or what the list is sorted by, changed): the rows between moved too.
+            change.shifted |= whole && !(change.added.is_empty() && change.removed.is_empty());
+        }
+        if change.shifted {
+            self.pages
+                .retain(|p, s| *p == page || keep.contains(p) || matches!(s, Slot::Loading(_)));
         }
         self.pages.insert(page, Slot::Loaded(answer.items));
         self.used.retain(|&u| u != page);
         self.used.push_back(page);
+        if fell {
+            change.left = change
+                .removed
+                .iter()
+                .filter(|id| self.position(id).is_none())
+                .cloned()
+                .collect();
+        }
         self.evict(keep);
         Some(change)
     }
@@ -301,6 +366,20 @@ impl Paged {
         })
     }
 
+    /// A row by id: held, or selected before the list took another order.
+    pub fn row(&self, id: &str) -> Option<&Tx> {
+        self.held()
+            .find(|t| t.id == id)
+            .or_else(|| self.aside.iter().find(|t| t.id == id))
+    }
+
+    /// The rows `ids` ([`Paged::row`]) as the list has them, then those it has not read again.
+    pub fn rows_in_order<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> Vec<&Tx> {
+        let mut rows: Vec<&Tx> = ids.into_iter().filter_map(|id| self.row(id)).collect();
+        rows.sort_by_key(|t| self.position(&t.id).unwrap_or(usize::MAX));
+        rows
+    }
+
     /// Every held row.
     pub fn held(&self) -> impl Iterator<Item = &Tx> {
         self.pages.values().flat_map(|s| match s {
@@ -338,6 +417,9 @@ impl Paged {
             pages,
             did_you_mean: self.did_you_mean.clone(),
             filling: false,
+            answered: true,
+            sorts: self.sorts,
+            aside: Vec::new(),
         })
     }
 }
@@ -397,7 +479,71 @@ mod tests {
             limit: PAGE,
             offset,
             did_you_mean: None,
+            sorts: false,
         }
+    }
+
+    #[test]
+    fn another_order_keeps_the_length_and_reads_again_from_the_head() {
+        let mut p = Paged::default();
+        assert!(p.is_waiting() && !p.sorts());
+        let g = p.generation();
+        p.start(0);
+        let mut first = page(0, 200, 900);
+        first.sorts = true;
+        p.answer(g, 0, Ok(first), &HashSet::new());
+        assert!(!p.is_waiting() && p.sorts());
+        p.start(1);
+        let new = p.reorder(["t199", "t600"]);
+        assert_eq!(p.total(), Some(900), "the same rows");
+        assert!(p.is_waiting() && p.sorts());
+        assert!(p.get(0).is_none(), "where they were is forgotten");
+        assert_eq!(p.row("t199").unwrap().id, "t199", "a selected row stays");
+        assert!(p.position("t199").is_none() && p.row("t1").is_none());
+        assert_eq!(p.wanted(0..20), [0, 1]);
+        assert_eq!(p.limit(0), HEAD);
+        p.start(0);
+        assert!(
+            p.answer(g, 1, Ok(page(200, 200, 900)), &HashSet::new())
+                .is_none(),
+            "an answer in the order before"
+        );
+        let change = p
+            .answer(new, 0, Ok(page(400, HEAD, 900)), &HashSet::new())
+            .unwrap();
+        assert!(change.is_noop() && !change.shifted);
+        assert_eq!(p.get(0).unwrap().id, "t400");
+        assert_eq!(p.wanted(0..20), [0, 1], "then the rest of the page");
+    }
+
+    #[test]
+    fn a_row_that_moves_to_another_page_drops_the_pages_out_of_view() {
+        let mut p = Paged::default();
+        let g = p.generation();
+        for n in 0..3 {
+            p.start(n);
+            p.answer(
+                g,
+                n,
+                Ok(page(n * PAGE, PAGE, 900)),
+                &HashSet::from([0, 1, 2]),
+            );
+        }
+        // The first row now sorts last: the total is the same and every offset moved by one.
+        let change = p
+            .answer(g, 0, Ok(page(1, PAGE, 900)), &HashSet::from([0, 1]))
+            .unwrap();
+        assert!(change.shifted);
+        assert_eq!(change.removed, ["t0"]);
+        assert!(change.left.is_empty(), "it is still in the list");
+        assert!(p.is_loaded(1), "in view: its own answer follows");
+        assert!(!p.is_loaded(2), "read again when it comes into view");
+        // A row that only changed moves nothing.
+        let mut same = page(1, PAGE, 900);
+        same.items[3].payee = Some("Contoso Coffee".into());
+        let change = p.answer(g, 0, Ok(same), &HashSet::from([0])).unwrap();
+        assert!(!change.shifted && change.changed.len() == 1);
+        assert!(p.is_loaded(1));
     }
 
     #[test]

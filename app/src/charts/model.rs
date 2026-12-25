@@ -3,7 +3,7 @@
 //! the tiles above the plot and the notes under it.
 //!
 //! Every figure here is a field of the read, formatted by [`super::words`]: this module never
-//! adds, subtracts, compares two amounts or picks an extreme (the app computes no
+//! adds, subtracts, compares two amounts or picks an extreme (CLAUDE.md: the app computes no
 //! chart figure). `app/tests/charts.rs` checks that every amount and percent it produces is one
 //! the read sent.
 
@@ -35,7 +35,15 @@ pub enum Swatch {
     /// A reference line (minimum balance, credit limit) and the even-pace tick: the warning
     /// colour.
     Reference,
+    /// A brokerage account's "Starting value plus money added" (#1344): the secondary text
+    /// colour, dashed.
+    PutIn,
 }
+
+/// The dashed line of an investment value chart, as the web names it (decision 325), and
+/// what its legend key says on hover and focus (purser#1490).
+pub const PUT_IN_LABEL: &str = "Starting value plus money added";
+pub const PUT_IN_HINT: &str = "The value with the market taken out: the gap above it is your gain.";
 
 /// How a value reads: plain, or in the money-in, negative or warning colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -543,23 +551,46 @@ impl Chart {
     /// The Balance chart's legend (purser#1490, decision 416): only what the plot draws, each
     /// key explaining itself. Shown with the forecast (the read's footnote).
     pub fn legend(&self) -> Vec<LegendKey> {
-        let Chart::Balance(b) = self else {
-            return Vec::new();
+        let b = match self {
+            Chart::Balance(b) => b,
+            Chart::Budget(b) => return budget_legend(b),
+            _ => return Vec::new(),
+        };
+        // A brokerage account names its two lines, with or without the forecast (#1344).
+        let mut keys = if b.has_put_in() {
+            vec![
+                LegendKey {
+                    id: "balance",
+                    swatch: LegendSwatch::Line(Swatch::History),
+                    label: "Value".into(),
+                    hint: String::new(),
+                },
+                LegendKey {
+                    id: "put-in",
+                    swatch: LegendSwatch::Line(Swatch::PutIn),
+                    label: PUT_IN_LABEL.into(),
+                    hint: PUT_IN_HINT.into(),
+                },
+            ]
+        } else {
+            Vec::new()
         };
         let Some(f) = &b.footnote else {
-            return Vec::new();
+            return keys;
         };
-        let mut keys = vec![LegendKey {
-            id: "balance",
-            swatch: LegendSwatch::Line(Swatch::History),
-            label: if b.owed { "Amount owed" } else { "Balance" }.into(),
-            hint: if b.owed {
-                "What is owed at the end of each day."
-            } else {
-                "The balance at the end of each day."
-            }
-            .into(),
-        }];
+        if keys.is_empty() {
+            keys.push(LegendKey {
+                id: "balance",
+                swatch: LegendSwatch::Line(Swatch::History),
+                label: if b.owed { "Amount owed" } else { "Balance" }.into(),
+                hint: if b.owed {
+                    "What is owed at the end of each day."
+                } else {
+                    "The balance at the end of each day."
+                }
+                .into(),
+            });
+        }
         if f.flat {
             keys.push(LegendKey {
                 id: "forecast",
@@ -592,21 +623,46 @@ impl Chart {
                 hint: "Bills with estimated amounts could land anywhere in the band.".into(),
             });
         }
-        if f.matches_pending > 0 {
-            let n = f.matches_pending;
-            keys.push(LegendKey {
-                id: "matches",
-                swatch: LegendSwatch::Link,
-                label: format!("{n} {} to confirm", if n == 1 { "match" } else { "matches" }),
-                hint: if n == 1 {
-                    "A bill has a bank row waiting for you to confirm; the forecast already counts it as paid."
-                } else {
-                    "Bills have bank rows waiting for you to confirm; the forecast already counts them as paid."
-                }
-                .into(),
-            });
-        }
         keys
+    }
+}
+
+impl Chart {
+    /// Why the chart has nothing to draw, in the web's sentence for that chart; `None` when
+    /// it has something. A line needs two days; a bar chart one bar.
+    pub fn empty(&self) -> Option<&'static str> {
+        match self {
+            Chart::Balance(b) if b.points.len() < 2 => Some("No balance history yet."),
+            Chart::NetWorth(n) if n.points.len() < 2 => Some(if n.history_start.is_none() {
+                "No transactions yet: net worth history starts with the first one."
+            } else {
+                "Not enough history yet to draw a trend."
+            }),
+            Chart::Spending(s) if s.bars.is_empty() && s.everything_else.is_none() => {
+                Some("No spending in this period.")
+            }
+            Chart::Budget(b) if b.groups.iter().all(|g| g.bars.is_empty()) => {
+                Some("No lines for this period yet.")
+            }
+            _ => None,
+        }
+    }
+
+    /// A brokerage account's gain, labelled at the plot's right edge between the value and the
+    /// "Starting value plus money added" line, as the web's: "+$3,629 gain" in whole units,
+    /// green up and red down. Only while no forecast follows the history (#1344).
+    pub fn gain_label(&self) -> Option<(String, Tone)> {
+        let Chart::Balance(b) = self else {
+            return None;
+        };
+        if !b.has_put_in() || b.points.iter().any(|p| p.forecast) {
+            return None;
+        }
+        let gain = b.tiles.gain.as_ref()?;
+        Some((
+            format!("{} gain", words::whole_signed(gain, &b.currency)),
+            Tone::of_change(gain),
+        ))
     }
 }
 
@@ -614,19 +670,128 @@ impl Chart {
 pub const PICK_HINT: &str = "Click to see it in the register";
 
 /// How a legend key is drawn: a short line (dashed for the forecast, a shaded box for the
-/// band) in the series' swatch, or a warning dot for a key that opens a page.
+/// band) in the series' swatch, or a budget bar's part or mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LegendSwatch {
     Line(Swatch),
-    /// "N matches to confirm": opens Needs attention.
-    Link,
+    /// A budget bar's part, as a small filled box.
+    Part(BarPart),
+    /// A budget bar's mark: the even pace (dashed, warning) or where the budget ends.
+    Tick(BarTick),
+}
+
+/// The parts of a budget bar (the web's `BudgetChart`): the budget's track, the actual, what
+/// is scheduled still to come, and the actual of a line over its budget or projected over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarPart {
+    Track,
+    Actual,
+    Scheduled,
+    Over,
+    Projected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarTick {
+    Pace,
+    End,
+}
+
+/// A budget line's figures as its bar says them: "$106 of $75", in whole units (the web's).
+pub fn budget_amounts(bar: &super::read::BudgetBar) -> String {
+    format!(
+        "{} of {}",
+        words::whole(&bar.actual, "USD"),
+        words::whole(&bar.budget, "USD")
+    )
+}
+
+/// Whether a budget line is spending over its budget (drawn in the negative colour) or
+/// projected over it (its scheduled part in the warning colour), as the web's bars.
+pub fn budget_over(bar: &super::read::BudgetBar) -> (bool, bool) {
+    let expense = bar.kind == "expense";
+    (
+        expense && bar.state == BudgetState::Over,
+        expense && bar.state == BudgetState::ProjectedOver,
+    )
+}
+
+/// The shapes of a budget chart's bars, in order, on their one scale.
+pub fn budget_shapes(b: &BudgetChart) -> Vec<super::geometry::BudgetShape> {
+    use super::geometry::BudgetShape;
+    let bars: Vec<_> = b.groups.iter().flat_map(|g| &g.bars).collect();
+    let figures: Vec<_> = bars
+        .iter()
+        .map(|bar| {
+            (
+                bar.budget.decimal(),
+                bar.actual.decimal(),
+                bar.scheduled_remaining.as_ref().map(Money::decimal),
+                bar.expected_to_date.as_ref().map(Money::decimal),
+            )
+        })
+        .collect();
+    let scale = BudgetShape::scale(figures.iter().map(|(b, a, s, _)| (b, a, s.as_ref())));
+    figures
+        .iter()
+        .map(|(b, a, s, p)| BudgetShape::of(b, a, s.as_ref(), p.as_ref(), scale))
+        .collect()
+}
+
+/// The budget chart's legend, in the web's words and order: only what the bars draw (the
+/// read's `legend` facts, and the counts).
+fn budget_legend(b: &BudgetChart) -> Vec<LegendKey> {
+    let key = |id, swatch, label: &str| LegendKey {
+        id,
+        swatch,
+        label: label.into(),
+        hint: String::new(),
+    };
+    let mut keys = vec![
+        key("budget", LegendSwatch::Part(BarPart::Track), "Budget"),
+        key("actual", LegendSwatch::Part(BarPart::Actual), "Actual"),
+    ];
+    if b.legend.scheduled {
+        keys.push(key(
+            "scheduled",
+            LegendSwatch::Part(BarPart::Scheduled),
+            "Scheduled to come",
+        ));
+    }
+    if b.legend.paced {
+        keys.push(key(
+            "pace",
+            LegendSwatch::Tick(BarTick::Pace),
+            "Where spending would be at an even pace",
+        ));
+    }
+    keys.push(key(
+        "over",
+        LegendSwatch::Part(BarPart::Over),
+        "Over budget",
+    ));
+    if b.counts.projected_over > 0 {
+        keys.push(key(
+            "projected",
+            LegendSwatch::Part(BarPart::Projected),
+            "Projected over: scheduled bills would take it past the budget",
+        ));
+    }
+    if budget_shapes(b).iter().any(|s| s.beyond()) {
+        keys.push(key(
+            "end",
+            LegendSwatch::Tick(BarTick::End),
+            "Where the budget ends, on a bar that runs past it",
+        ));
+    }
+    keys
 }
 
 /// One legend key: its words, and the tooltip it explains itself with (hover and keyboard
-/// focus, L57).
+/// focus, L57); a key with an empty hint is a plain label, as the web's "Value".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegendKey {
-    /// Stable for element ids and the report: balance, forecast, band, matches.
+    /// Stable for element ids and the report: balance, put-in, forecast, band, matches.
     pub id: &'static str,
     pub swatch: LegendSwatch,
     pub label: String,
@@ -779,6 +944,28 @@ fn balance_card(b: &BalanceChart, item: usize) -> Option<Card> {
     let mut title = words::day(&p.date);
     if p.date == b.today {
         title.push_str(" (today)");
+    }
+    // A brokerage account's day: its value, what was put in, and the gain (#1344), as the web.
+    if let (false, Some(put_in), Some(gain)) = (p.forecast, &p.put_in, &p.gain) {
+        return Some(Card {
+            title,
+            rows: vec![
+                row(
+                    Some(Swatch::History),
+                    "Value",
+                    p.value.display(),
+                    Tone::of(&p.value),
+                ),
+                row(
+                    Some(Swatch::PutIn),
+                    PUT_IN_LABEL,
+                    put_in.display(),
+                    Tone::Plain,
+                ),
+                row(None, "Gain", words::signed(gain), Tone::of_change(gain)),
+            ],
+            foot: Some(PICK_HINT.into()),
+        });
     }
     if p.forecast {
         title.push_str(", forecast");
