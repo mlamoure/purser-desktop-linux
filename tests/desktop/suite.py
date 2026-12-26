@@ -51,7 +51,7 @@ def free_port() -> int:
 # The release this app ships with: its register check and references need a server that sorts,
 # totals a selection and keeps favorites (#125).
 # SUITE_PURSER_IMAGE runs another server image (review captures of an unreleased server, §11).
-PURSER_IMAGE = os.environ.get("SUITE_PURSER_IMAGE", "ghcr.io/mlamoure/purser:v2026.12.8")
+PURSER_IMAGE = os.environ.get("SUITE_PURSER_IMAGE", "ghcr.io/mlamoure/purser:v2026.12.9")
 # SUITE_SEED_PROFILE=review seeds a household-sized ledger instead (server/seed.py --profile).
 SEED_PROFILE = os.environ.get("SUITE_SEED_PROFILE", "")
 # Older images whose cached seed the current image can start from: Purser migrates its database
