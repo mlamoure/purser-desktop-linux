@@ -2227,6 +2227,7 @@ impl Render for AccountPage {
             .children(self.evidence_sheet(cx))
             .children(self.menu_popover(window, cx))
             .children(self.confirm_dialog(cx))
+            .children(self.account_overlays(window, cx))
     }
 }
 
@@ -2266,7 +2267,6 @@ impl AccountPage {
             .children(self.add_sheet(cx))
             .children(self.menu_popover(window, cx))
             .children(self.confirm_dialog(cx))
-            .children(self.account_overlays(window, cx))
     }
 }
 

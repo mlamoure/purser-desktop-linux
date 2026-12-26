@@ -563,3 +563,37 @@ fn the_favorite_star_has_a_key_and_a_pointer_path(cx: &mut TestAppContext) {
     assert_eq!(sent(&app), [true, false, true]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Choosing an item in Account options opens its sheet over the account page itself, from the
+/// button's menu and from the palette. The page keeps its place beneath; Esc closes the sheet.
+#[gpui::test]
+fn an_account_options_sheet_opens_over_the_account_page(cx: &mut TestAppContext) {
+    let dir = temp("options-sheet");
+    let mut app = open(cx, 1000.0, &dir);
+    let header = app.cx.debug_bounds("page-header").unwrap();
+    for from in ["the menu", "the palette"] {
+        if from == "the menu" {
+            // Rename… is its first item.
+            app.click("account-options");
+            app.cx.simulate_keystrokes("home enter");
+        } else {
+            app.cx.simulate_keystrokes("ctrl-k");
+            app.cx.simulate_input("rename account");
+            app.cx.simulate_keystrokes("enter");
+        }
+        app.settle();
+        let chosen = app.events("account_option");
+        assert_eq!(chosen.last().unwrap()["task"], "Rename", "from {from}");
+        let sheet = app
+            .cx
+            .debug_bounds("account-sheet")
+            .unwrap_or_else(|| panic!("Rename opens its sheet from {from}"));
+        assert!(sheet.left() > header.left() && sheet.bottom() <= px(1000.0));
+        assert!(app.cx.debug_bounds("options-save").is_some());
+        assert_eq!(app.cx.debug_bounds("page-header"), Some(header));
+        app.cx.simulate_keystrokes("escape");
+        app.settle();
+        assert!(app.cx.debug_bounds("account-sheet").is_none());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
