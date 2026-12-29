@@ -565,14 +565,19 @@ impl BalanceQuery {
         p
     }
 
+    /// Whether an account of this type opens with a forecast.
+    pub fn cash_flow(account_type: &str) -> bool {
+        matches!(
+            account_type,
+            "checking" | "savings" | "cash" | "credit_card"
+        )
+    }
+
     /// Where the Balance card opens for an account type (the web app's `chartDefaults`):
     /// cash-flow accounts and credit cards at 3 months back and 30 days ahead, any other type
     /// at a year with the forecast off; a closed account never forecasts.
     pub fn default_for(account_type: &str, closed: bool) -> Self {
-        let cash_flow = matches!(
-            account_type,
-            "checking" | "savings" | "cash" | "credit_card"
-        );
+        let cash_flow = Self::cash_flow(account_type);
         BalanceQuery {
             history: Some(if cash_flow { "3m" } else { "1y" }.to_string()),
             forecast: (cash_flow && !closed).then_some(30),

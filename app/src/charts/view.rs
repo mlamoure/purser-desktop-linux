@@ -30,6 +30,8 @@ use crate::commands::{
     SelectNext, SelectPageDown, SelectPageUp, SelectPrev,
 };
 use crate::kit::controls;
+use crate::kit::notice::read_failure;
+use crate::live;
 use crate::net::NetError;
 use crate::report;
 use crate::shell::agent_panel::{self, Anchor};
@@ -49,6 +51,8 @@ pub const KEY_CONTEXT: &str = "List Chart";
 pub enum ChartEvent {
     /// Enter, or a click, on a day or bar.
     Opened(Opened),
+    /// The person chose a forecast length (`None`: Off).
+    Forecast(Option<u32>),
     /// A read arrived; `today` is the server's ledger day when the read carries it.
     Loaded { today: Option<Day> },
 }
@@ -59,6 +63,10 @@ pub struct ChartView {
     chart: Option<Rc<Chart>>,
     loading: bool,
     error: Option<String>,
+    /// [`live::opened`] as the read started, and the next try of one that could not reach the
+    /// server.
+    began: u64,
+    retry: Option<gpui::Task<()>>,
     /// "Could not load the forecast: …" when the history was read alone.
     forecast_error: Option<String>,
     focus: FocusHandle,
@@ -88,6 +96,8 @@ pub struct ChartView {
     /// The compact chart's figures in a column beside its plot, not a line above it (the
     /// account page in a window wide enough, so the chart takes less height).
     tiles_beside: bool,
+    /// No forecast lengths to choose (a closed account).
+    no_forecast: bool,
 }
 
 impl EventEmitter<ChartEvent> for ChartView {}
@@ -122,6 +132,8 @@ impl ChartView {
             chart: None,
             loading: false,
             error: None,
+            began: 0,
+            retry: None,
             forecast_error: None,
             focus: cx.focus_handle().tab_stop(true),
             item: None,
@@ -129,6 +141,7 @@ impl ChartView {
             shared: Shared::default(),
             generation: 0,
             started: false,
+            no_forecast: false,
             title: None,
             line: None,
             footer: None,
@@ -217,6 +230,14 @@ impl ChartView {
     }
 
     /// Set [`tiles_beside`](Self::tiles_beside).
+    /// The chart offers no forecast (a closed account's, as the web's).
+    pub fn set_no_forecast(&mut self, no_forecast: bool, cx: &mut Context<Self>) {
+        if self.no_forecast != no_forecast {
+            self.no_forecast = no_forecast;
+            cx.notify();
+        }
+    }
+
     pub fn set_tiles_beside(&mut self, beside: bool, cx: &mut Context<Self>) {
         if self.tiles_beside != beside {
             self.tiles_beside = beside;
@@ -270,6 +291,8 @@ impl ChartView {
     /// Ask for `request` (a range switch asks for the same chart with another window).
     pub fn load(&mut self, request: Request, cx: &mut Context<Self>) {
         self.request = request.clone();
+        self.began = live::opened(cx);
+        self.retry = None;
         self.generation += 1;
         // Another window draws other days: a pinned card lets go.
         self.set_pinned(false, cx);
@@ -323,24 +346,42 @@ impl ChartView {
                 }
                 match result {
                     Ok((chart, forecast_error)) => this.loaded(chart, "server", forecast_error, cx),
-                    Err(e) => {
-                        // A failed read keeps what is on screen, with the error.
-                        this.loading = false;
-                        this.error = Some(e.to_string());
-                        report::event(
-                            cx,
-                            "chart_failed",
-                            serde_json::json!({"chart": request_kind(&this.request), "error": e.to_string()}),
-                        );
-                        // A revoked grant or a changed server identity is the app's to handle.
-                        this.state.update(cx, |s, cx| s.request_failed(&e, cx));
-                        cx.notify();
-                    }
+                    Err(e) => this.failed(e, cx),
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// A failed read keeps what is on screen, with the error.
+    fn failed(&mut self, e: NetError, cx: &mut Context<Self>) {
+        self.loading = false;
+        let lost = matches!(e, NetError::Unreachable(_));
+        if lost {
+            self.retry = Some(live::once_back(cx, self.began, Self::read_again));
+        }
+        // An outage that is over by now is read past, not told.
+        if lost && live::is_back(self.began, cx) {
+            self.loading = true;
+        } else {
+            self.error = Some(read_failure(&e));
+        }
+        report::event(
+            cx,
+            "chart_failed",
+            serde_json::json!({"chart": request_kind(&self.request), "error": e.to_string()}),
+        );
+        // A revoked grant or a changed server identity is the app's to handle.
+        self.state.update(cx, |s, cx| s.request_failed(&e, cx));
+        cx.notify();
+    }
+
+    /// The server may be back. The message stays until the chart is here.
+    fn read_again(&mut self, cx: &mut Context<Self>) {
+        let error = self.error.take();
+        self.load(self.request.clone(), cx);
+        self.error = error;
     }
 
     fn loaded(
@@ -616,7 +657,9 @@ impl ChartView {
             }
             row = row.child(controls::segment_tray(segments, cx));
         }
-        if let Chart::Balance(b) = chart {
+        if let Chart::Balance(b) = chart
+            && !self.no_forecast
+        {
             row = row.child(
                 div()
                     .px_1()
@@ -652,6 +695,7 @@ impl ChartView {
                                         Self::pressed(cx, move |this, cx| {
                                             let next = this.request.with_forecast(days);
                                             this.load(next, cx);
+                                            cx.emit(ChartEvent::Forecast(days));
                                         }),
                                     )
                                 }),
@@ -1239,5 +1283,80 @@ fn budget_period(p: &str) -> bool {
                 && p[5..7].parse::<u8>().is_ok_and(|m| (1..=12).contains(&m))
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::live::driver::State;
+
+    fn chart(cx: &mut gpui::TestAppContext) -> Entity<ChartView> {
+        cx.update(|cx| {
+            live::init(cx);
+            drop(live::stand_in(State::Open, cx));
+            let state = cx.new(|_| AppState::new(Config::default()));
+            cx.new(|cx| {
+                let mut chart = ChartView::new(Request::NetWorth { range: None }, state, cx);
+                chart.load(Request::NetWorth { range: None }, cx);
+                chart
+            })
+        })
+    }
+
+    /// Issue #173: the server could not be reached, then is back.
+    #[gpui::test]
+    fn a_chart_that_lost_the_server_reads_again_when_it_is_back(cx: &mut gpui::TestAppContext) {
+        let chart = chart(cx);
+        let asked = |cx: &mut gpui::TestAppContext| chart.read_with(cx, |c, _| c.generation);
+        let first = asked(cx);
+        cx.update(|cx| drop(live::stand_in(State::Reconnecting("lost".into()), cx)));
+        chart.update(cx, |c, cx| {
+            c.failed(NetError::Unreachable("gone".into()), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(asked(cx), first, "nothing to ask while it is away");
+        cx.update(|cx| drop(live::stand_in(State::Open, cx)));
+        cx.run_until_parked();
+        assert_eq!(asked(cx), first + 1);
+        // The words stay until the chart is here.
+        chart.read_with(cx, |c, _| {
+            assert!(c.error().unwrap().starts_with("Purser could not"))
+        });
+
+        // An outage the socket outlived: at the polling interval.
+        chart.update(cx, |c, cx| {
+            c.failed(NetError::Unreachable("gone".into()), cx)
+        });
+        cx.executor().advance_clock(live::protocol::POLL_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(asked(cx), first + 2);
+
+        // A refusal is the server's answer.
+        chart.update(cx, |c, cx| c.failed(NetError::Status(500, "no".into()), cx));
+        cx.executor()
+            .advance_clock(2 * live::protocol::POLL_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(asked(cx), first + 2);
+    }
+
+    #[gpui::test]
+    fn an_outage_that_is_over_is_not_told(cx: &mut gpui::TestAppContext) {
+        let chart = chart(cx);
+        let first = chart.read_with(cx, |c, _| c.generation);
+        cx.update(|cx| {
+            drop(live::stand_in(State::Reconnecting("lost".into()), cx));
+            drop(live::stand_in(State::Open, cx));
+        });
+        chart.update(cx, |c, cx| {
+            c.failed(NetError::Unreachable("gone".into()), cx);
+            assert!(c.error().is_none());
+        });
+        cx.run_until_parked();
+        chart.read_with(cx, |c, _| {
+            assert_eq!(c.generation, first + 1);
+            assert!(c.error().is_none());
+        });
     }
 }

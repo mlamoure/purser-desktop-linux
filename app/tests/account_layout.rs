@@ -14,7 +14,8 @@ use gpui::{
 use gpui_component::Root;
 use purser_desktop::commands;
 use purser_desktop::config::{Config, StartPage};
-use purser_desktop::pages::account::AccountPage;
+use purser_desktop::nav::Route;
+use purser_desktop::pages::account::{self, AccountPage};
 use purser_desktop::shell::{self, Shell};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -159,6 +160,23 @@ impl App<'_> {
                 .downcast::<AccountPage>()
                 .expect("the account page");
             f(page.read(cx))
+        })
+    }
+
+    /// Open an account's page.
+    fn go(&mut self, id: &str, name: &str) {
+        let (id, name) = (id.to_string(), name.to_string());
+        self.cx
+            .update(|w, cx| shell::navigate(Route::Account { id, name }, w, cx));
+        self.settle();
+    }
+
+    /// The forecast range the page's chart is asked for.
+    fn forecast(&mut self) -> Option<u32> {
+        let shell = self.shell.clone();
+        self.cx.update(|_, cx| {
+            let page = shell.read(cx).page_view().downcast::<AccountPage>();
+            page.expect("the account page").read(cx).chart_forecast(cx)
         })
     }
 
@@ -564,6 +582,59 @@ fn the_favorite_star_has_a_key_and_a_pointer_path(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An account option's sheet lies over the account page itself, not only over a list that hosts
+/// it: Rename and Reconcile (server #1612) from the palette. The page keeps its width and Esc
+/// closes the sheet.
+#[gpui::test]
+fn an_account_options_sheet_opens_over_the_page(cx: &mut TestAppContext) {
+    let dir = temp("options-sheet");
+    let mut app = open(cx, 1000.0, &dir);
+    let header = app.cx.debug_bounds("page-header").unwrap();
+    for (words, inside) in [
+        ("rename account", "options-save"),
+        ("reconcile", "reconcile-figures"),
+    ] {
+        app.cx.simulate_keystrokes("ctrl-k");
+        app.cx.simulate_input(words);
+        app.cx.simulate_keystrokes("enter");
+        app.settle();
+        let sheet = app.cx.debug_bounds("account-sheet").expect("the sheet");
+        assert!(sheet.size.width >= px(420.0), "{words}: {sheet:?}");
+        assert!(sheet.bottom() <= px(1000.0) && sheet.left() > header.left());
+        assert!(app.cx.debug_bounds(inside).is_some(), "{words}");
+        assert_eq!(app.cx.debug_bounds("page-header"), Some(header));
+        if words == "reconcile" {
+            assert!(app.cx.debug_bounds("reconcile-items-row-0").is_some());
+        }
+        app.cx.simulate_keystrokes("escape");
+        app.settle();
+        assert!(app.cx.debug_bounds("account-sheet").is_none(), "{words}");
+    }
+    // Finished rather than cancelled, by key and by pointer: the keys work on the page again.
+    for by in ["key", "pointer"] {
+        app.cx.simulate_keystrokes("ctrl-k");
+        app.cx.simulate_input("reconcile");
+        app.cx.simulate_keystrokes("enter");
+        app.settle();
+        let done = ["options-save", "options-other"]
+            .into_iter()
+            .find(|b| app.cx.debug_bounds(b).is_some())
+            .expect("Done, or the difference to record");
+        if by == "key" && done == "options-save" {
+            app.cx.simulate_keystrokes("ctrl-enter");
+        } else {
+            app.click(done);
+        }
+        app.settle();
+        assert!(app.cx.debug_bounds("account-sheet").is_none(), "{by}");
+        let before = app.events("account_favorite").len();
+        app.cx.simulate_keystrokes("f");
+        app.settle();
+        assert_eq!(app.events("account_favorite").len(), before + 1, "{by}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Choosing an item in Account options opens its sheet over the account page itself, from the
 /// button's menu and from the palette. The page keeps its place beneath; Esc closes the sheet.
 #[gpui::test]
@@ -595,5 +666,79 @@ fn an_account_options_sheet_opens_over_the_account_page(cx: &mut TestAppContext)
         app.settle();
         assert!(app.cx.debug_bounds("account-sheet").is_none());
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// purser#1673: the forecast range a person picks is there on the next visit and after a
+/// restart, one for the accounts that open with a forecast and one for the rest.
+#[gpui::test]
+fn the_forecast_range_is_remembered(cx: &mut TestAppContext) {
+    let dir = temp("forecast");
+    {
+        let mut app = open(cx, 1400.0, &dir);
+        assert_eq!(app.forecast(), Some(30), "checking's default");
+        app.click("chart-balance-forecast-365");
+        assert_eq!(app.forecast(), Some(365));
+        // A credit card opens with a forecast too: the same choice. A brokerage account does
+        // not: it keeps its own.
+        app.go("syn-card", "Northwind Rewards Card");
+        assert_eq!(app.forecast(), Some(365));
+        app.go("syn-brokerage", "Contoso Brokerage");
+        assert_eq!(app.forecast(), None);
+        app.click("chart-balance-forecast-90");
+        app.go("syn-ira", "Fabrikam Roth IRA");
+        assert_eq!(app.forecast(), Some(90));
+        // Off is a choice.
+        app.go("syn-savings", "Rainy Day Savings");
+        app.click("chart-balance-forecast-off");
+    }
+    let mut again = open(cx, 1400.0, &dir);
+    assert_eq!(again.forecast(), None, "Off, after a restart");
+    again.go("syn-ira", "Fabrikam Roth IRA");
+    assert_eq!(again.forecast(), Some(90));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// View forecast asks for 30 days for that visit; it changes no choice, nor does History.
+#[gpui::test]
+fn a_visit_for_the_forecast_and_the_history_save_nothing(cx: &mut TestAppContext) {
+    let dir = temp("forecast-visit");
+    let mut app = open(cx, 1400.0, &dir);
+    let history = app
+        .bounds("chart-balance-history-1y")
+        .map(|_| "chart-balance-history-1y")
+        .unwrap_or("chart-balance-history-1m");
+    app.click(history);
+    assert!(
+        !dir.join("account-page.toml").exists(),
+        "History is not saved"
+    );
+    app.click("chart-balance-forecast-off");
+    app.cx.update(|w, cx| {
+        account::open_with_forecast("syn-savings".into(), "Rainy Day Savings".into(), w, cx)
+    });
+    app.settle();
+    assert_eq!(app.forecast(), Some(30), "this visit");
+    app.go("syn-card", "Northwind Rewards Card");
+    assert_eq!(app.forecast(), None, "the choice stands");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A closed account has no forecast, whatever was chosen elsewhere, and offers none. A hidden
+/// one is not in the sidebar: it takes its choice once its own read says what it is.
+#[gpui::test]
+fn a_closed_account_has_no_forecast_and_a_hidden_one_has_its_kinds(cx: &mut TestAppContext) {
+    let dir = temp("forecast-closed");
+    let mut app = open(cx, 1400.0, &dir);
+    app.click("chart-balance-forecast-90");
+    app.go("syn-brokerage", "Contoso Brokerage");
+    app.click("chart-balance-forecast-365");
+    app.go("syn-closed", "Closed Savings");
+    assert_eq!(app.forecast(), None);
+    assert!(app.bounds("account-chart").is_some());
+    assert!(app.bounds("chart-balance-forecast-30").is_none());
+    app.go("syn-wallet", "Old Wallet");
+    assert_eq!(app.forecast(), Some(90));
+    assert!(app.bounds("chart-balance-forecast-30").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }

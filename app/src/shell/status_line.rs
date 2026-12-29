@@ -34,7 +34,7 @@ pub fn server_words(session: &Session) -> String {
         Connection::Ready => "not signed in".into(),
         Connection::Busy(step) => step.to_string(),
         Connection::SignedIn => "signed in".into(),
-        Connection::Failed(e) => format!("not connected: {e}"),
+        Connection::Failed(e) => format!("not connected: {}", e.trim_end_matches('.')),
         Connection::IdentityChanged => "identity changed, re-pair this server".into(),
         Connection::Synthetic => return "Server: none, synthetic data".into(),
     };

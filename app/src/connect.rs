@@ -155,6 +155,11 @@ pub fn identity_words(server: &str) -> String {
     )
 }
 
+/// Any other reason a link or an address was not accepted.
+pub fn could_not_connect(server: &str, why: &crate::net::NetError) -> String {
+    crate::kit::values::full_stop(&format!("Could not connect to {server}: {why}"))
+}
+
 /// The refusal when a link's fingerprint does not match the server on first contact.
 pub fn wrong_fingerprint(server: &str, presented: Option<[u8; 32]>) -> String {
     let seen = presented

@@ -8,6 +8,8 @@
 //! occurrence (Upcoming), a row with no category (Needs review). Writes change the rows held
 //! here; everything is synthetic.
 
+mod reconcile;
+
 use super::wire::{Tx, TxPage};
 use crate::data;
 use crate::model::synthetic_api_accounts;
@@ -68,6 +70,22 @@ pub struct Synthetic {
     pub refuse_bank_text: Option<String>,
     /// Adding a bank text is answered this much later.
     pub slow_bank_text: Option<std::time::Duration>,
+    /// The first account's online balance, and whether the bank counts its pendings in it.
+    pub online_balance: String,
+    pub includes_pending: bool,
+    /// A server of the release before the not-cleared list (server #1612).
+    pub before_reconcile_list: bool,
+    /// A server of the release before clearing marks without a bank feed (server #1665): those
+    /// accounts have no figures, no marks and nothing to reconcile by ticking.
+    pub marks_need_a_feed: bool,
+    /// The account's last reconcile, by account id (`last_reconciled_on`).
+    pub last_reconciled: HashMap<String, String>,
+    /// The bodies of the reconcile requests, in order.
+    pub reconciles: Vec<Value>,
+    /// How long a reconcile's answer takes (tests).
+    pub slow_reconcile: Option<std::time::Duration>,
+    /// What finished reconciles posted, in units.
+    reconciled: i128,
     /// The requests answered, "METHOD path", the most recent [`LOGGED`] (the in-process tests
     /// count reads).
     pub requests: std::collections::VecDeque<String>,
@@ -87,6 +105,14 @@ impl Synthetic {
             bank_texts: Vec::new(),
             refuse_bank_text: None,
             slow_bank_text: None,
+            online_balance: "4250.55".into(),
+            includes_pending: true,
+            before_reconcile_list: false,
+            marks_need_a_feed: false,
+            last_reconciled: HashMap::new(),
+            reconciles: Vec::new(),
+            slow_reconcile: None,
+            reconciled: 0,
             requests: Default::default(),
         }
     }
@@ -108,9 +134,49 @@ impl Synthetic {
         let first = k == 0;
         let n = if first { self.first_rows } else { 200 };
         let path = self.account(account_id).map(|a| a.path).unwrap_or_default();
+        let by_hand = self.by_hand(account_id);
         self.ledgers
             .entry(account_id.to_string())
-            .or_insert_with(|| Ledger::new(n, k, &path))
+            .or_insert_with(|| {
+                let mut ledger = Ledger::new(n, k, &path);
+                if !first {
+                    ledger.without_a_feed(by_hand);
+                }
+                ledger
+            })
+    }
+
+    /// The account has no bank feed and its transactions are cleared by hand.
+    fn by_hand(&self, id: &str) -> bool {
+        !self.marks_need_a_feed
+            && !has_feed(id)
+            && self
+                .account(id)
+                .is_some_and(|a| a.closed_at.is_none() && super::wire::clears(&a.account_type))
+    }
+
+    /// Put `n` not-cleared manual transactions on `account_id`, newest first, one a day.
+    #[cfg(test)]
+    pub(crate) fn enter_by_hand(&mut self, account_id: &str, n: usize) {
+        let path = self.account(account_id).map(|a| a.path).unwrap_or_default();
+        let last = crate::bills::dates::parse(TODAY).unwrap_or(0);
+        let rows = (0..n).map(|i| {
+            let date = crate::bills::dates::iso(last - i as i64);
+            Tx {
+                id: format!("5e5e0000-0000-4000-9000-{i:012x}"),
+                payee: Some(format!("Corner Market {i}")),
+                memo: (i % 3 == 0).then(|| "Weekly shop".into()),
+                amount: Some("-10.00".into()),
+                status: "pending".into(),
+                origin: "human".into(),
+                clearing_status: Some("not_cleared".into()),
+                clearing_date: Some(date.clone()),
+                date,
+                account_path: Some(path.clone()),
+                ..Tx::default()
+            }
+        });
+        self.ledger(account_id).rows = rows.collect();
     }
 
     /// A read across every account (the search, issue #37): every ledger's matching rows,
@@ -166,11 +232,14 @@ impl Synthetic {
                     .map(|a| {
                         json!({"id": a.id, "name": a.name, "path": a.path, "type": a.account_type,
                             "closed_at": a.closed_at, "hidden_at": a.hidden_at,
-                            "connection_id": (a.id == "syn-checking").then_some("syn-conn")})
+                            "connection_id": has_feed(&a.id).then_some("syn-conn"),
+                            "feed_provider": has_feed(&a.id).then_some("simplefin")})
                     })
                     .collect(),
             )),
             ("GET", ["accounts", id]) => self.detail(id),
+            ("GET", ["accounts", id, "not-cleared"]) => self.not_cleared(id, get("as_of")),
+            ("POST", ["accounts", id, "reconcile"]) => self.reconcile(id, &body),
             // The star on the account page (server #1580).
             ("PATCH", ["accounts", id]) if body["favorite"].is_boolean() => {
                 if body["favorite"] == true {
@@ -370,19 +439,23 @@ impl Synthetic {
                 })
                 .ok_or((404, "Transaction not found".into())),
             ("PUT", ["transactions", id, "cleared"]) => {
+                let account = body["account"].as_str().unwrap_or_default();
+                let marks = has_feed(account) || self.by_hand(account);
                 let t = self
                     .find_mut(id)
                     .ok_or((404, "Transaction not found".into()))?;
                 let cleared = body["cleared"]
                     .as_bool()
                     .ok_or((422, "Expected a clearing mark".into()))?;
-                if body["account"] != "syn-checking"
+                if !marks
                     || super::rows::clearing_action(t)
                         != Some(super::rows::Action::SetCleared(cleared))
                 {
                     return Err((422, "This side cannot be marked".into()));
                 }
                 t.clearing_marked = cleared;
+                // The mark changes clearing only: a manual transaction still waits for its bank
+                // transaction and keeps its `unmatched` answer.
                 t.clearing_status = Some(if cleared { "cleared" } else { "not_cleared" }.into());
                 Ok(json!({"cleared": cleared}))
             }
@@ -438,6 +511,7 @@ impl Synthetic {
                     .and_then(|a| self.account(a))
                     .ok_or((422, "account: not found".into()))?;
                 self.next += 1;
+                let (fed, marks) = (has_feed(&account.id), self.by_hand(&account.id));
                 let id = format!("{:08x}-add0-4000-8000-{:012x}", 0, self.next);
                 let s = |k: &str| body.get(k).and_then(Value::as_str).map(String::from);
                 if body.get("description").is_some() {
@@ -462,10 +536,11 @@ impl Synthetic {
                     status: s("status").unwrap_or_else(|| "pending".into()),
                     origin: "human".into(),
                     category_source: Some("hand_entry".into()),
-                    clearing_status: Some("not_cleared".into()),
-                    clearing_date: s("date"),
-                    waiting_for_bank: Some(true),
-                    unmatched: Some("hand_entry".into()),
+                    clearing_status: (fed || marks).then(|| "not_cleared".into()),
+                    clearing_date: s("date").or_else(|| Some(TODAY.into())),
+                    // Nothing sends a bank row without a feed.
+                    waiting_for_bank: Some(fed),
+                    unmatched: fed.then(|| "hand_entry".into()),
                     ..Tx::default()
                 };
                 self.ledger(&account.id).rows.insert(0, t.clone());
@@ -478,7 +553,7 @@ impl Synthetic {
                     let fed = |p: &Option<String>| {
                         p.as_deref()
                             .and_then(|p| self.account(p))
-                            .is_some_and(|a| a.id == "syn-checking")
+                            .is_some_and(|a| has_feed(&a.id))
                     };
                     t.status == "expected" && (fed(&t.account_path) || fed(&t.transfer_account_path))
                 }) =>
@@ -597,7 +672,7 @@ impl Synthetic {
 
     fn detail(&mut self, id: &str) -> Result<Value, (u16, String)> {
         let a = self.account(id).ok_or((404, "Account not found".into()))?;
-        let checking = a.id == "syn-checking";
+        let checking = has_feed(&a.id);
         let mut v = json!({
             "id": a.id, "name": a.name, "path": a.path, "type": a.account_type,
             "currency": a.currency, "balance": a.balance, "closed_at": a.closed_at,
@@ -607,18 +682,27 @@ impl Synthetic {
             "feed_provider": checking.then_some("simplefin"),
             "min_balance": checking.then_some("500.00"),
             "today_balance": a.balance,
+            "last_reconciled_on": self.last_reconciled.get(id),
         });
+        let by_hand = self.by_hand(id);
+        let mut waiting = || {
+            let l = self.ledger(id);
+            let waiting: Vec<&Tx> = l.rows.iter().filter(|t| in_not_cleared(t)).collect();
+            let total =
+                crate::model::sum_decimal(waiting.iter().filter_map(|t| t.amount.as_deref()))
+                    .unwrap_or_else(|| "0".into());
+            (waiting.len() as i64, total)
+        };
+        if !checking {
+            // Only a card with a credit limit has one without a bank feed.
+            v["today_balance"] = Value::Null;
+            v["bank_snapshot"] = json!({"status": "not_connected", "comparison": null,
+                "comparison_unavailable": "not_connected", "register_balance": null});
+        }
         if checking {
-            let (count, total) = {
-                let l = self.ledger(id);
-                let waiting: Vec<&Tx> = l.rows.iter().filter(|t| in_not_cleared(t)).collect();
-                let total =
-                    crate::model::sum_decimal(waiting.iter().filter_map(|t| t.amount.as_deref()))
-                        .unwrap_or_else(|| "0".into());
-                (waiting.len() as i64, total)
-            };
+            let (count, total) = waiting();
             v["bank_snapshot"] = json!({
-                "balance": "4250.55", "balance_date": "2026-12-12", "freshness": "fresh",
+                "status": "ok", "balance": "4250.55", "balance_date": "2026-12-12", "freshness": "fresh",
                 "available_balance": "4200.55",
                 "comparison": {"purser_balance": "4210.5500", "cleared_balance": "4250.55",
                     "pending_at_bank_count": 0, "pending_at_bank_total": "0",
@@ -626,8 +710,21 @@ impl Synthetic {
                     "not_cleared_count": count, "not_cleared_total": total,
                     "difference": "-40.00", "unexplained_difference": "0"}
             });
+        } else if by_hand {
+            let (count, total) = waiting();
+            v["bank_snapshot"]["register_balance"] = json!({"ledger_cutoff": "today",
+                "purser_balance": a.balance, "cleared_balance": "0",
+                "pending_at_bank_count": 0, "pending_at_bank_total": "0",
+                "uncleared_count": count, "uncleared_total": total,
+                "not_cleared_count": count, "not_cleared_total": total});
         }
         Ok(v)
+    }
+
+    /// Row `id` loses its clearing mark (its date moved ahead, say).
+    #[cfg(test)]
+    pub(crate) fn without_mark(&mut self, id: &str) {
+        self.find_mut(id).expect("the row").clearing_status = None;
     }
 
     fn find(&self, id: &str) -> Option<&Tx> {
@@ -670,11 +767,33 @@ fn power_schedule() -> super::wire::ScheduleBrief {
 }
 
 fn in_not_cleared(t: &Tx) -> bool {
-    t.unmatched.is_some()
-        || (t.status == "posted" && t.clearing_status.as_deref() == Some("not_cleared"))
+    let cleared = t.clearing_status.as_deref();
+    cleared != Some("cleared")
+        && (t.unmatched.is_some()
+            || (cleared == Some("not_cleared") && (t.status == "posted" || t.origin == "human")))
+}
+
+/// Only the first account has a bank feed.
+fn has_feed(id: &str) -> bool {
+    id == "syn-checking"
 }
 
 impl Ledger {
+    /// The rows of an account without a bank feed: what a file posted has no mark, what was
+    /// entered by hand is not cleared (`marks`: the account keeps marks).
+    fn without_a_feed(&mut self, marks: bool) {
+        for t in &mut self.rows {
+            let by_hand = t.status == "pending";
+            if by_hand {
+                t.origin = "human".into();
+            }
+            if !(by_hand && marks) {
+                t.clearing_status = None;
+                t.clearing_date = None;
+            }
+        }
+    }
+
     /// Account `k`'s rows (`k` its place in the synthetic accounts; the first is 0).
     fn new(n: usize, k: usize, path: &str) -> Self {
         let first = k == 0;

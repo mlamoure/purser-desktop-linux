@@ -1128,12 +1128,12 @@ impl BillsPage {
         }
     }
 
-    /// Make the synthetic stand-in a server of the release before the list of bank texts (tests).
-    pub fn synthetic_older_server(&self, on: bool) {
+    /// Make the synthetic stand-in a server of the release before "Spending so far" (tests).
+    pub fn synthetic_without_spending_so_far(&self) {
         if let Some(Backend::Synthetic(s)) = &self.backend
             && let Ok(mut s) = s.lock()
         {
-            s.one_text = on;
+            s.no_cycle_to_date = true;
         }
     }
 

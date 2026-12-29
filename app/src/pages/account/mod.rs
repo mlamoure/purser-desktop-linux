@@ -52,6 +52,7 @@ use crate::pages::editor::{SplitEditor, SplitEditorEvent};
 use crate::pages::selection_total::{Press, SelectionTotal};
 use crate::payees::{Payee, Source};
 use crate::register::forms::{self, AddDraft, EditDraft, Request as Write, SplitDraft};
+use crate::register::layout;
 use crate::register::locate::{self, Seek, Step};
 use crate::register::order::{Order, SortBy};
 use crate::register::rows::{self, Action, Decision, Names, RowView};
@@ -73,7 +74,7 @@ use gpui_component::input::{InputEvent, InputState};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -143,9 +144,11 @@ pub(crate) fn send<T: 'static>(
 ) {
     match backend {
         Backend::Synthetic(ref s) => {
-            let wait = (method == "PATCH" && path.starts_with("/schedules/"))
-                .then(|| s.lock().ok()?.slow_bank_text)
-                .flatten();
+            let wait = s.lock().ok().and_then(|s| match method {
+                "PATCH" if path.starts_with("/schedules/") => s.slow_bank_text,
+                "POST" if path.ends_with("/reconcile") => s.slow_reconcile,
+                _ => None,
+            });
             let r = futures::executor::block_on(backend.send(method, path, body));
             cx.spawn(async move |weak, cx| {
                 if let Some(wait) = wait {
@@ -265,10 +268,10 @@ pub(crate) enum Sheet {
         editor: Entity<SplitEditor>,
     },
     MarkPaid {
-        /// The menu's command that opened it: Mark paid, or Find transfer.
+        /// The menu's command that opened it: Mark paid, Find payment or Find transfer.
         by: Action,
         pay: Pay,
-        /// The bank rows that may pay it (none to list for [`Pay::AsEntered`]); None while they
+        /// The bank rows that may pay it (none to list where it picks none); None while they
         /// load.
         candidates: Option<Vec<Tx>>,
         picked: usize,
@@ -293,10 +296,43 @@ pub(crate) enum Sheet {
 pub(crate) enum Pay {
     /// No bank row will come: it posts as entered.
     AsEntered,
+    /// On a loan or property with a feed no bank row has to come: the server enters it as
+    /// pending, so that one can still match it (purser#1660).
+    AsPending,
     /// A bank row of this account, near its date.
     BankRow,
     /// A bank row of either account of the transfer, from the server's own search.
     TransferRow,
+}
+
+impl Pay {
+    /// What Mark paid does on a row (the web's `openPaid`). A row posts as entered only when none
+    /// of its accounts has a bank feed: a transfer whose other account has one waits for that
+    /// account's bank row, and the server refuses to post it (purser#1609).
+    fn of(stays_pending: bool, fed: bool, other_side_fed: bool) -> Self {
+        match (stays_pending, fed, other_side_fed) {
+            (true, ..) => Pay::AsPending,
+            (_, true, _) => Pay::BankRow,
+            (_, false, true) => Pay::TransferRow,
+            (_, false, false) => Pay::AsEntered,
+        }
+    }
+
+    /// The request that records it without picking a bank row.
+    fn write(self, id: &str) -> Option<Write> {
+        match self {
+            Pay::AsEntered => Some(Write::post(format!("/transactions/{id}/post"), None)),
+            Pay::AsPending => Some(Write::post(
+                format!("/expected/{id}/settle"),
+                Some(serde_json::json!({})),
+            )),
+            Pay::BankRow | Pay::TransferRow => None,
+        }
+    }
+
+    pub(crate) fn picks(self) -> bool {
+        matches!(self, Pay::BankRow | Pay::TransferRow)
+    }
 }
 
 impl Sheet {
@@ -315,6 +351,10 @@ impl Sheet {
                 by: Action::FindTransfer,
                 ..
             } => "Find transfer",
+            Sheet::MarkPaid {
+                by: Action::FindPayment,
+                ..
+            } => "Find payment",
             Sheet::MarkPaid { .. } => "Mark paid",
             Sheet::LinkTransfer(_) => "Link transfer",
             Sheet::Partners { .. } => "Transfer partners",
@@ -435,6 +475,10 @@ pub struct AccountPage {
     /// The person's choice (shown or hidden), remembered between runs (`register::layout`);
     /// until they make one, the window decides.
     pub(crate) chart_choice: Option<bool>,
+    /// The forecast this visit was opened with (View forecast): not a choice to remember.
+    forecast_asked: Option<u32>,
+    /// What the chart opened with before the account's type was known, until its read says it.
+    chart_unsettled: Option<BalanceQuery>,
     /// The window is too short for the chart and the register's eight rows.
     pub(crate) chart_short: bool,
     /// The last frame drew a match's bank text or the last write's notice above the register.
@@ -452,6 +496,8 @@ pub struct AccountPage {
     pub(crate) today: String,
     pub(crate) detail: Option<AccountDetail>,
     pub(crate) detail_error: Option<String>,
+    /// The next try of the account's own read, when it could not reach the server.
+    detail_retry: Option<gpui::Task<()>>,
     pub(crate) categories: Vec<Named>,
     pub(crate) accounts: Vec<Named>,
     pub(crate) names: Names,
@@ -547,6 +593,28 @@ pub struct AccountPage {
 
 /// The forecast's length when an account opens for it, as the web's `?forecast=30`.
 const FORECAST_DAYS: u32 = 30;
+
+/// Where an account's chart opens: its type's default, with the forecast `asked` for this visit,
+/// else the one the person last chose on this computer for accounts of its kind (L135). A closed
+/// account has no forecast.
+fn opening_query(
+    account_type: &str,
+    closed: bool,
+    asked: Option<u32>,
+    dir: Option<&Path>,
+) -> BalanceQuery {
+    let mut query = BalanceQuery::default_for(account_type, closed);
+    if closed {
+        return query;
+    }
+    let cash_flow = BalanceQuery::cash_flow(account_type);
+    if asked.is_some() {
+        query.forecast = asked;
+    } else if let Some(saved) = dir.and_then(|d| layout::load_forecast_choice(d, cash_flow)) {
+        query.forecast = saved;
+    }
+    query
+}
 
 /// An account to open with its forecast on and its chart shown (B4): set by
 /// [`open_with_forecast`], taken by the page that opens.
@@ -814,7 +882,7 @@ impl AccountPage {
         let mut chart_choice = config
             .config_dir
             .as_deref()
-            .and_then(crate::register::layout::load_chart_choice);
+            .and_then(layout::load_chart_choice);
         // Opened for its forecast (Bills & income's View forecast, B4): the chart shows, this
         // visit, whatever the remembered choice.
         let for_forecast = match &route {
@@ -843,17 +911,24 @@ impl AccountPage {
         if host.is_some() {
             cx.remove_global::<HostRequest>();
         }
+        let forecast_asked = for_forecast.then_some(FORECAST_DAYS);
+        let mut chart_unsettled = None;
         let chart = (host.is_none() && !account_id.is_empty()).then(|| {
             let account_type = state
                 .read(cx)
                 .session
                 .account(&account_id)
-                .map(|a| a.account_type.clone())
-                .unwrap_or_default();
-            let mut query = BalanceQuery::default_for(&account_type, false);
-            if for_forecast {
-                query.forecast = Some(FORECAST_DAYS);
-            }
+                .map(|a| a.account_type.clone());
+            let query = match &account_type {
+                Some(t) => opening_query(t, false, forecast_asked, config.config_dir.as_deref()),
+                // Hidden or closed: the account's own read says its type and whether it is
+                // closed ([`AccountPage::settle_chart`]).
+                None => {
+                    let query = opening_query("", false, forecast_asked, None);
+                    chart_unsettled = Some(query.clone());
+                    query
+                }
+            };
             let request = Request::Balance {
                 account_id: account_id.clone(),
                 query,
@@ -877,6 +952,7 @@ impl AccountPage {
                     this.chart_loaded = true;
                     cx.notify();
                 }
+                ChartEvent::Forecast(days) => this.keep_forecast(*days, cx),
                 ChartEvent::Opened(_) => {}
             }));
             chart
@@ -939,6 +1015,8 @@ impl AccountPage {
             chart_box: gpui::ScrollHandle::new(),
             register_box: gpui::ScrollHandle::new(),
             chart_choice,
+            forecast_asked,
+            chart_unsettled,
             chart_short: false,
             passing_drawn: false,
             chart_drawn: false,
@@ -950,6 +1028,7 @@ impl AccountPage {
             today: String::new(),
             detail: None,
             detail_error: None,
+            detail_retry: None,
             categories: Vec::new(),
             accounts: Vec::new(),
             names: Names::default(),
@@ -1110,7 +1189,9 @@ impl AccountPage {
         let Some(id) = self.account_id().map(String::from) else {
             return;
         };
-        self.get(format!("/accounts/{id}"), cx, |this, r, cx| {
+        let began = live::opened(cx);
+        self.detail_retry = None;
+        self.get(format!("/accounts/{id}"), cx, move |this, r, cx| {
             match r.and_then(|v| {
                 serde_json::from_value::<AccountDetail>(v).map_err(|e| Failure {
                     words: e.to_string(),
@@ -1118,9 +1199,10 @@ impl AccountPage {
                 })
             }) {
                 Ok(d) => {
-                    let fed = d.connection_id.is_some();
+                    let fed = d.has_feed();
                     this.detail = Some(d);
                     this.detail_error = None;
+                    this.settle_chart(cx);
                     this.find_connection(cx);
                     if fed {
                         this.read_merges(cx);
@@ -1128,6 +1210,9 @@ impl AccountPage {
                 }
                 Err(f) => {
                     this.detail_error = Some(sentence(&f));
+                    if matches!(f.net.as_deref(), Some(crate::net::NetError::Unreachable(_))) {
+                        this.detail_retry = Some(live::once_back(cx, began, Self::read_account));
+                    }
                     this.failed(&f, cx);
                 }
             }
@@ -1274,6 +1359,33 @@ impl AccountPage {
                 }
             },
         );
+    }
+
+    /// The account has a bank feed; taken to have one until it is read.
+    pub(crate) fn has_feed(&self) -> bool {
+        self.detail.as_ref().is_none_or(AccountDetail::has_feed)
+    }
+
+    /// Its entries wait for the bank's rows; taken to until the account is read.
+    fn sends_own_rows(&self) -> bool {
+        self.detail
+            .as_ref()
+            .is_none_or(AccountDetail::sends_own_rows)
+    }
+
+    /// An entry on the row's own account (a split's, seen from one of its lines too) is never
+    /// posted by hand.
+    fn stays_pending(&self, t: &Tx) -> bool {
+        match t.split_account_path.as_deref() {
+            Some(p) if p != self.account_path() => self
+                .accounts
+                .iter()
+                .any(|a| a.path == p && a.stays_pending()),
+            _ => self
+                .detail
+                .as_ref()
+                .is_some_and(AccountDetail::stays_pending),
+        }
     }
 
     /// The account's connection, from the shared list (Sync now).
@@ -1815,8 +1927,6 @@ impl AccountPage {
 
     // ---- the chart's fold (#50, L55) --------------------------------------------------------------
 
-    /// Whether the chart shows: the person's choice; until they make one, a window too short for
-    /// it and eight register rows folds it.
     /// The balance chart's forecast length, in days (`None`: the forecast is off).
     pub fn chart_forecast(&self, cx: &gpui::App) -> Option<u32> {
         match self.chart.as_ref()?.read(cx).request() {
@@ -1825,6 +1935,54 @@ impl AccountPage {
         }
     }
 
+    /// The account's own read is here: a chart that opened without the account's type takes its
+    /// range, unless the person already chose another; a closed account has no forecast.
+    fn settle_chart(&mut self, cx: &mut Context<Self>) {
+        let (Some(chart), Some(d)) = (self.chart.clone(), &self.detail) else {
+            return;
+        };
+        let Request::Balance { account_id, query } = chart.read(cx).request().clone() else {
+            return;
+        };
+        let closed = d.closed_at.is_some();
+        let mut next = query.clone();
+        if self.chart_unsettled.take().is_some_and(|q| q == query) {
+            let dir = self.state.read(cx).config.config_dir.clone();
+            next = opening_query(&d.account_type, closed, self.forecast_asked, dir.as_deref());
+        }
+        if closed {
+            next.forecast = None;
+        }
+        chart.update(cx, |c, cx| {
+            c.set_no_forecast(closed, cx);
+            if next != query {
+                let request = Request::Balance {
+                    account_id,
+                    query: next,
+                };
+                c.load(request, cx);
+            }
+        });
+    }
+
+    /// The person chose a forecast length: the next account of this kind opens with it (L135).
+    fn keep_forecast(&mut self, days: Option<u32>, cx: &mut Context<Self>) {
+        self.chart_unsettled = None;
+        let state = self.state.read(cx);
+        let account_type = match (&self.detail, self.account_id()) {
+            (Some(d), _) => Some(d.account_type.clone()),
+            (None, Some(id)) => state.session.account(id).map(|a| a.account_type.clone()),
+            _ => None,
+        };
+        if let (Some(dir), Some(t)) = (&state.config.config_dir, account_type)
+            && let Err(e) = layout::save_forecast_choice(dir, BalanceQuery::cash_flow(&t), days)
+        {
+            log::warn!("could not remember the forecast range: {e}");
+        }
+    }
+
+    /// Whether the chart shows: the person's choice; until they make one, a window too short for
+    /// it and eight register rows folds it.
     pub fn chart_shown(&self) -> bool {
         self.chart.is_some()
             && !self.payoff_instead
@@ -1856,7 +2014,7 @@ impl AccountPage {
                 .scroll_to_item(self.top_part(TopPart::Chart));
         }
         if let Some(dir) = &self.state.read(cx).config.config_dir
-            && let Err(e) = crate::register::layout::save_chart_choice(dir, show)
+            && let Err(e) = layout::save_chart_choice(dir, show)
         {
             log::warn!("could not remember whether the chart shows: {e}");
         }
@@ -1896,14 +2054,12 @@ impl AccountPage {
         if register <= 0.0 {
             return;
         }
-        let full = self
-            .chart_height
-            .unwrap_or_else(crate::register::layout::chart_estimate);
+        let full = self.chart_height.unwrap_or_else(layout::chart_estimate);
         // The gap between the chart and its neighbours (`gap_2`, in rems).
         let gap = window.rem_size().as_f32() * 0.5;
         let now = if self.chart_drawn { drawn + gap } else { 0.0 };
         let rows = (register - REGISTER_CHROME + now - (full + gap)) / ROW_HEIGHT;
-        let short = crate::register::layout::too_short(rows, self.chart_short);
+        let short = layout::too_short(rows, self.chart_short);
         if short != self.chart_short {
             self.chart_short = short;
             // The next frame measures the layout this one draws.
@@ -2239,7 +2395,8 @@ impl AccountPage {
                 brokerage_feed: detail.is_some_and(|d| {
                     d.account_type == "brokerage" && d.holdings_source.as_deref() == Some("feed")
                 }),
-                no_feed: detail.is_some_and(|d| d.connection_id.is_none()),
+                no_feed: !self.sends_own_rows(),
+                stays_pending: self.stays_pending(t),
             },
         );
         if !self.filters.order.by_date() {
@@ -2565,11 +2722,11 @@ impl AccountPage {
                 let note = cx.new(|cx| InputState::new(window, cx));
                 self.open_sheet(t, Sheet::Void { note }, window, cx);
             }
-            Action::MarkPaid | Action::FindTransfer => {
-                let pay = if a == Action::FindTransfer {
-                    Pay::TransferRow
-                } else {
-                    self.pay(t)
+            Action::MarkPaid | Action::FindPayment | Action::FindTransfer => {
+                let pay = match a {
+                    Action::FindTransfer => Pay::TransferRow,
+                    Action::FindPayment => Pay::BankRow,
+                    _ => self.pay(t),
                 };
                 let transfer = pay == Pay::TransferRow;
                 self.open_sheet(
@@ -2577,14 +2734,19 @@ impl AccountPage {
                     Sheet::MarkPaid {
                         by: a,
                         pay,
-                        candidates: (pay == Pay::AsEntered).then(Vec::new),
+                        candidates: (!pay.picks()).then(Vec::new),
                         picked: 0,
                     },
                     window,
                     cx,
                 );
-                if pay != Pay::AsEntered {
-                    let path = paid_candidates_path(t, &self.account_path(), transfer);
+                if pay.picks() {
+                    let path = match t.split_account_path.as_deref() {
+                        Some(own) if a == Action::FindPayment => {
+                            paid_candidates_path(t, own, transfer)
+                        }
+                        _ => paid_candidates_path(t, &self.account_path(), transfer),
+                    };
                     let id = t.id.clone();
                     self.get(path, cx, move |this, r, cx| {
                         if !matches!(&this.sheet,Some((sid, Sheet::MarkPaid{pay:shown,..})) if sid==&id && *shown==pay){return;}
@@ -2650,24 +2812,16 @@ impl AccountPage {
         }
     }
 
-    /// What Mark paid does on this row (the web's `openPaid`). A row posts as entered only when
-    /// none of its accounts has a bank feed: a transfer whose other account has one waits for
-    /// that account's bank row, and the server refuses to post it (purser#1609).
     fn pay(&self, t: &Tx) -> Pay {
-        let no_feed = self
-            .detail
+        let other_side_fed = t
+            .transfer_account_path
             .as_ref()
-            .is_some_and(|d| d.connection_id.is_none());
-        let other_side_fed = t.transfer_account_path.as_ref().is_some_and(|p| {
-            self.accounts
-                .iter()
-                .any(|a| a.path == *p && a.connection_id.is_some())
-        });
-        match (no_feed, other_side_fed) {
-            (false, _) => Pay::BankRow,
-            (true, true) => Pay::TransferRow,
-            (true, false) => Pay::AsEntered,
-        }
+            .is_some_and(|p| self.accounts.iter().any(|a| a.path == *p && a.has_feed()));
+        Pay::of(
+            self.stays_pending(t) && !t.is_transfer,
+            self.has_feed(),
+            other_side_fed,
+        )
     }
 
     pub(crate) fn decide(
@@ -3220,8 +3374,8 @@ impl AccountPage {
                 picked,
                 ..
             } => {
-                if *pay == Pay::AsEntered {
-                    Write::post(format!("/transactions/{id}/post"), None)
+                if let Some(w) = pay.write(&id) {
+                    w
                 } else {
                     let Some(row) = candidates.as_ref().and_then(|c| c.get(*picked)) else {
                         return;
@@ -4035,6 +4189,16 @@ impl AccountPage {
         }
     }
 
+    /// Make the synthetic stand-in a server of the release before clearing marks on accounts
+    /// without a bank feed (server #1665).
+    pub fn synthetic_marks_need_a_feed(&self, on: bool) {
+        if let Some(Backend::Synthetic(s)) = &self.backend
+            && let Ok(mut s) = s.lock()
+        {
+            s.marks_need_a_feed = on;
+        }
+    }
+
     /// How the synthetic stand-in answers a bank text added to a schedule: refused with these
     /// words, and how much later (tests).
     pub fn synthetic_bank_text(
@@ -4395,6 +4559,25 @@ impl Page for AccountPage {
 mod paid_picker_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mark_paid_enters_a_bill_on_a_loan_with_a_feed_as_pending() {
+        assert_eq!(Pay::of(true, true, false), Pay::AsPending);
+        let w = Pay::AsPending
+            .write("t")
+            .expect("it picks no bank transaction");
+        assert_eq!(w.path, "/expected/t/settle");
+        // Every other account as before.
+        assert_eq!(Pay::of(false, true, false), Pay::BankRow);
+        assert_eq!(Pay::of(false, false, true), Pay::TransferRow);
+        assert_eq!(Pay::of(false, false, false), Pay::AsEntered);
+        let w = Pay::AsEntered
+            .write("t")
+            .expect("it picks no bank transaction");
+        assert_eq!(w.path, "/transactions/t/post");
+        assert!(Pay::BankRow.write("t").is_none());
+    }
+
     #[test]
     fn mark_paid_uses_the_same_window_and_rows_as_the_web() {
         let t = Tx {

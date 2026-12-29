@@ -739,8 +739,8 @@ impl AttentionPage {
                                     "Line {n} · {}",
                                     words::plural(
                                         l.backing.len() as i64,
-                                        "linked bank row",
-                                        "linked bank rows"
+                                        "linked bank transaction",
+                                        "linked bank transactions"
                                     )
                                 )),
                         )

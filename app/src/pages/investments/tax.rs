@@ -705,7 +705,13 @@ impl InvestmentsPage {
                         } else {
                             "Could not load the sales."
                         };
-                        p.tax.error = Some((what.into(), e.to_string()));
+                        let (sentence, raw) = match e {
+                            crate::net::NetError::Unreachable(_) => {
+                                crate::kit::notice::error_sentence(&e)
+                            }
+                            _ => (what.to_string(), e.to_string()),
+                        };
+                        p.tax.error = Some((sentence, raw));
                     }
                 }
                 cx.notify();
@@ -724,7 +730,7 @@ impl InvestmentsPage {
         }
         self.tax.open.insert(position.to_owned());
         cx.notify();
-        if self.tax.lots.contains_key(position) {
+        if self.tax.lots.get(position).is_some_and(Result::is_ok) {
             return;
         }
         let Some(api) = self.state.read(cx).api.clone() else {
@@ -1118,7 +1124,9 @@ impl InvestmentsPage {
     /// The Tax tab.
     pub(super) fn tax_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(d) = self.data.clone() else {
-            return note("Loading the tax figures…", cx).into_any_element();
+            return div()
+                .children(self.loading("Loading the tax figures…", cx))
+                .into_any_element();
         };
         let unit = self.currency(cx);
         let wide = self.body_rems(window) >= WIDE;
@@ -1360,7 +1368,14 @@ impl InvestmentsPage {
             card = card.child(Notice::error("tax-error", sentence).details(details));
         }
         if self.tax.unsold.is_null() {
-            return card.child(note("Loading what is not sold yet…", cx));
+            return card.child(note(
+                live::waiting_words(
+                    self.tax.unsold_sub.as_ref(),
+                    "Loading what is not sold yet…",
+                    cx,
+                ),
+                cx,
+            ));
         }
         let lines = self.unsold_lines();
         if lines.is_empty() {
@@ -1775,7 +1790,10 @@ impl InvestmentsPage {
         }
         let sales = self.sales_rows();
         if first.is_null() {
-            card = card.child(note("Loading the sales…", cx));
+            card = card.child(note(
+                live::waiting_words(self.tax.sales_sub.as_ref(), "Loading the sales…", cx),
+                cx,
+            ));
         } else if sales.is_empty() {
             card = card.child(
                 div()

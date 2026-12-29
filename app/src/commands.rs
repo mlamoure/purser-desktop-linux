@@ -627,7 +627,7 @@ pub const COMMANDS: &[Spec] = &[
         context: SHELL,
         palette: true,
         pointer: "The account page header's Account options, then Reconcile",
-        help: "Reconcile the account against a statement, on an account's page",
+        help: "Reconcile the account to its online balance or a statement, on an account's page",
     },
     // The standard desktop key for Rename (§17.4), on an account's page.
     Spec {

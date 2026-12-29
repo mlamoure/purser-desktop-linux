@@ -56,7 +56,8 @@ from Linux signs out every device, including this one.
 
 - Use **Transactions** to filter across accounts, select rows or review categories.
   **Search** opens matching rows in their register. Press **Ctrl+K** to switch pages.
-- Open an account to reconcile a statement, manage its feed or review a correction.
+- Open an account to reconcile it to its online balance or a statement, manage its feed or review a
+  correction.
   In **Needs attention**, choose **Inspect transactions** to compare rows and **Back** to return.
 - Open **Spending** or **Budgets** for period totals. Use **Investments** for holdings,
   performance, allocation, lots, sales estimates and tax reports.
@@ -67,10 +68,18 @@ from Linux signs out every device, including this one.
 
 ## Feedback
 
+For questions and help, join the [Purser Discord](https://discord.gg/4YnFWRaSvq).
+
 [Report a problem](https://github.com/mlamoure/purser-desktop-linux/issues) with your desktop
 environment, app and server versions, and steps to reproduce it. For logs, press `Ctrl+K` and
 choose **Copy logs**. Remove financial details, connection links and credentials before sharing.
 
+Bug reports and ideas help the most today. Code contributions will open once contribution terms
+are published. Until then, a pull request is read as a proposal: it isn't merged, but what it
+proposes may be built here, with credit to you in the release notes.
+
 Purser sends no telemetry or crash reports.
 
 [PolyForm Noncommercial 1.0.0](LICENSE)
+
+Required Notice: Copyright (c) 2026 Mike Lamoureux

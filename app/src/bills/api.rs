@@ -73,9 +73,6 @@ pub struct Schedule {
     /// The texts of `contains` and `equals`; empty for `automatic`.
     #[serde(default)]
     pub payee_match_texts: Vec<BankText>,
-    /// The one text a server of the release before the list sends instead.
-    #[serde(default, skip_serializing)]
-    pub payee_match_text: Option<String>,
     #[serde(default)]
     pub payment_amount: Option<String>,
     pub rrule: String,

@@ -244,6 +244,13 @@ impl PerfState {
             rows: ListFocus::new(cx),
         }
     }
+
+    /// The tab is read again after an outage: benchmarks that did not arrive are, too.
+    pub fn read_again(&mut self) {
+        if rows(&self.prices["benchmarks"]).is_empty() {
+            self.prices = Value::Null;
+        }
+    }
 }
 
 impl InvestmentsPage {
@@ -644,7 +651,7 @@ impl InvestmentsPage {
         let Some(d) = self.data.clone() else {
             return body
                 .child(period)
-                .child(note("Loading performance…", cx))
+                .children(self.loading("Loading performance…", cx))
                 .into_any_element();
         };
         body = body.child(
@@ -1167,7 +1174,7 @@ impl InvestmentsPage {
             ));
         }
         if let Some(p) = h["paid_out"].as_str() {
-            facts.push(format!("Paid out {}", v::money(Some(p), unit)));
+            facts.push(format!("Dividends paid {}", v::money(Some(p), unit)));
         }
         if let Some(b) = rows(&d["benchmarks"]).first() {
             facts.push(format!(

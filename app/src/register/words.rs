@@ -222,7 +222,12 @@ pub fn summary(a: &AccountDetail) -> Option<Summary> {
     let currency = a.currency();
     let card = a.account_type == "credit_card";
     let snapshot = a.bank_snapshot.clone().unwrap_or_default();
-    let figures = snapshot.figures().cloned();
+    // Without a bank feed the figures are the Not cleared tab's: there is no online balance to
+    // set beside them.
+    let figures = snapshot
+        .figures()
+        .filter(|_| snapshot.status != "not_connected")
+        .cloned();
     let signed = figures
         .as_ref()
         .map(|f| f.purser_balance.clone())
@@ -379,12 +384,14 @@ fn pill(c: &Figures, stale: bool, currency: &str, difference: &mut Option<String
     out
 }
 
-/// Not cleared's note under the filters.
-pub fn not_cleared_note(f: &Figures) -> &'static str {
-    if f.not_cleared_count > f.uncleared_count {
+/// Not cleared's note under the filters, by whether the account has a bank feed.
+pub fn not_cleared_note(f: &Figures, has_feed: bool) -> &'static str {
+    if !has_feed {
+        "In Purser and not marked cleared yet."
+    } else if f.not_cleared_count > f.uncleared_count {
         "In Purser today, still to clear. The online balance leaves out transactions pending at the bank."
     } else {
-        "In Purser today, not yet seen by the online sync. Each one clears by itself when the bank's row arrives."
+        "In Purser today, not yet seen by the online sync. Each one clears by itself when the bank's transaction arrives."
     }
 }
 
@@ -409,9 +416,12 @@ pub fn not_cleared_total(
 pub const TRADE_RULE: &str =
     "Marked as a securities trade. A rule for rows like this one is waiting in Needs attention.";
 
-/// The empty list's words.
-pub fn empty(filters: &Filters) -> &'static str {
+/// The empty list's words, by whether the account has a bank feed.
+pub fn empty(filters: &Filters, has_feed: bool) -> &'static str {
     match filters.view {
+        View::NotCleared if !filters.filtered() && !has_feed => {
+            "Everything on this account is cleared."
+        }
         View::NotCleared if !filters.filtered() => {
             "Nothing is waiting for the bank on this account."
         }
@@ -431,7 +441,7 @@ pub fn saved(waiting: bool, ahead: bool, transfer: bool, view: View) -> String {
         return "Saved.".into();
     }
     let mut s = if transfer {
-        "Saved. It stays out of the balance until it matches the bank's row.".to_string()
+        "Saved. It stays out of the balance until it matches the bank's transaction.".to_string()
     } else {
         "Saved. It counts from its date and remains not cleared until it matches.".to_string()
     };
@@ -841,6 +851,52 @@ mod tests {
         }
     }
 
+    /// #1665: figures without a bank feed are the Not cleared tab's; there is no band.
+    #[test]
+    fn an_account_without_a_feed_has_figures_and_no_band() {
+        let mut a = account("cash");
+        let mut own = figures("0", 1, "-5.00", "0");
+        own.difference = None;
+        a.bank_snapshot = Some(BankSnapshot {
+            status: "not_connected".into(),
+            comparison_unavailable: Some("not_connected".into()),
+            register_balance: Some(own),
+            ..BankSnapshot::default()
+        });
+        assert!(summary(&a).is_none());
+        let s = a.bank_snapshot.as_ref().unwrap();
+        assert_eq!(
+            not_cleared_total(s, "USD", false),
+            Some(("1 transaction".into(), "-$5.00".into()))
+        );
+        let f = s.figures().unwrap();
+        assert!(!a.has_feed());
+        assert_eq!(
+            not_cleared_note(f, false),
+            "In Purser and not marked cleared yet."
+        );
+        assert!(not_cleared_note(f, true).contains("the online sync"));
+        let tab = Filters {
+            view: View::NotCleared,
+            ..Filters::default()
+        };
+        assert_eq!(empty(&tab, false), "Everything on this account is cleared.");
+        for v in View::ALL {
+            assert!(!v.hint(false).contains("bank"));
+        }
+        // A card with a limit still says its credit, and nothing of a comparison with a bank.
+        a.account_type = "credit_card".into();
+        a.credit_limit = Some("1000.00".into());
+        a.today_balance = Some("-200.00".into());
+        let s = summary(&a).unwrap();
+        assert_eq!(s.purser, "-$200.00");
+        assert_eq!(
+            s.credit,
+            Some(("Credit remaining $800.00 of $1,000.00".into(), false))
+        );
+        assert_eq!((s.pill, s.online), (None, None));
+    }
+
     #[test]
     fn a_card_says_its_credit() {
         let mut a = account("credit_card");
@@ -905,24 +961,24 @@ mod tests {
             ..Filters::default()
         };
         assert_eq!(
-            empty(&f),
+            empty(&f, true),
             "Nothing is waiting for the bank on this account."
         );
         // A15: an empty account says it has no transactions yet; a filter says nothing matches.
         assert_eq!(
-            empty(&Filters::default()),
+            empty(&Filters::default(), true),
             "No transactions yet. Connect a bank feed or import a file to see them here."
         );
         let searched = Filters {
             q: "coffee".into(),
             ..Filters::default()
         };
-        assert_eq!(empty(&searched), "No transactions match.");
+        assert_eq!(empty(&searched, true), "No transactions match.");
         let posted = Filters {
             shown: Shown::Posted,
             ..Filters::default()
         };
-        assert_eq!(empty(&posted), "No transactions match.");
+        assert_eq!(empty(&posted, true), "No transactions match.");
         assert_eq!(
             saved(true, true, false, View::All),
             "Saved. It counts from its date and remains not cleared until it matches. Dated ahead, it is listed under Upcoming until its date."

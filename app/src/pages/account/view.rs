@@ -432,7 +432,7 @@ impl AccountPage {
             })
             .collect();
         let options: Vec<(View, &str)> = labels.iter().map(|(v, l)| (*v, l.as_str())).collect();
-        let hints: Vec<&'static str> = View::ALL.iter().map(|v| v.hint()).collect();
+        let hints: Vec<&'static str> = View::ALL.iter().map(|v| v.hint(self.has_feed())).collect();
         let bar = controls::hinted_tabs(
             "register-views",
             &options,
@@ -539,7 +539,7 @@ impl AccountPage {
                     } else {
                         "Needs review".into()
                     })
-                    .tooltip("A bank-sync row with no category, or a reconciliation adjustment nobody has explained or accepted.")
+                    .tooltip("A bank transaction with no category, or a reconciliation adjustment nobody has explained or accepted.")
                     .on_press(ui::pressed(cx, |this, _, cx| {
                         this.filters.review_only = !this.filters.review_only;
                         this.filters_changed(cx);
@@ -548,7 +548,7 @@ impl AccountPage {
             .child(tag(
                 "show-voided",
                 controls::toggle_chip("show-voided", "Show voided", self.filters.show_voided)
-                    .tooltip("Rows you voided: a duplicate or an information-only row the bank sent. They count zero.")
+                    .tooltip("Rows you voided: a duplicate or an information-only transaction the bank sent. They count zero.")
                     .on_press(ui::pressed(cx, |this, _, cx| {
                         this.filters.show_voided = !this.filters.show_voided;
                         this.filters_changed(cx);
@@ -557,8 +557,8 @@ impl AccountPage {
             .when(self.merge_waiting(), |d| {
                 d.child(tag(
                     "register-merge",
-                    controls::button("register-merge", "Merge…", controls::Kind::Standard)
-                        .tooltip("Match split entries waiting on this account to its bank rows: the rows become their record")
+                    controls::button("register-merge", "Match…", controls::Kind::Standard)
+                        .tooltip("Match split entries waiting on this account to its bank transactions, which become their record")
                         .on_press(ui::pressed(cx, |this, w, cx| {
                             this.account_options(Some(super::options::Task::Merge), w, cx)
                         })),
@@ -959,7 +959,7 @@ impl AccountPage {
             }
             let glyphs = row_draw::decisions_as_glyphs(
                 &v.decisions,
-                row_draw::category_width(compact),
+                self.category_room(compact),
                 window,
                 cx,
             );
@@ -1040,7 +1040,7 @@ impl AccountPage {
                     .ok();
                 }
             })
-            // The cleared mark, on an account the bank compares (the web's `showClearing`).
+            // The cleared mark (the web's `showClearing`).
             .when(clearing, |d| {
                 d.child(
                     div()
@@ -1182,7 +1182,9 @@ impl AccountPage {
             .into_any_element()
     }
 
-    /// The cleared column shows on an account with bank figures, as on the web.
+    /// The cleared column shows on an account whose transactions are cleared: the server sends
+    /// its figures, with a bank feed or without one. A server of the release before sends none
+    /// without a feed.
     pub(crate) fn shows_clearing(&self) -> bool {
         self.detail
             .as_ref()
@@ -1196,6 +1198,18 @@ impl AccountPage {
     pub(crate) fn compact(&self) -> bool {
         let w = self.scroll.0.borrow().base_handle.bounds().size.width;
         w > px(0.0) && w < self.full_width()
+    }
+
+    /// The width a row's category cell has: its column's, or in a compact row what is left of the
+    /// list once the date, the payee's least width, the amount and ⋯ have theirs (issue #112).
+    fn category_room(&self, compact: bool) -> f32 {
+        let whole = row_draw::category_width(compact);
+        if !compact {
+            return whole;
+        }
+        let list = self.scroll.0.borrow().base_handle.bounds().size.width;
+        let rest = compact_row_width(self.cols, self.shows_clearing()) - px(CATEGORY_MIN);
+        f32::from(list - rest).clamp(CATEGORY_MIN, whole)
     }
 
     /// The width the register's whole row needs (L47, L52): the padding, the gaps, the cleared
@@ -1292,7 +1306,7 @@ impl AccountPage {
                 .flex()
                 .items_center()
                 .gap_1()
-                .child(note(words::empty(&self.filters), cx));
+                .child(note(words::empty(&self.filters, self.has_feed()), cx));
             if let Some(dym) = self.paged.did_you_mean.clone() {
                 d = d.child(note("Did you mean", cx)).child(tag(
                     "did-you-mean",
@@ -1497,16 +1511,11 @@ impl AccountPage {
                             .flex_col()
                             .gap_2();
                         for (i, (h, request)) in history.lines.iter().enumerate() {
-                            let spoken = format!(
-                                "{}{}. {}. {}",
-                                h.what,
-                                h.detail
-                                    .as_ref()
-                                    .map(|d| format!(": {d}"))
-                                    .unwrap_or_default(),
-                                h.by,
-                                h.when
-                            );
+                            let what = match &h.detail {
+                                Some(d) => format!("{}: {d}", h.what),
+                                None => h.what.clone(),
+                            };
+                            let spoken = crate::kit::values::sentences([&what, &h.by, &h.when]);
                             l =
                                 l.child(
                                     div()
@@ -1647,7 +1656,16 @@ impl AccountPage {
                     .child(
                         Field::new("edit-amount-field", "Amount")
                             .help("Negative is money out.")
-                            .child(text_input("edit-amount", "Amount", &inputs[3])),
+                            .child(
+                                tag(
+                                    "edit-amount",
+                                    gpui_component::input::Input::new(&inputs[3])
+                                        .aria_label("Amount")
+                                        // A split's amount changes in its lines.
+                                        .disabled(tx.as_ref().is_some_and(|t| t.split_lines > 0)),
+                                )
+                                .w_full(),
+                            ),
                     )
                     .child(note("The category changes from the row's category.", cx));
             }
@@ -1728,13 +1746,20 @@ impl AccountPage {
                 picked,
             } => {
                 let transfer = *pay == Pay::TransferRow;
-                if *pay == Pay::AsEntered {
+                if !pay.picks() {
+                    let amount = money(tx.as_ref().and_then(|t| t.amount.as_deref()));
+                    let day =
+                        crate::bills::dates::format_date(tx.as_ref().map(|t| t.date.as_str()));
                     body = body.child(note(
-                        format!(
-                            "This account has no bank feed, so there is no bank row to match. Paid posts this as entered, {} on {}, and it counts in the balance now.",
-                            money(tx.as_ref().and_then(|t| t.amount.as_deref())),
-                            crate::bills::dates::format_date(tx.as_ref().map(|t| t.date.as_str()))
-                        ),
+                        if *pay == Pay::AsPending {
+                            format!(
+                                "Paid enters this as pending, {amount} on {day}, and it counts in the balance. It stays pending, so the lender's or bank's own transaction can still match it if one comes.",
+                            )
+                        } else {
+                            format!(
+                                "This account has no bank feed, so there is no bank transaction to match. Paid posts this as entered, {amount} on {day}, and it counts in the balance now.",
+                            )
+                        },
                         cx,
                     ));
                     save = Some(("Paid", true));
@@ -1743,7 +1768,7 @@ impl AccountPage {
                         if transfer {
                             "Which bank transfer matches this transaction?"
                         } else {
-                            "Which bank row paid this? (±10 days)"
+                            "Which bank transaction paid this? (±10 days)"
                         },
                         cx,
                     ));
@@ -1755,7 +1780,7 @@ impl AccountPage {
                                     if transfer {
                                         "No matching bank transfers near that date."
                                     } else {
-                                        "No posted rows near that date."
+                                        "No bank transactions near that date."
                                     },
                                     cx,
                                 ));
@@ -1765,7 +1790,7 @@ impl AccountPage {
                             let mut l = div()
                                 .id("paid-list")
                                 .role(Role::RadioGroup)
-                                .aria_label("Bank rows")
+                                .aria_label("Bank transactions")
                                 .flex()
                                 .flex_col()
                                 .gap_1();
@@ -1799,7 +1824,7 @@ impl AccountPage {
                     }
                     save = Some((
                         // The button carries the name of the command the person chose.
-                        if *by == Action::FindTransfer {
+                        if matches!(by, Action::FindTransfer | Action::FindPayment) {
                             "Link"
                         } else {
                             "Mark paid"
@@ -1823,12 +1848,10 @@ impl AccountPage {
                 match found {
                     None => body = body.child(note("Looking for transfers…", cx)),
                     Some(Err(e)) => body = body.child(error("find-pairs-error", e.clone(), cx)),
-                    Some(Ok(f)) if f.is_empty() => {
-                        body = body.child(note(
-                            "No row on another account looks like the other side of this one.",
-                            cx,
-                        ))
-                    }
+                    Some(Ok(f)) if f.is_empty() => body = body.child(note(
+                        "No transaction on another account looks like the other side of this one.",
+                        cx,
+                    )),
                     Some(Ok(f)) => {
                         for (i, c) in f.iter().enumerate() {
                             let words = crate::register::rows::pair_words(id, c, &currency);
@@ -1872,7 +1895,7 @@ impl AccountPage {
                                                 )
                                                 .outline()
                                                 .tooltip(
-                                                    "These two rows are never linked automatically",
+                                                    "These two transactions are never linked automatically",
                                                 )
                                                 .on_press(ui::pressed(cx, move |this, w, cx| {
                                                     this.found_pair(&id2, i, false, w, cx)
@@ -1976,7 +1999,7 @@ impl Render for AccountPage {
                 figures
                     .as_ref()
                     .and_then(|s| s.figures())
-                    .map(words::not_cleared_note)
+                    .map(|f| words::not_cleared_note(f, self.has_feed()))
             })
             .flatten();
         let nc_total = not_cleared

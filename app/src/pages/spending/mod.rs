@@ -184,9 +184,7 @@ impl Report for SpendingPage {
         &mut self.data
     }
     fn chart_for_update(&self, key: &str) -> Option<&Entity<ChartView>> {
-        self.chart
-            .as_ref()
-            .filter(|_| matches!(key, "groups" | "before"))
+        self.chart.as_ref().filter(|_| key == "groups")
     }
     fn changed(&mut self, key: &str, cx: &mut Context<Self>) {
         if key == "accounts" {
@@ -356,18 +354,17 @@ impl SpendingPage {
         } else {
             vec![("group_by", "category"), ("rollup", "true")]
         };
-        let mut current = params.clone();
-        current.push(("limit", if self.payees { "50" } else { "200" }));
-        for (key, span, fields) in [
-            ("groups", (r.start, r.end), current),
-            ("before", (r.previous_start, r.previous_end), {
-                params.push(("limit", "200"));
-                params
-            }),
-        ] {
-            let q = query(span, &self.filters, &fields);
-            self.data.watch(key, &format!("/spending/summary?{q}"), cx);
+        params.push(("limit", if self.payees { "50" } else { "200" }));
+        // A payee's change is the server's, from the period compared with. A server that does
+        // not know these two ignores them (`where_it_went::payees`).
+        let before = (r.previous_start.to_string(), r.previous_end.to_string());
+        if self.payees {
+            params.push(("previous_start", &before.0));
+            params.push(("previous_end", &before.1));
         }
+        let q = query((r.start, r.end), &self.filters, &params);
+        self.data
+            .watch("groups", &format!("/spending/summary?{q}"), cx);
         cx.notify();
     }
     fn switch(&mut self, period: Period, cx: &mut Context<Self>) {
@@ -404,7 +401,7 @@ impl SpendingPage {
             if data.is_null() {
                 return Vec::new();
             }
-            return where_it_went::payees(data, self.data.get("before"), &previous);
+            return where_it_went::payees(data, &previous);
         }
         let Some(Chart::Spending(s)) = self.chart.as_ref().and_then(|c| c.read(cx).chart()) else {
             return Vec::new();
@@ -601,7 +598,17 @@ impl SpendingPage {
         );
         let lines = self.lines(cx);
         if lines.is_empty() {
-            return body.child(note("Loading categories and payees…", cx));
+            // A read that failed says so itself: the notice above, or the chart.
+            let failed = if self.payees {
+                self.data.error("groups").is_some()
+            } else {
+                self.chart
+                    .as_ref()
+                    .is_some_and(|c| c.read(cx).error().is_some())
+            };
+            return body.when(!failed, |b| {
+                b.child(note("Loading categories and payees…", cx))
+            });
         }
         let focused = self.focused_ix(&lines);
         let name = if self.payees { "Payee" } else { "Category" };
@@ -903,11 +910,12 @@ impl Render for SpendingPage {
         if let Some(e) = &self.error {
             body = body.child(Notice::error("spending-dates-error", e.clone()));
         }
-        for (i, e) in self.data.errors().into_iter().enumerate() {
-            body = body.child(
-                Notice::error(format!("spending-error-{i}"), "Could not load spending.").details(e),
-            );
-        }
+        let problems = self
+            .data
+            .problems("spending-error", "Could not load spending.");
+        // The notice says it for the parts below, too.
+        let told = !problems.is_empty();
+        body = body.children(problems);
         if self.data.get("any")["group_count"] == 0 {
             let actions = row()
                 .child(button(
@@ -936,7 +944,13 @@ impl Render for SpendingPage {
             return body.child("No categorized spending yet. Categorize transactions to see where the money went.").child(actions);
         }
         let (Some(r), Some(chart)) = (self.range, &self.chart) else {
-            return body.child("Waiting for the ledger date…");
+            return body.when(!told, |b| {
+                b.child(
+                    div()
+                        .debug_selector(|| "spending-waiting".into())
+                        .child("Waiting for the ledger date…"),
+                )
+            });
         };
         body = body.child(row().justify_end().child(button(
             "category-chart",
@@ -952,7 +966,9 @@ impl Render for SpendingPage {
             },
         )));
         let report = chart.read(cx);
-        if self.show_chart || report.error().is_some() {
+        if told && report.chart().is_none() && report.error().is_some() {
+            // Nothing to draw.
+        } else if self.show_chart || report.error().is_some() {
             body = body.child(chart.clone());
         } else if !report.is_loading()
             && let Some(Chart::Spending(s)) = report.chart()
@@ -1001,7 +1017,7 @@ impl Render for SpendingPage {
                     .when_some(left_colour, |d, c| d.text_color(crate::appearance::hsla(c))),
                 ]),
             );
-        } else {
+        } else if chart.read(cx).error().is_none() {
             body = body.child(note("Loading income and spending…", cx));
         }
         let adj = &self.data.get("groups")["balance_adjustments"];
@@ -1129,7 +1145,7 @@ impl Render for SpendingPage {
             monthly = monthly.child(grid).when(compact, |d| {
                 d.when_some(selected, |d, label| d.child(ui::section_label(label, cx)))
             });
-        } else {
+        } else if self.data.error("months").is_none() {
             monthly = monthly.child(note("Loading monthly spending…", cx));
         }
         body = body.child(monthly);
@@ -1155,5 +1171,30 @@ mod tests {
         assert!(q.contains("include_accounts=a&include_accounts=b"));
         assert!(q.contains("payee=A+%26+B"));
         assert!(q.contains("exclude_account_types=loan"));
+    }
+
+    /// Issue #173: one message, not the notice and "Waiting for the ledger date…" under it.
+    #[gpui::test]
+    fn an_unreachable_server_is_said_alone(cx: &mut gpui::TestAppContext) {
+        let state = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::appearance::init(false, false, cx);
+            crate::live::init(cx);
+            cx.new(|_| AppState::new(crate::config::Config::default()))
+        });
+        let (page, vcx) = cx.add_window_view(move |w, cx| SpendingPage::new(state, w, cx));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("spending-waiting").is_some());
+        page.update(vcx, |p, cx| {
+            for key in ["clock", "categories"] {
+                let lost = crate::net::NetError::Unreachable("gone".into());
+                p.data.answer(key, Err(lost));
+            }
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("spending-error-0").is_some());
+        assert!(vcx.debug_bounds("spending-error-1").is_none());
+        assert!(vcx.debug_bounds("spending-waiting").is_none());
     }
 }

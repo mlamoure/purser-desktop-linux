@@ -1190,15 +1190,10 @@ impl Render for BudgetsPage {
             }
             body = body.child(n);
         }
-        for (i, e) in self.data.errors().into_iter().enumerate() {
-            body = body.child(
-                Notice::error(
-                    format!("budget-read-error-{i}"),
-                    "Could not load the budget.",
-                )
-                .details(e),
-            );
-        }
+        body = body.children(
+            self.data
+                .problems("budget-read-error", "Could not load the budget."),
+        );
         body = body.child(self.content(w, cx));
         div()
             .id("budgets")
@@ -1232,18 +1227,28 @@ impl Render for BudgetsPage {
 }
 
 impl BudgetsPage {
+    /// `words` while read `key` is awaited; nothing once it failed (its notice says so).
+    fn loading(&self, key: &str, words: &'static str, cx: &App) -> gpui::AnyElement {
+        if self.data.error(key).is_some() {
+            return div().into_any_element();
+        }
+        note(words, cx)
+            .debug_selector(|| format!("loading-{key}"))
+            .into_any_element()
+    }
+
     /// What is under the header: the empty state, or the period, figures and table.
     fn content(&mut self, w: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = tokens(cx);
         if self.data.get("budgets").is_null() {
-            return note("Loading budgets…", cx).into_any_element();
+            return self.loading("budgets", "Loading budgets…", cx);
         }
         if list(self.data.get("budgets")).is_empty() {
             return self.empty_state(cx).into_any_element();
         }
         let detail = self.data.get("detail").clone();
         if detail.is_null() || self.view().is_none() {
-            return note("Loading the budget…", cx).into_any_element();
+            return self.loading("detail", "Loading the budget…", cx);
         }
         let mut out = div().flex().flex_col().gap_3();
         out = out.child(self.period_bar(&detail, cx));
@@ -1260,7 +1265,7 @@ impl BudgetsPage {
         let status = self.data.get("status").clone();
         if status.is_null() {
             return out
-                .child(note("Loading the budget…", cx))
+                .child(self.loading("status", "Loading the budget…", cx))
                 .into_any_element();
         }
         out = out.child(self.figures(&status, cx));
@@ -1609,4 +1614,73 @@ fn cell_keys(el: gpui::Div, cx: &mut Context<BudgetsPage>) -> gpui::Div {
         cx.stop_propagation();
         p.cancel_edit(w, cx);
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::live::{self, LiveEvent};
+    use crate::net::NetError;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    /// A budgets page whose reads go through a live socket (issue #173).
+    fn open(cx: &mut gpui::TestAppContext) -> (Entity<BudgetsPage>, &mut gpui::VisualTestContext) {
+        let state = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::appearance::init(false, false, cx);
+            live::init(cx);
+            drop(live::stand_in(live::driver::State::Open, cx));
+            let backend = Arc::new(crate::agent::fake::FakeServer::new());
+            let source = reads::LiveReads::new(backend, cx);
+            reads::set_source(Rc::new(source), cx);
+            cx.new(|_| AppState::new(Config::default()))
+        });
+        cx.add_window_view(move |w, cx| BudgetsPage::new(state.clone(), w, cx))
+    }
+
+    fn all_reads(vcx: &mut gpui::VisualTestContext) -> Vec<(String, String)> {
+        vcx.update(|_, cx| live::wanted(cx))
+    }
+
+    #[gpui::test]
+    fn an_unreachable_server_is_said_once_until_the_answer_comes(cx: &mut gpui::TestAppContext) {
+        let (page, vcx) = open(cx);
+        let hub = vcx.update(|_, cx| live::hub(cx));
+        assert!(vcx.debug_bounds("loading-budgets").is_some());
+        for (id, _) in all_reads(vcx) {
+            let error = NetError::Unreachable("it took too long".into());
+            hub.update(vcx, |_, cx| cx.emit(LiveEvent::Failed { id, error }));
+        }
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("budget-read-error-0").is_some());
+        assert!(vcx.debug_bounds("budget-read-error-1").is_none());
+        assert!(vcx.debug_bounds("loading-budgets").is_none());
+        page.read_with(vcx, |p, _| {
+            assert!(matches!(
+                p.data.error("budgets"),
+                Some(NetError::Unreachable(_))
+            ));
+        });
+
+        for (id, path) in all_reads(vcx) {
+            let body = Arc::new(match path.as_str() {
+                "/budgets" => json!([]),
+                "/clock" => json!({"ledger_today": "2026-12-28"}),
+                _ => json!({}),
+            });
+            hub.update(vcx, |_, cx| {
+                cx.emit(LiveEvent::Answer {
+                    id,
+                    status: 200,
+                    body,
+                    first: true,
+                })
+            });
+        }
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("budget-read-error-0").is_none());
+        page.read_with(vcx, |p, _| assert!(p.data.error("budgets").is_none()));
+    }
 }

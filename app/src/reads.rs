@@ -251,11 +251,12 @@ impl LiveReads {
         let events = cx.subscribe(
             &crate::live::hub(cx),
             move |_, ev: &crate::live::LiveEvent, cx| {
-                let crate::live::LiveEvent::Answer {
-                    id, status, body, ..
-                } = ev
-                else {
-                    return;
+                let (id, body) = match ev {
+                    crate::live::LiveEvent::Answer {
+                        id, status, body, ..
+                    } => (id, live_body(*status, body)),
+                    crate::live::LiveEvent::Failed { id, error } => (id, Err(error.clone())),
+                    _ => return,
                 };
                 let cb = s
                     .borrow()
@@ -264,7 +265,7 @@ impl LiveReads {
                     .find(|w| w._sub.id() == id)
                     .map(|w| w.on_body.clone());
                 if let Some(cb) = cb {
-                    cb(live_body(*status, body), cx);
+                    cb(body, cx);
                 }
             },
         );

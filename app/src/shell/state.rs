@@ -314,7 +314,7 @@ impl AppState {
                                  If your Purser uses its own certificate, connect with the link \
                                  from Settings → Agents & API → Signed-in devices → Connect a device."
                             ),
-                            Contact::Net(e) => format!("Could not connect to {host}: {e}."),
+                            Contact::Net(e) => connect::could_not_connect(&host, &e),
                             Contact::Version(m) => m,
                         };
                         report::event(cx, "server_refused", serde_json::json!({"server": link.server.as_str(), "error": msg}));

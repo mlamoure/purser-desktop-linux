@@ -28,8 +28,8 @@ pub struct Synthetic {
     schedules: Vec<(Schedule, Vec<Instance>)>,
     next_id: u64,
     pub suggestions: i64,
-    /// A server of the release before the list of bank texts and its preview.
-    pub one_text: bool,
+    /// Answer as a server of the release before "Spending so far" (purser#1675).
+    pub no_cycle_to_date: bool,
 }
 
 /// A refused request: the status and the server's `detail`.
@@ -106,7 +106,7 @@ impl Synthetic {
             schedules: Vec::new(),
             next_id: 1,
             suggestions: 2,
-            one_text: false,
+            no_cycle_to_date: false,
         };
         let seed = [
             json!({"account": "assets.everyday_checking", "payee": "Example Property Co", "category": "expenses.housing.rent",
@@ -171,9 +171,6 @@ impl Synthetic {
             ("POST", ["schedules", "detect"]) => {
                 let refreshed = self.schedules.len();
                 Ok(json!({"created": 0, "refreshed": refreshed, "suggestions": []}))
-            }
-            ("POST", ["schedules", "match-preview"]) if self.one_text => {
-                Err((405, "Method Not Allowed".into()))
             }
             ("POST", ["schedules", "match-preview"]) => self.preview(body),
             ("GET", ["schedules"]) => {
@@ -527,10 +524,14 @@ impl Synthetic {
         if let Some(Some(v)) = text("payee_match") {
             s.payee_match = Some(v);
         }
-        if self.one_text && b.get("payee_match_texts").is_some() {
+        if self.no_cycle_to_date
+            && (b["payment_amount"] == "cycle_to_date" || b["later_estimate"] == "none")
+        {
             return Err((
                 422,
-                "payee_match_texts: Extra inputs are not permitted".into(),
+                "payment_amount: Input should be 'statement_balance', 'minimum_due', 'fixed' or \
+                 'current_balance'"
+                    .into(),
             ));
         }
         if let Some(texts) = b.get("payee_match_texts") {

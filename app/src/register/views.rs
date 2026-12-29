@@ -26,11 +26,12 @@ impl View {
         }
     }
 
-    /// The tab's tooltip, as the web's.
-    pub fn hint(self) -> &'static str {
+    /// The tab's tooltip, by whether the account has a bank feed.
+    pub fn hint(self, has_feed: bool) -> &'static str {
         match self {
+            View::All if !has_feed => "Pending and posted transactions",
             View::All => {
-                "Pending and posted transactions, with the entries still waiting for the bank's row"
+                "Pending and posted transactions, with the entries still waiting for the bank's transaction"
             }
             View::NotCleared => "Transactions still to clear on this account",
             View::Upcoming => {

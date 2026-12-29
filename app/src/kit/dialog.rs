@@ -60,11 +60,25 @@ impl ButtonOrder {
 /// A footer's buttons in the desktop's order, at the trailing edge: `action` is the save or
 /// the confirmed action, `cancel` Cancel or Close. With no action, Cancel alone.
 pub fn buttons(action: Option<AnyElement>, cancel: AnyElement) -> Div {
-    let row = div().flex().items_center().justify_end().gap_2();
-    match (action, ButtonOrder::current()) {
-        (Some(a), ButtonOrder::ActionFirst) => row.child(a).child(cancel),
-        (Some(a), ButtonOrder::CancelFirst) => row.child(cancel).child(a),
-        (None, _) => row.child(cancel),
+    buttons_with(action, None, cancel)
+}
+
+/// [`buttons`] with a second way to finish (`other`), between the action and Cancel in either
+/// order. The row wraps where a long label leaves no room.
+pub fn buttons_with(
+    action: Option<AnyElement>,
+    other: Option<AnyElement>,
+    cancel: AnyElement,
+) -> Div {
+    let row = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap_2();
+    match ButtonOrder::current() {
+        ButtonOrder::ActionFirst => row.children(action).children(other).child(cancel),
+        ButtonOrder::CancelFirst => row.child(cancel).children(other).children(action),
     }
 }
 

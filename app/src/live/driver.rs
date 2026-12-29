@@ -2,19 +2,31 @@
 //! a first `auth` frame, hold the [`Registry`]'s subscriptions, reconnect with the last ETags,
 //! and poll over REST every 30 seconds when the socket cannot be opened (DESIGN.md §4).
 //!
+//! A connection can die without a close (a laptop leaves its network, a VPN stops), and nothing
+//! then tells the app. So a socket that has been silent is pinged, and one that stays silent is
+//! given up and opened again ([`Timing`]). What counts is any byte from the server, not a whole
+//! message: a large answer on a slow line is a sign of life while it arrives.
+//!
 //! The driver never refreshes a token itself: it asks ([`Event::TokenNeeded`]) and the app
 //! answers with [`Command::SetToken`], which also covers a refresh the app made on its own
 //! before expiry. A 4401 close stops the socket ([`Event::Unauthorized`]) until a new token
 //! arrives.
 
 use super::protocol::{
-    self, AUTH_INTERVAL, AfterClose, Backoff, ClientFrame, POLL_INTERVAL, Query, READY_TIMEOUT,
-    ServerFrame,
+    self, ANSWER_WITHIN, AUTH_INTERVAL, AfterClose, Backoff, ClientFrame, PING_AFTER,
+    POLL_INTERVAL, Query, READY_TIMEOUT, ServerFrame,
 };
 use super::registry::{Note, Registry};
-use crate::net::Server;
+use crate::net::{NetError, NetResult, Server};
 use futures::{SinkExt as _, StreamExt as _};
+use std::collections::HashSet;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{
     self, Message, error::ProtocolError, protocol::WebSocketConfig,
@@ -58,6 +70,12 @@ pub enum State {
 pub enum Event {
     State(State),
     Note(Note),
+    /// A read the app holds nothing for could not be made over REST either: a page waiting for
+    /// its first answer says so. It is tried again, and an answer replaces this.
+    ReadFailed {
+        id: String,
+        error: NetError,
+    },
     Changed(protocol::Changed),
     /// The server asked for the new token (`auth_required`): answer within 30 seconds.
     TokenNeeded,
@@ -79,6 +97,156 @@ enum End {
     Stopped,
 }
 
+/// How a silent socket is noticed.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// Ping once nothing has arrived for this long.
+    pub ping_after: Duration,
+    /// Give the socket up when nothing has arrived this long after the ping.
+    pub answer_within: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            ping_after: PING_AFTER,
+            answer_within: ANSWER_WITHIN,
+        }
+    }
+}
+
+/// When the last byte arrived from the server.
+#[derive(Clone)]
+struct LastHeard(Arc<Mutex<Instant>>);
+
+impl LastHeard {
+    fn now() -> Self {
+        LastHeard(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn at(&self) -> Instant {
+        *self.0.lock().expect("last heard")
+    }
+}
+
+/// The connection under the socket, noting when bytes arrive.
+struct Heard<S> {
+    inner: S,
+    last: LastHeard,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Heard<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            *self.last.0.lock().expect("last heard") = Instant::now();
+        }
+        read
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Heard<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+type Socket = tokio_tungstenite::WebSocketStream<
+    tokio_rustls::client::TlsStream<Heard<tokio::net::TcpStream>>,
+>;
+
+/// Send one message. On a dead connection a send can wait for ever once the buffers are full.
+async fn send_in_time(ws: &mut Socket, message: Message, within: Duration) -> Result<(), End> {
+    match tokio::time::timeout(within, ws.send(message)).await {
+        Err(_) => Err(End::Failed("the server took nothing the app sent".into())),
+        Ok(Err(e)) => Err(End::Failed(e.to_string())),
+        Ok(Ok(())) => Ok(()),
+    }
+}
+
+/// REST reads under way at once: enough that one the server is slow with does not hold up the
+/// rest, as few as a browser would open.
+const READS_AT_ONCE: usize = 6;
+
+/// One read over REST, done: what was asked, and the answer.
+struct Polled {
+    id: String,
+    path: String,
+    query: Query,
+    result: NetResult<(u16, Vec<u8>)>,
+}
+
+/// The reads over REST under way. They run beside the driver, so a read nobody answers holds up
+/// neither the socket nor the next try to open it.
+struct RestReads {
+    tasks: JoinSet<()>,
+    /// The reads asked for and not answered yet.
+    reading: HashSet<String>,
+    done_tx: mpsc::UnboundedSender<Polled>,
+    done: mpsc::UnboundedReceiver<Polled>,
+}
+
+impl RestReads {
+    fn new() -> Self {
+        let (done_tx, done) = mpsc::unbounded_channel();
+        RestReads {
+            tasks: JoinSet::new(),
+            reading: HashSet::new(),
+            done_tx,
+            done,
+        }
+    }
+
+    /// Make these reads, a few at a time, leaving out those already under way.
+    fn start(&mut self, server: &Server, token: &str, mut reads: Vec<(String, String, Query)>) {
+        while self.tasks.try_join_next().is_some() {}
+        reads.retain(|(id, ..)| self.reading.insert(id.clone()));
+        if reads.is_empty() {
+            return;
+        }
+        let (server, token, done) = (server.clone(), token.to_string(), self.done_tx.clone());
+        self.tasks.spawn(async move {
+            let (server, token, done) = (&server, token.as_str(), &done);
+            futures::stream::iter(reads)
+                .for_each_concurrent(READS_AT_ONCE, |(id, path, query)| async move {
+                    let pairs = protocol::query_pairs(&query);
+                    let result = server.get_raw(token, &path, &pairs).await;
+                    let _ = done.send(Polled {
+                        id,
+                        path,
+                        query,
+                        result,
+                    });
+                })
+                .await;
+        });
+    }
+
+    /// The next answer. Pending while there is none (this holds a sender, so it never ends).
+    async fn next(&mut self) -> Polled {
+        let read = self.done.recv().await.expect("a sender is held");
+        self.reading.remove(&read.id);
+        read
+    }
+}
+
 struct Driver {
     server: Server,
     token: String,
@@ -91,6 +259,8 @@ struct Driver {
     /// When the socket was last open or attempted successfully; polling starts 30 s after.
     down_since: Option<Instant>,
     last_poll: Option<Instant>,
+    rest: RestReads,
+    timing: Timing,
 }
 
 /// Start the driver. It runs until `commands` closes (the app dropped its sender).
@@ -99,6 +269,17 @@ pub fn spawn(
     token: String,
     commands: async_channel::Receiver<Command>,
     events: async_channel::Sender<Event>,
+) {
+    spawn_with(server, token, commands, events, Timing::default());
+}
+
+/// As [`spawn`], noticing a silent socket on this timing (the tests' own is short).
+pub fn spawn_with(
+    server: Server,
+    token: String,
+    commands: async_channel::Receiver<Command>,
+    events: async_channel::Sender<Event>,
+    timing: Timing,
 ) {
     let driver = Driver {
         server,
@@ -110,6 +291,8 @@ pub fn spawn(
         pending_auth: None,
         down_since: None,
         last_poll: None,
+        rest: RestReads::new(),
+        timing,
     };
     crate::net::runtime().spawn(driver.run());
 }
@@ -251,71 +434,81 @@ impl Driver {
     }
 
     /// Wait `delay` with the socket closed, polling every read over REST when due (see
-    /// [`Self::next_poll`]). Returns false when the app stopped the driver.
+    /// [`Self::next_poll`]). A read a page still waits for does not wait with it: it is read at
+    /// once, so the page shows it, or says why not. Returns false when the app stopped the driver.
     async fn wait_polling(&mut self, delay: Duration, poll_now: bool) -> bool {
         let until = Instant::now() + delay;
-        let mut next_poll = self.next_poll(poll_now);
+        self.read_over_rest(self.registry.unanswered());
         loop {
+            let next_poll = self.next_poll(poll_now);
             let now = Instant::now();
             if now >= until {
                 return true;
             }
             if now >= next_poll {
-                self.poll(false, None).await;
-                self.last_poll = Some(Instant::now());
-                next_poll = self.next_poll(true);
+                self.last_poll = Some(now);
+                self.read_over_rest(self.registry.to_poll(false));
+                continue;
             }
-            let wake = until.min(next_poll);
             tokio::select! {
                 c = self.commands.recv() => match c {
                     Ok(c) => {
-                        // A new view's read, while polling: read it now, not in 30 s.
-                        let new_sub = matches!(&c, Command::Subscribe { .. }) && self.last_poll.is_some();
-                        let id = if let Command::Subscribe { id, .. } = &c { Some(id.clone()) } else { None };
+                        let subscribed = matches!(&c, Command::Subscribe { .. });
                         self.handle_offline(c);
-                        if new_sub {
-                            self.poll(false, id.as_deref()).await;
+                        if subscribed {
+                            // A new view's read: now, not at the next poll.
+                            self.read_over_rest(self.registry.unanswered());
                         }
                     }
                     Err(_) => return false,
                 },
-                _ = tokio::time::sleep_until(wake) => {}
+                read = self.rest.next() => self.on_polled(read).await,
+                _ = tokio::time::sleep_until(until.min(next_poll)) => {}
             }
         }
     }
 
-    /// Read subscriptions over REST and pass on the ones whose body changed. With `only`, just
-    /// that one.
-    async fn poll(&mut self, socket_open: bool, only: Option<&str>) {
-        let reads = self.registry.to_poll(socket_open);
-        for (id, path, query) in reads {
-            if only.is_some_and(|o| o != id) {
-                continue;
-            }
-            let pairs = protocol::query_pairs(&query);
-            match self.server.get_raw(&self.token, &path, &pairs).await {
-                Ok((status, bytes)) => {
-                    if let Some(note) = self.registry.polled(&id, status, bytes) {
-                        self.emit(Event::Note(note)).await;
-                    }
+    fn read_over_rest(&mut self, reads: Vec<(String, String, Query)>) {
+        self.rest.start(&self.server, &self.token, reads);
+    }
+
+    /// Read `id` over REST now: the open socket does not carry it.
+    fn read_one(&mut self, id: &str) {
+        let mut reads = self.registry.to_poll(true);
+        reads.retain(|(i, ..)| i == id);
+        self.read_over_rest(reads);
+    }
+
+    /// A read over REST is done: pass it on when its body changed.
+    async fn on_polled(&mut self, read: Polled) {
+        // Dropped, or asked for something else meanwhile.
+        if !self
+            .registry
+            .get(&read.id)
+            .is_some_and(|s| s.path == read.path && s.query == read.query)
+        {
+            return;
+        }
+        match read.result {
+            Ok((status, bytes)) => {
+                if let Some(note) = self.registry.polled(&read.id, status, bytes) {
+                    self.emit(Event::Note(note)).await;
                 }
-                Err(e) => {
-                    self.log(
-                        "live_poll_failed",
-                        serde_json::json!({"id": id, "error": format!("{e:#}")}),
-                    )
-                    .await;
+            }
+            Err(error) => {
+                self.log(
+                    "live_poll_failed",
+                    serde_json::json!({"id": read.id, "error": error.to_string()}),
+                )
+                .await;
+                if self.registry.is_unanswered(&read.id) {
+                    self.emit(Event::ReadFailed { id: read.id, error }).await;
                 }
             }
         }
     }
 
-    async fn connect(
-        &self,
-    ) -> Result<
-        tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
-        End,
-    > {
+    async fn connect(&self) -> Result<(Socket, LastHeard), End> {
         let url = protocol::socket_url(&self.server.base)
             .ok_or_else(|| End::Failed("the server address is not https".into()))?;
         let host = url
@@ -331,6 +524,11 @@ impl Driver {
         .map_err(|_| End::Failed("timed out connecting".into()))?
         .map_err(|e| End::Failed(format!("connecting: {e}")))?;
         let _ = tcp.set_nodelay(true);
+        let last = LastHeard::now();
+        let tcp = Heard {
+            inner: tcp,
+            last: last.clone(),
+        };
         let name = rustls::pki_types::ServerName::try_from(host.clone())
             .map_err(|e| End::Failed(format!("server name: {e}")))?;
         let tls = self
@@ -362,7 +560,7 @@ impl Driver {
         .await
         {
             Err(_) => Err(End::Failed("timed out opening the socket".into())),
-            Ok(Ok((ws, _))) => Ok(ws),
+            Ok(Ok((ws, _))) => Ok((ws, last)),
             Ok(Err(tungstenite::Error::Http(resp))) => Err(End::Refused(resp.status().as_u16())),
             // The server (or a proxy) answered over HTTP but not with a WebSocket upgrade, for
             // example an HTTP/1.0 answer: the socket is refused, not the network down.
@@ -377,18 +575,15 @@ impl Driver {
 
     /// One socket from connect to close.
     async fn session(&mut self, backoff: &mut Backoff) -> End {
-        let mut ws = match self.connect().await {
-            Ok(ws) => ws,
+        let (mut ws, last_heard) = match self.connect().await {
+            Ok(opened) => opened,
             Err(end) => return end,
         };
         // The first frame is the token (never the URL).
-        if let Err(e) = ws
-            .send(Message::text(
-                ClientFrame::Auth { token: &self.token }.to_json(),
-            ))
-            .await
-        {
-            return End::Failed(e.to_string());
+        let within = self.timing.answer_within;
+        let auth = Message::text(ClientFrame::Auth { token: &self.token }.to_json());
+        if let Err(end) = send_in_time(&mut ws, auth, within).await {
+            return end;
         }
         self.last_auth = Some(Instant::now());
         self.pending_auth = None;
@@ -434,13 +629,25 @@ impl Driver {
         self.down_since = None;
         self.emit(Event::State(State::Open)).await;
         for frame in self.registry.resubscribe_all() {
-            if let Err(e) = ws.send(Message::text(frame)).await {
-                return End::Failed(e.to_string());
+            if let Err(end) = send_in_time(&mut ws, Message::text(frame), within).await {
+                return end;
             }
         }
-        // Refused reads are polled over REST while the socket is open, too.
-        let mut next_poll = Instant::now() + POLL_INTERVAL;
+        // The socket answers now; what REST was still reading for it could be older. Refused reads
+        // are polled over REST while the socket is open, too.
+        let cut = !std::mem::replace(&mut self.rest, RestReads::new())
+            .reading
+            .is_empty();
+        let mut next_poll = Instant::now() + if cut { Duration::ZERO } else { POLL_INTERVAL };
+        // When the silent server was pinged.
+        let mut pinged: Option<Instant> = None;
         loop {
+            let heard = last_heard.at();
+            pinged = pinged.filter(|at| heard <= *at);
+            let check = match pinged {
+                None => heard + self.timing.ping_after,
+                Some(at) => at + within,
+            };
             let auth_at = self
                 .pending_auth
                 .as_ref()
@@ -448,6 +655,9 @@ impl Driver {
                 .map(|t| t + AUTH_INTERVAL);
             let far = Instant::now() + Duration::from_secs(3600);
             tokio::select! {
+                // The socket first: what has arrived counts before the silence is judged (the
+                // computer may have slept through both).
+                biased;
                 msg = ws.next() => match msg {
                     Some(Ok(Message::Text(t))) => {
                         let Some(frame) = ServerFrame::parse(t.as_str()) else {
@@ -476,14 +686,14 @@ impl Driver {
                                     } else { None };
                                     self.emit(Event::Note(note)).await;
                                     if let Some(id) = rest {
-                                        self.poll(true, Some(&id)).await;
+                                        self.read_one(&id);
                                     }
                                 }
                             }
                         }
                         for f in send {
-                            if let Err(e) = ws.send(Message::text(f)).await {
-                                return End::Failed(e.to_string());
+                            if let Err(end) = send_in_time(&mut ws, Message::text(f), within).await {
+                                return end;
                             }
                         }
                     }
@@ -499,14 +709,14 @@ impl Driver {
                 },
                 c = self.commands.recv() => {
                     let Ok(c) = c else {
-                        let _ = ws.close(None).await;
+                        let _ = tokio::time::timeout(within, ws.close(None)).await;
                         return End::Stopped;
                     };
                     let frame = match c {
                         Command::Subscribe { id, path, query } => {
                             let f = self.registry.subscribe(&id, &path, query);
                             if f.is_none() {
-                                self.poll(true, Some(&id)).await;
+                                self.read_one(&id);
                             }
                             f
                         }
@@ -528,22 +738,36 @@ impl Driver {
                         }
                     };
                     if let Some(f) = frame
-                        && let Err(e) = ws.send(Message::text(f)).await
+                        && let Err(end) = send_in_time(&mut ws, Message::text(f), within).await
                     {
-                        return End::Failed(e.to_string());
+                        return end;
                     }
                 }
                 _ = tokio::time::sleep_until(auth_at.unwrap_or(far)), if auth_at.is_some() => {
                     self.pending_auth = None;
                     self.last_auth = Some(Instant::now());
                     let f = ClientFrame::Auth { token: &self.token }.to_json();
-                    if let Err(e) = ws.send(Message::text(f)).await {
-                        return End::Failed(e.to_string());
+                    if let Err(end) = send_in_time(&mut ws, Message::text(f), within).await {
+                        return end;
                     }
                 }
                 _ = tokio::time::sleep_until(next_poll) => {
-                    self.poll(true, None).await;
+                    self.read_over_rest(self.registry.to_poll(true));
                     next_poll = Instant::now() + POLL_INTERVAL;
+                }
+                read = self.rest.next() => self.on_polled(read).await,
+                _ = tokio::time::sleep_until(check) => {
+                    if last_heard.at() > heard {
+                        continue;
+                    }
+                    if pinged.is_some() {
+                        return End::Failed("the server stopped answering".into());
+                    }
+                    let ping = Message::Ping(Default::default());
+                    if let Err(end) = send_in_time(&mut ws, ping, within).await {
+                        return end;
+                    }
+                    pinged = Some(Instant::now());
                 }
             }
         }

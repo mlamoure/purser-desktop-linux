@@ -32,9 +32,13 @@ pub const ESTIMATE_BASES: Options = &[
 /// Offered only for a transfer.
 pub const COUNTERPARTY_BASIS: (&str, &str) =
     ("counterparty_balance", "Pay the other account's balance");
+/// A card payment of what is owed so far (purser#1675), and later payments with no estimate.
+pub const CYCLE_TO_DATE: &str = "cycle_to_date";
+pub const NO_ESTIMATE: &str = "none";
 pub const PAYMENT_AMOUNTS: Options = &[
     ("", "By the amount settings"),
     ("statement_balance", "Statement balance"),
+    (CYCLE_TO_DATE, "Spending so far"),
     ("minimum_due", "Minimum due"),
     ("fixed", "Fixed amount"),
     ("current_balance", "Current balance"),
@@ -43,6 +47,7 @@ pub const LATER_ESTIMATES: Options = &[
     ("statement_average", "Average of past statements"),
     ("same_cycle_last_year", "Same statement last year"),
     ("fixed", "Fixed amount"),
+    (NO_ESTIMATE, "No estimate"),
 ];
 pub const AMOUNT_MATCHES: Options = &[
     ("exact", "Exactly the amount above"),
@@ -301,9 +306,6 @@ pub struct ScheduleForm {
     pub texts: Vec<BankText>,
     /// The Bank text criterion the form opened with: an edit sends it only when it changed.
     opened_rule: (String, Vec<BankText>),
-    /// The server is of the release before the list of bank texts: it takes one text, whole
-    /// words only, in a field of its own.
-    pub one_text: bool,
     /// The split is open.
     pub lines_open: bool,
     today: String,
@@ -496,13 +498,7 @@ impl ScheduleForm {
                 .unwrap_or_else(|| "automatic".into()),
         );
         let stored = existing
-            .map(|e| match &e.payee_match_text {
-                Some(text) if e.payee_match_texts.is_empty() => vec![BankText {
-                    text: text.clone(),
-                    anywhere: false,
-                }],
-                _ => e.payee_match_texts.clone(),
-            })
+            .map(|e| e.payee_match_texts.clone())
             .unwrap_or_default();
         let exact = existing.is_some_and(|e| e.payee_match.as_deref() == Some("equals"));
         put(
@@ -571,7 +567,6 @@ impl ScheduleForm {
             opened: (String::new(), None),
             texts: if exact { Vec::new() } else { stored },
             opened_rule: (String::new(), Vec::new()),
-            one_text: false,
             today: today.to_string(),
         };
         form.opened_rule = form.bank_text_rule();
@@ -594,10 +589,12 @@ impl ScheduleForm {
 
     /// Set a field, with the web form's knock-on changes: switching the amount's kind proposes
     /// the new kind's match option; making an existing schedule one-time moves it to its next
-    /// due date; "Contains any of" starts with a text to type.
+    /// due date; "Contains any of" starts with a text to type; a card payment of the spending so
+    /// far leaves later payments without an estimate, and any other brings the average back.
     pub fn set(&mut self, key: &str, value: &str) {
         let kind_before = self.amount_kind();
         let was = self.cadence();
+        let payment_before = self.get("payment_amount");
         self.f.insert(key.into(), Value::String(value.to_string()));
         if (key == "amount_type" || key == "payment_amount") && self.amount_kind() != kind_before {
             let m = if self.amount_kind() == "fixed" {
@@ -606,6 +603,14 @@ impl ScheduleForm {
                 "any"
             };
             self.f.insert("amount_match".into(), json!(m));
+        }
+        if key == "payment_amount" && value != payment_before {
+            if value == CYCLE_TO_DATE {
+                self.f.insert("later_estimate".into(), json!(NO_ESTIMATE));
+            } else if self.get("later_estimate") == NO_ESTIMATE {
+                self.f
+                    .insert("later_estimate".into(), json!("statement_average"));
+            }
         }
         if key == "payee_match" && value == "contains" && self.texts.is_empty() {
             self.texts.push(BankText::default());
@@ -632,6 +637,11 @@ impl ScheduleForm {
         } else {
             "fixed"
         }
+    }
+
+    /// Later payments are estimated from statements: how many to average is asked.
+    pub fn averages_statements(&self) -> bool {
+        !matches!(self.get("later_estimate").as_str(), "fixed" | NO_ESTIMATE)
     }
 
     pub fn cadence(&self) -> Cadence {
@@ -903,11 +913,14 @@ impl ScheduleForm {
         let payment = self.get("payment_amount");
         if self.card(accounts).is_some() && !payment.is_empty() {
             b.insert("payment_amount".into(), json!(payment));
-            b.insert("later_estimate".into(), json!(self.get("later_estimate")));
-            b.insert(
-                "later_window".into(),
-                json!(num(&self.get("later_window"), 6).clamp(1, 24)),
-            );
+            let later = self.get("later_estimate");
+            if later != NO_ESTIMATE {
+                b.insert(
+                    "later_window".into(),
+                    json!(num(&self.get("later_window"), 6).clamp(1, 24)),
+                );
+            }
+            b.insert("later_estimate".into(), json!(later));
         }
         let option = self.get("amount_match");
         if option == "within" {
@@ -1075,15 +1088,7 @@ impl ScheduleForm {
         {
             let (mode, texts) = self.bank_text_rule();
             b.insert("payee_match".into(), json!(mode));
-            match texts.as_slice() {
-                [] if self.one_text => {}
-                [t] if self.one_text && !t.anywhere => {
-                    b.insert("payee_match_text".into(), json!(t.text));
-                }
-                _ => {
-                    b.insert("payee_match_texts".into(), json!(texts));
-                }
-            }
+            b.insert("payee_match_texts".into(), json!(texts));
         }
         // An unrelated edit keeps the lines already saved on the schedule.
         if !transfer && !(self.existing.is_some() && self.lines == self.original_lines) {
@@ -1094,11 +1099,14 @@ impl ScheduleForm {
             let pa = self.get("payment_amount");
             if !pa.is_empty() {
                 b.insert("payment_amount".into(), json!(pa));
-                b.insert("later_estimate".into(), json!(self.get("later_estimate")));
-                b.insert(
-                    "later_window".into(),
-                    json!(num(&self.get("later_window"), 6)),
-                );
+                let later = self.get("later_estimate");
+                if later != NO_ESTIMATE {
+                    b.insert(
+                        "later_window".into(),
+                        json!(num(&self.get("later_window"), 6)),
+                    );
+                }
+                b.insert("later_estimate".into(), json!(later));
             } else if self
                 .existing
                 .as_ref()
@@ -1364,28 +1372,6 @@ mod tests {
         assert_eq!(rule(&f), "FREQ=MONTHLY;BYMONTHDAY=3\nEXDATE:20270203");
     }
 
-    /// A server of the release before the list sends one text and takes one.
-    #[test]
-    fn an_older_servers_bank_text_opens_and_saves() {
-        let mut e = existing("FREQ=MONTHLY;BYMONTHDAY=3");
-        e.payee_match = Some("contains".into());
-        e.payee_match_text = Some("EXAMPLE STRM".into());
-        let mut f = ScheduleForm::new(&accounts(), Some(&e), None, "2026-12-14");
-        assert_eq!(f.texts[0].text, "EXAMPLE STRM");
-        f.one_text = true;
-        let sent = |f: &ScheduleForm| f.request(&accounts()).2;
-        assert!(sent(&f).get("payee_match").is_none(), "nothing changed");
-        f.texts[0].text = "EXAMPLE".into();
-        let b = sent(&f);
-        assert_eq!(b["payee_match"], "contains");
-        assert_eq!(b["payee_match_text"], "EXAMPLE");
-        assert!(b.get("payee_match_texts").is_none());
-        f.set("payee_match", "automatic");
-        let b = sent(&f);
-        assert_eq!(b["payee_match"], "automatic");
-        assert!(b.get("payee_match_texts").is_none() && b.get("payee_match_text").is_none());
-    }
-
     #[test]
     fn an_amount_too_long_to_count_is_none() {
         assert_eq!(to_units(&"9".repeat(36)), None);
@@ -1500,6 +1486,47 @@ mod tests {
         assert_eq!(b["payment_amount"], "statement_balance");
         assert_eq!(b["later_window"], 6);
         assert!(b.get("lines").is_none());
+    }
+
+    #[test]
+    fn a_card_payment_of_the_spending_so_far_has_no_later_estimate() {
+        let mut f = ScheduleForm::new(&accounts(), None, None, "2026-12-14");
+        f.set("target", "[liabilities.card]");
+        f.set("payment_amount", "cycle_to_date");
+        assert_eq!(f.get("later_estimate"), "none");
+        assert_eq!(f.get("amount_match"), "any", "an estimated amount");
+        assert!(!f.averages_statements());
+        let (_, _, b) = f.request(&accounts());
+        assert_eq!(b["payment_amount"], "cycle_to_date");
+        assert_eq!(b["later_estimate"], "none");
+        assert!(b.get("later_window").is_none());
+        // The match preview asks about the same payment.
+        f.set("amount", "-100.00");
+        let asked = f.preview_body(&accounts()).expect("a complete question");
+        assert_eq!(asked["payment_amount"], "cycle_to_date");
+        assert_eq!(asked["later_estimate"], "none");
+        assert!(asked.get("later_window").is_none());
+        // Still the person's to change, and choosing the same payment again keeps it.
+        f.set("later_estimate", "same_cycle_last_year");
+        f.set("payment_amount", "cycle_to_date");
+        assert_eq!(f.get("later_estimate"), "same_cycle_last_year");
+        assert!(f.averages_statements());
+        let (_, _, b) = f.request(&accounts());
+        assert_eq!(b["later_window"], 6);
+        // Another payment keeps an estimate the person chose, and replaces "No estimate".
+        f.set("payment_amount", "minimum_due");
+        assert_eq!(f.get("later_estimate"), "same_cycle_last_year");
+        f.set("later_estimate", "none");
+        f.set("payment_amount", "statement_balance");
+        assert_eq!(f.get("later_estimate"), "statement_average");
+        f.set("later_estimate", "fixed");
+        assert!(!f.averages_statements());
+    }
+
+    #[test]
+    fn the_new_choices_stand_where_the_web_has_them() {
+        assert_eq!(PAYMENT_AMOUNTS[2], ("cycle_to_date", "Spending so far"));
+        assert_eq!(LATER_ESTIMATES.last(), Some(&("none", "No estimate")));
     }
 
     #[test]

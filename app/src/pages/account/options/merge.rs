@@ -56,7 +56,7 @@ pub(super) fn merge_body(
     rows: &BTreeSet<usize>,
 ) -> Result<Value, String> {
     if entries.is_empty() || rows.is_empty() {
-        return Err("Choose at least one split entry and one bank row.".into());
+        return Err("Choose at least one split entry and one bank transaction.".into());
     }
     let chosen = entries
         .iter()
@@ -68,7 +68,7 @@ pub(super) fn merge_body(
             data["rows"][*i]["transaction_id"]
                 .as_str()
                 .filter(|id| !id.is_empty())
-                .ok_or("This bank row has no transaction ID.")
+                .ok_or("This bank transaction has no transaction ID.")
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({"entries":chosen,"row_ids":ids}))
@@ -107,24 +107,24 @@ impl Options {
         let mut body = div().flex().flex_col().gap_2().flex_shrink_0();
         if self.data["entries"].as_array().is_none_or(Vec::is_empty) {
             return body.child(note(
-                "No split entry is waiting for a bank row on this account.",
+                "No split entry is waiting for a bank transaction on this account.",
                 cx,
             ));
         }
-        body=body.child(note("The bank rows become the record on their bank dates. Choose Keep instead for entries that will never receive a bank row. Unmerge reverses either decision.",cx));
+        body=body.child(note("The bank transactions become the record on their bank dates. Choose Keep instead for entries that will never receive a bank transaction. You can undo either decision later.",cx));
         if self.data["entries"]
             .as_array()
             .is_some_and(|e| e.iter().any(|v| v["no_counterpart"] == true))
         {
-            body=body.child(note("Account reconciliation · Older entries with no plausible bank row are marked below.",cx));
+            body=body.child(note("Account reconciliation · Older entries with no plausible bank transaction are marked below.",cx));
         }
         for (key, title, selection) in [
             ("entries", "Waiting split entries", &self.entries),
-            ("rows", "Bank rows", &self.bank),
+            ("rows", "Bank transactions", &self.bank),
         ] {
             body = body.child(ui::heading(format!("merge-{key}"), 2, title));
             if self.data[key].as_array().is_none_or(Vec::is_empty) {
-                body = body.child(note("No bank rows available.", cx));
+                body = body.child(note("No bank transactions available.", cx));
             }
             for (i, row) in self.data[key].as_array().into_iter().flatten().enumerate() {
                 let label = ["payee", "memo", "description"]
@@ -133,7 +133,7 @@ impl Options {
                     .unwrap_or(if key == "entries" {
                         "Split"
                     } else {
-                        "Bank row"
+                        "Bank transaction"
                     });
                 let text = format!(
                     "{} · {label} · {}",
@@ -150,7 +150,7 @@ impl Options {
                             "days"
                         ),
                         if row["no_counterpart"] == true {
-                            " · no bank row fits"
+                            " · no bank transaction fits"
                         } else {
                             ""
                         }
@@ -198,7 +198,7 @@ impl Options {
             let m = |x: &str| crate::kit::values::money(Some(x), &currency);
             body = body.child(note(
                 format!(
-                    "Split entries {} · Bank rows {} · Difference {}",
+                    "Split entries {} · Bank transactions {} · Difference {}",
                     m(&e),
                     m(&r),
                     m(&difference)
@@ -265,7 +265,7 @@ impl Options {
                     Err(e) => {
                         this.rule = Rule::default();
                         this.problem = Some(format!(
-                            "Automatic link preview unavailable. {e} You can still merge without a rule."
+                            "Automatic link preview unavailable. {e} You can still match without a rule."
                         ));
                     }
                 }
@@ -281,7 +281,7 @@ impl Options {
         if let Some(existing) = &p.covered_by {
             return d.child(note(
                 format!(
-                    "A {} rule covers these rows. {}",
+                    "A {} rule covers these transactions. {}",
                     existing.state,
                     existing.sentence.as_deref().unwrap_or_default()
                 ),

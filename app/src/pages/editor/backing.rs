@@ -247,18 +247,27 @@ impl SplitEditor {
                 && v["amount"].as_str().and_then(to_units) == to_units(&draft.amount)
         });
         if let Some(s) = saved {
+            // A Keep matched nothing, so its undo is not "Undo match" (purser#1632).
+            let undo = if s["merge_kind"] == "kept" {
+                "Undo Keep"
+            } else {
+                "Undo match"
+            };
             let release = if let Some(id) = s["backed_automatically"]["suggestion_id"].as_str() {
-                Some(("Detach", "POST", format!("/suggestions/{id}/undo")))
+                Some(("Undo match", "POST", format!("/suggestions/{id}/undo")))
             } else {
                 s["merge_id"]
                     .as_str()
-                    .map(|id| ("Unmerge", "DELETE", format!("/merges/{id}")))
+                    .map(|id| (undo, "DELETE", format!("/merges/{id}")))
             };
             if s["unbacked"] == true {
-                body = body.child(note("Waiting for a bank row.", cx));
+                body = body.child(note("Waiting for a bank transaction.", cx));
             }
             if s["merge_kind"] == "kept" {
-                body = body.child(note("Kept without waiting for another bank row.", cx));
+                body = body.child(note(
+                    "Kept without waiting for another bank transaction.",
+                    cx,
+                ));
             }
             if let Some((label, method, path)) = release {
                 let confirm = self.backing.confirm == Some(i);
@@ -287,12 +296,16 @@ impl SplitEditor {
         }
         // The bank rows load by themselves (finding A13): while they do, say so.
         if line.request.is_some() {
-            body = body.child(note("Loading bank rows…", cx));
+            body = body.child(note("Loading bank transactions…", cx));
         } else if !line.ids.is_empty() {
             body = body.child(note(
                 format!(
                     "{} selected",
-                    crate::kit::values::plural(line.ids.len() as i64, "bank row", "bank rows")
+                    crate::kit::values::plural(
+                        line.ids.len() as i64,
+                        "bank transaction",
+                        "bank transactions"
+                    )
                 ),
                 cx,
             ));
@@ -301,7 +314,7 @@ impl SplitEditor {
             Some(Err(e)) => body = body.child(note(e.clone(), cx)),
             Some(Ok(rows)) => {
                 if rows.is_empty() {
-                    body = body.child(note("No matching bank rows.", cx));
+                    body = body.child(note("No matching bank transactions.", cx));
                 }
                 for (n, row) in rows.iter().enumerate() {
                     let Some(id) = row["id"].as_str().map(String::from) else {

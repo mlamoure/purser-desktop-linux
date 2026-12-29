@@ -230,7 +230,7 @@ impl Render for Gallery {
             (
                 "Share of a whole",
                 "3073.58 of 5293.16",
-                values::share_of("3073.58", "5293.16")
+                values::share_percent(Some(58), "3073.58")
                     .map(|s| s.label)
                     .unwrap_or_default(),
             ),

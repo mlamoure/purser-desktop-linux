@@ -8,9 +8,13 @@
 //! A preview keeps the exact body it checked (Reconcile, Merge split entries, Sell or dispose,
 //! Starting balance), so editing a field always asks for a new preview.
 //!
+//! Reconcile has two forms: a bank account chooses which not-cleared transactions the bank's
+//! figure includes ([`reconcile`], L134); the others keep the statement form here.
+//!
 //! The menu's items are [`menu`]; the account page's cards (`cards.rs`) open a [`Task`] through
 //! [`Options::new`] and draw the entity it returns over the page.
 mod merge;
+mod reconcile;
 use super::{Backend, send};
 use crate::kit::controls::{self, Kind as ButtonKind};
 use crate::kit::date_field::DateField;
@@ -88,7 +92,7 @@ impl Task {
             Reopen => "Reopen",
             Reconcile => "Reconcile",
             StartingBalance => "Starting balance from bank",
-            Merge => "Merge split entries",
+            Merge => "Match split entries",
             Terms => "Loan terms",
             Rate => "Rate change",
             Record if loan => "Record balance",
@@ -245,7 +249,7 @@ pub fn menu(detail: &Value, admin: bool) -> Vec<Item<Task>> {
             items.push(Item::new(Holdings, "holdings", "Holdings…"));
         }
     }
-    let fed = !detail["connection_id"].is_null();
+    let fed = crate::register::wire::has_feed(detail);
     if fed && matches!(kind, "checking" | "savings" | "cash" | "credit_card") {
         items.push(Item::new(
             StartingBalance,
@@ -257,7 +261,7 @@ pub fn menu(detail: &Value, admin: bool) -> Vec<Item<Task>> {
         items.push(Item::new(Feed, "feed", "Bank feed settings…"));
     }
     items.push(Item::new(Reconcile, "reconcile", "Reconcile…").group());
-    items.push(Item::new(Merge, "merge", "Merge split entries…"));
+    items.push(Item::new(Merge, "merge", "Match split entries…"));
     let hidden = !detail["hidden_at"].is_null();
     items.push(
         Item::new(
@@ -555,7 +559,7 @@ fn holdings_fields(detail: &Value, admin: bool) -> Vec<Spec> {
     }
     if detail["holdings_source"] == "feed" {
         f.push(spec("balance_true_up", "Keep cash in step with the broker's balance", Kind::Check).help(
-            "After each sync, Purser compares the balance the broker reported with this account's cash plus the holdings from the same sync. When they differ by a cent or more (a buy or sell the broker never sent as a row, say), it posts one 'Balance adjustment (invested cash)' entry for the difference, which is neither spending nor income. Turning this off stops future adjustments; past ones stay.",
+            "After each sync, Purser compares the balance the broker reported with this account's cash plus the holdings from the same sync. When they differ by a cent or more (a buy or sell the broker never sent as a transaction, say), it posts one 'Balance adjustment (invested cash)' entry for the difference, which is neither spending nor income. Turning this off stops future adjustments; past ones stay.",
         ));
     }
     if admin && detail["holdings_source"] == "manual" {
@@ -647,6 +651,10 @@ pub struct Options {
     entries: BTreeSet<usize>,
     bank: BTreeSet<usize>,
     rule: merge::Rule,
+    /// A bank account's Reconcile (L134).
+    reconcile: Option<reconcile::Reconcile>,
+    /// The server is of the release before that sheet: Reconcile is the statement form.
+    older: bool,
     asking: Option<Asking>,
     ask_cancel: FocusHandle,
     focus: FocusHandle,
@@ -690,6 +698,8 @@ impl Options {
             entries: BTreeSet::new(),
             bank: BTreeSet::new(),
             rule: Default::default(),
+            reconcile: None,
+            older: false,
             asking: None,
             ask_cancel: cx.focus_handle(),
             focus: cx.focus_handle(),
@@ -937,6 +947,13 @@ impl Options {
     fn build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.built = true;
         self.rows.clear();
+        if self.task == Task::Reconcile
+            && !self.older
+            && reconcile::applies(self.detail["type"].as_str().unwrap_or_default())
+        {
+            self.start_reconcile(window, cx);
+            return;
+        }
         for s in self.specs() {
             let initial = self.initial(&s);
             let control = match s.kind {
@@ -1291,6 +1308,20 @@ impl Options {
         });
     }
 
+    /// Give the focus back when the sheet closes after its change was made (`fallback`: the
+    /// page's own). The server's answer comes without a window, so the page that shows the sheet
+    /// calls this; without it the focus stays in the sheet that is gone and no key works.
+    pub fn give_focus_back(
+        &mut self,
+        fallback: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus.contains_focused(window, cx) || window.focused(cx).is_none() {
+            self.back.restore(fallback, window, cx);
+        }
+    }
+
     fn finish(
         &mut self,
         said: Option<String>,
@@ -1335,7 +1366,7 @@ impl Options {
                         || value["account_id"] != this.id
                         || value["entries"].as_array().is_none_or(Vec::is_empty))
                 {
-                    this.problem = Some("The server returned an incomplete merge preview. Check your selection and preview again.".into());
+                    this.problem = Some("The server returned an incomplete match preview. Check your selection and preview again.".into());
                     cx.notify();
                     return;
                 }
@@ -1702,11 +1733,11 @@ fn previewed(task: Task, r: &Value, currency: &str) -> Vec<String> {
             let n = r["entries"].as_array().map_or(0, Vec::len);
             let count = r["rows"].as_array().map_or(0, Vec::len);
             if r["kind"] == "kept" {
-                lines.push(format!("{} stay as recorded without waiting for a bank row. Unmerge in the split editor reverses Keep.", v::plural(n as i64, "split entry", "split entries")));
+                lines.push(format!("{} stay as recorded without waiting for a bank transaction. Undo Keep in the split editor reverses it.", v::plural(n as i64, "split entry", "split entries")));
             } else if n > 0 {
                 lines.push(format!(
                     "{} become the record for {}. The entries leave this register.",
-                    v::plural(count as i64, "bank row", "bank rows"),
+                    v::plural(count as i64, "bank transaction", "bank transactions"),
                     v::plural(n as i64, "split entry", "split entries")
                 ));
             }
@@ -1753,32 +1784,14 @@ fn said(task: Task, r: &Value, detail: &Value, deleted: bool) -> Option<String> 
                 v::money_signed(gain, currency)
             )
         }
-        Task::Reconcile => {
-            let adjustment = r["adjustment"].as_str().unwrap_or("0");
-            let mut s = if v::sign(adjustment) == 0 {
-                "Reconciled: the register already matched the statement.".to_string()
-            } else {
-                format!(
-                    "Reconciled: an adjustment of {} on {}.",
-                    v::money_signed(adjustment, currency),
-                    v::date_opt(r["as_of"].as_str())
-                )
-            };
-            if let Some(n) = r["rows_cleared"].as_u64().filter(|n| *n > 0) {
-                s.push_str(&format!(
-                    " {} marked cleared.",
-                    v::plural(n as i64, "row", "rows")
-                ));
-            }
-            s
-        }
+        Task::Reconcile => reconciled(r, currency),
         Task::StartingBalance => format!(
             "Starting balance set: {} on {}.",
             v::money(r["amount"].as_str(), currency),
             v::date_opt(r["entry_date"].as_str())
         ),
         Task::Merge if r["kind"] == "kept" => "Kept as recorded.".into(),
-        Task::Merge => "Merged.".into(),
+        Task::Merge => "Matched.".into(),
         Task::Terms if deleted => "Loan terms deleted.".into(),
         Task::Terms => "Loan terms saved.".into(),
         Task::Rate if deleted => "Rate change deleted.".into(),
@@ -1794,6 +1807,29 @@ fn said(task: Task, r: &Value, detail: &Value, deleted: bool) -> Option<String> 
         | Task::Type => "Saved.".into(),
         _ => return None,
     })
+}
+
+/// A finished reconcile through the statement form (a brokerage's cash, a server of the release
+/// before): the adjustment, if one was posted; then the rows it marked. The sheet that ticks
+/// transactions has the web dialog's words (`reconcile::result_words`).
+fn reconciled(r: &Value, currency: &str) -> String {
+    let adjustment = r["adjustment"].as_str().unwrap_or("0");
+    let mut s = if v::sign(adjustment) == 0 {
+        "Reconciled: the register already matched the statement.".to_string()
+    } else {
+        format!(
+            "Reconciled: an adjustment of {} on {}.",
+            v::money_signed(adjustment, currency),
+            v::date_opt(r["as_of"].as_str())
+        )
+    };
+    if let Some(n) = r["rows_cleared"].as_u64().filter(|n| *n > 0) {
+        s.push_str(&format!(
+            " {} marked cleared.",
+            v::plural(n as i64, "row", "rows")
+        ));
+    }
+    s
 }
 
 // ---- Drawing -----------------------------------------------------------------------------------
@@ -2120,6 +2156,9 @@ impl Render for Options {
         if !self.waiting && !self.built {
             self.build(window, cx);
         }
+        if self.reconcile.is_some() {
+            return self.reconcile_sheet(window, cx);
+        }
         let title = self.task.title(&self.detail);
         let name = plain(&self.detail["name"]);
         let mut sheet = Sheet::new("account-sheet", title.clone())
@@ -2268,7 +2307,7 @@ impl Options {
         if self.preview.is_some() {
             return match self.task {
                 Task::Dispose => "Close asset".into(),
-                Task::Merge => "Merge".into(),
+                Task::Merge => "Match".into(),
                 Task::Reconcile => "Reconcile".into(),
                 _ => "Save".into(),
             };
@@ -2305,7 +2344,7 @@ mod tests {
         };
         assert_eq!(
             names(
-                json!({"type": "checking", "min_balance": null, "closed_at": null, "hidden_at": null, "connection_id": null}),
+                json!({"type": "checking", "min_balance": null, "closed_at": null, "hidden_at": null, "feed_provider": null}),
                 false
             ),
             [
@@ -2313,13 +2352,13 @@ mod tests {
                 "Account type…",
                 "Set minimum balance…",
                 "Reconcile…",
-                "Merge split entries…",
+                "Match split entries…",
                 "Hide",
                 "Close account…"
             ]
         );
         let card = names(
-            json!({"type": "credit_card", "credit_limit": "5000", "connection_id": "c", "hidden_at": "x", "closed_at": null}),
+            json!({"type": "credit_card", "credit_limit": "5000", "feed_provider": "simplefin", "hidden_at": "x", "closed_at": null}),
             true,
         );
         assert!(card.contains(&"Change credit limit…".into()));
@@ -2328,7 +2367,7 @@ mod tests {
         assert!(card.contains(&"Unhide".into()));
         // Bank feed settings only for an administrator, as the web.
         let card = names(
-            json!({"type": "credit_card", "connection_id": "c", "closed_at": null}),
+            json!({"type": "credit_card", "feed_provider": "simplefin", "closed_at": null}),
             false,
         );
         assert!(!card.contains(&"Bank feed settings…".into()));

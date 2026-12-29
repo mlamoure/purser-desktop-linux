@@ -314,7 +314,7 @@ impl SearchPage {
             .child(tag(
                 "transactions-review",
                 controls::toggle_chip("transactions-review", review_label, review)
-                    .tooltip("A bank-sync row with no category, or a reconciliation adjustment nobody has explained or accepted.")
+                    .tooltip("A bank transaction with no category, or a reconciliation adjustment nobody has explained or accepted.")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_filter("needs_review", if review { "" } else { "true" }, cx)
                     })),

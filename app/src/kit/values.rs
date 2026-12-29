@@ -15,7 +15,7 @@
 //! assert_eq!(v::money(Some("284704.3500"), "USD"), "$284,704.35");
 //! assert_eq!(v::units("30.0000000000"), "30");
 //! assert_eq!(v::return_percent("23.7807"), "23.78%");
-//! assert_eq!(v::share_of("3073.58", "5293.16").unwrap().label, "58%");
+//! assert_eq!(v::share_percent(Some(58), "3073.58").unwrap().label, "58%");
 //! assert_eq!(v::change("-46.30", "November"), "$46.30 less than November");
 //! assert_eq!(v::choice(v::LOT_METHODS, Some("fifo")), "First in, first out");
 //! assert_eq!(v::humanize("when_certain"), "When certain");
@@ -27,6 +27,27 @@ use crate::money::Amount;
 use rust_decimal::{Decimal, RoundingStrategy};
 use std::collections::HashMap;
 use std::str::FromStr as _;
+
+/// A text that came from somewhere else (an error, a person's note), ended as a sentence: a full
+/// stop, unless it already ends in one or in another end mark.
+pub fn full_stop(text: &str) -> String {
+    let text = text.trim_end();
+    if text.is_empty() || text.ends_with(['.', '!', '?', '…']) {
+        text.into()
+    } else {
+        format!("{text}.")
+    }
+}
+
+/// Texts spoken one after another as sentences, the empty ones left out.
+pub fn sentences<S: AsRef<str>>(texts: impl IntoIterator<Item = S>) -> String {
+    texts
+        .into_iter()
+        .map(|t| full_stop(t.as_ref().trim()))
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 /// What a missing value shows.
 pub const MISSING: &str = "—";
@@ -408,23 +429,6 @@ pub fn share_percent(pct: Option<i64>, part: &str) -> Option<Share> {
     })
 }
 
-/// A part's share of a positive whole in whole percent, half up, exactly (the web's `shareOf`):
-/// `None` when the whole is not positive; a negative part is 0%.
-pub fn share_of(part: &str, whole: &str) -> Option<Share> {
-    let w = decimal(whole).filter(|w| *w > Decimal::ZERO)?;
-    let p = decimal(part)?;
-    let pct = if p < Decimal::ZERO {
-        0
-    } else {
-        let exact = p.checked_mul(Decimal::from(100))?.checked_div(w)?;
-        exact
-            .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero)
-            .try_into()
-            .unwrap_or(i64::MAX)
-    };
-    share_percent(Some(pct), part)
-}
-
 /// A change from the period before, as a sentence (the web's `changeWords`): "$46.30 more
 /// than November", "$18.20 less than November", "the same as November".
 pub fn change(diff: &str, previous_name: &str) -> String {
@@ -440,16 +444,6 @@ pub fn change(diff: &str, previous_name: &str) -> String {
     } else {
         format!("{amount} more than {previous_name}")
     }
-}
-
-/// The exact difference `current - previous` of two server totals, as a decimal string, for a
-/// change the server does not send (the web's `moneyDifference`).
-pub fn difference(current: &str, previous: &str) -> Option<String> {
-    Some(
-        decimal(current)?
-            .checked_sub(decimal(previous)?)?
-            .to_string(),
-    )
 }
 
 /// "1 transaction", "3 transactions".
@@ -696,13 +690,9 @@ mod tests {
 
     #[test]
     fn shares() {
-        let s = share_of("3073.58", "5293.16").unwrap();
+        let s = share_percent(Some(58), "3073.58").unwrap();
         assert_eq!((s.label.as_str(), s.width), ("58%", 58));
-        assert_eq!(share_of("1", "1000").unwrap().label, "<1%");
-        assert_eq!(share_of("-5", "100").unwrap().label, "0%");
-        assert_eq!(share_of("5", "0"), None);
-        assert_eq!(share_of("5", "-10"), None);
-        assert_eq!(share_of("150", "100").unwrap().width, 100);
+        assert_eq!(share_percent(Some(150), "150").unwrap().width, 100);
         assert_eq!(share_percent(Some(0), "0.01").unwrap().label, "<1%");
         assert_eq!(share_percent(Some(0), "0").unwrap().label, "0%");
         assert_eq!(share_percent(None, "1"), None);
@@ -717,8 +707,6 @@ mod tests {
             change("-3116.08", "the period before"),
             "$3,116.08 less than the period before"
         );
-        assert_eq!(difference("10.50", "12.75").as_deref(), Some("-2.25"));
-        assert_eq!(difference("x", "1"), None);
         assert_eq!(plural(1, "transaction", "transactions"), "1 transaction");
         assert_eq!(plural(0, "transaction", "transactions"), "0 transactions");
     }
@@ -747,6 +735,18 @@ mod tests {
         assert_eq!(
             names.with_parents("expenses.travel.air_fare"),
             "Travel › Air fare"
+        );
+    }
+
+    #[test]
+    fn a_sentence_ends_once() {
+        assert_eq!(full_stop("it took too long"), "it took too long.");
+        for ended in ["Is it up to date?", "Done.", "No!", "Loading…", ""] {
+            assert_eq!(full_stop(ended), ended);
+        }
+        assert_eq!(
+            sentences(["Bank text: SHOP 12", "", "as of Dec 24, 2026.", "Why?"]),
+            "Bank text: SHOP 12. as of Dec 24, 2026. Why?"
         );
     }
 }

@@ -305,7 +305,10 @@ impl InvestmentsPage {
                 self.error = None;
             }
             (Read::Portfolio, Err(e)) => {
-                self.error = Some(format!("Could not load the holdings. {e}"));
+                self.error = Some(format!(
+                    "Could not load the holdings. {}",
+                    crate::kit::notice::read_failure(e)
+                ));
             }
             (Read::Summary, Ok(v)) => self.summary = v.clone(),
             (Read::Positions, Ok(v)) => self.history = v.clone(),

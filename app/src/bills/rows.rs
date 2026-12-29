@@ -257,6 +257,7 @@ pub fn amount_basis_label(basis: &str) -> String {
         "statement" => "statement balance".into(),
         "statement_close" => "closed statement".into(),
         "cycle_projection" => "next statement (projected)".into(),
+        "cycle_to_date" => "spending so far".into(),
         "statement_average" => "average statement".into(),
         "same_cycle_last_year" => "same statement last year".into(),
         other => other.replace('_', " "),
@@ -411,7 +412,9 @@ pub fn basis_badge(i: &Instance) -> Option<String> {
         "counterparty_balance" => Some("current balance".into()),
         "statement_close" => Some("closed statement".into()),
         "cycle_projection" => Some("projected statement".into()),
-        "statement_average" | "same_cycle_last_year" => Some(amount_basis_label(&i.basis)),
+        "cycle_to_date" | "statement_average" | "same_cycle_last_year" => {
+            Some(amount_basis_label(&i.basis))
+        }
         _ => None,
     }
 }
@@ -552,6 +555,19 @@ mod tests {
             lines[2],
             "Original estimate: -$95.00 on Jan 4, 2027 · the card's statement cycle"
         );
+    }
+
+    #[test]
+    fn spending_so_far_is_named_wherever_an_amount_says_its_basis() {
+        assert_eq!(amount_basis_label("cycle_to_date"), "spending so far");
+        let i: Instance = serde_json::from_value(serde_json::json!({
+            "transaction_id": "t1", "amount": "-310.25", "basis": "cycle_to_date",
+            "date": "2027-01-25", "occurrence_date": "2027-01-25", "overdue": false,
+            "pinned": false, "status": "expected"
+        }))
+        .unwrap();
+        assert_eq!(basis_badge(&i).as_deref(), Some("spending so far"));
+        assert!(occurrence_spoken(&i).contains("spending so far"));
     }
 
     pub fn schedule(id: &str, account: &str) -> Schedule {

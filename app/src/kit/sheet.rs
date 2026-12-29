@@ -3,7 +3,8 @@
 //!
 //! What every sheet does, so no form has to remember it:
 //! - its title names what it changes ("Add transaction · Checking");
-//! - the body scrolls; the footer (its notes, the error, Save and Cancel in the desktop's order,
+//! - the body scrolls (or, with [`Sheet::list`], a list at its end does, under parts that stay
+//!   in view); the footer (its notes, the error, Save and Cancel in the desktop's order,
 //!   `kit::dialog::buttons`) stays in view;
 //! - Ctrl+Enter saves (the `Send` command) and Esc cancels (`Dismiss`), from any field in it;
 //!   Enter in a text field the form lists in [`Sheet::next_on_enter`] moves to the next control;
@@ -42,7 +43,7 @@
 use crate::appearance::{hsla, tokens};
 use crate::commands::{Dismiss, Send};
 use crate::kit::controls::{self, Kind};
-use crate::kit::dialog::buttons;
+use crate::kit::dialog::buttons_with;
 use crate::kit::field::tag;
 use crate::kit::notice::{self, Notice};
 use crate::ui::{self, PressExt as _};
@@ -99,9 +100,11 @@ pub struct Sheet {
     focus: Option<FocusHandle>,
     scroll: Option<ScrollHandle>,
     body: Vec<AnyElement>,
+    list: Option<AnyElement>,
     notes: Vec<AnyElement>,
     error: Option<SharedString>,
     save: Option<(SharedString, bool, bool)>,
+    other: Option<(SharedString, bool, Handler)>,
     /// The action closes or ends something (Close account): the destructive button.
     destructive: bool,
     cancel: SharedString,
@@ -128,9 +131,11 @@ impl Sheet {
             focus: None,
             scroll: None,
             body: Vec::new(),
+            list: None,
             notes: Vec::new(),
             error: None,
             save: None,
+            other: None,
             destructive: false,
             cancel: "Cancel".into(),
             on_save: None,
@@ -179,6 +184,13 @@ impl Sheet {
         self
     }
 
+    /// A list that ends the body and takes the height the other parts leave. It scrolls by itself
+    /// (`kit::table::Table::scroll`) and they stay in view.
+    pub fn list(mut self, el: impl IntoElement) -> Self {
+        self.list = Some(el.into_any_element());
+        self
+    }
+
     /// A line in the footer above the buttons: the form's summary, what blocks saving.
     pub fn note(mut self, el: impl IntoElement) -> Self {
         self.notes.push(el.into_any_element());
@@ -202,6 +214,19 @@ impl Sheet {
 
     pub fn save(mut self, label: impl Into<SharedString>, enabled: bool, busy: bool) -> Self {
         self.save = Some((label.into(), enabled, busy));
+        self
+    }
+
+    /// A second way to finish, a standard button between Save and Cancel (`{id}-other`): its
+    /// words, whether it can be pressed now and what it does. As Save's, its handler must ignore
+    /// a press while it is switched off.
+    pub fn other(
+        mut self,
+        label: impl Into<SharedString>,
+        enabled: bool,
+        f: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.other = Some((label.into(), enabled, Rc::new(f)));
         self
     }
 
@@ -288,6 +313,21 @@ impl Sheet {
             )
             .into_any_element()
         });
+        let other = self.other.clone().map(|(words, enabled, f)| {
+            // Another element id while switched off, as Save.
+            let oid = if enabled {
+                format!("{prefix}-other")
+            } else {
+                format!("{prefix}-other-off")
+            };
+            tag(
+                oid.clone(),
+                controls::button(oid, words, Kind::Standard)
+                    .disabled(!enabled)
+                    .on_press(move |w, cx| f(w, cx)),
+            )
+            .into_any_element()
+        });
         let cancel = {
             let f = on_cancel.clone();
             let cid = format!("{prefix}-cancel");
@@ -326,7 +366,7 @@ impl Sheet {
             .border_color(hsla(t.border))
             .children(self.notes)
             .children(error)
-            .child(buttons(action, cancel));
+            .child(buttons_with(action, other, cancel));
         let header = div()
             .flex_none()
             .flex()
@@ -359,16 +399,24 @@ impl Sheet {
             .id(SharedString::from(body_id))
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
             .px_4()
-            .py_2()
-            .child(div().flex().flex_col().gap_3().children(self.body));
+            .py_2();
+        let parts = div().flex().flex_col().gap_3().children(self.body);
+        body = match self.list {
+            None => body.overflow_y_scroll().child(parts),
+            Some(list) => body
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(parts.flex_none())
+                .child(div().flex_1().min_h_0().flex().flex_col().child(list)),
+        };
         if let Some(s) = &self.scroll {
             body = body.track_scroll(s);
         }
         let id = self.id.clone();
         let sel = id.to_string();
-        let (save_key, cancel_key) = (on_save, on_cancel);
+        let (save_key, cancel_key) = (on_save.clone(), on_cancel);
         let fields = self.fields;
         let mut sheet = div()
             .id(id)
@@ -377,6 +425,16 @@ impl Sheet {
             .aria_label(label)
             .on_action(move |_: &Dismiss, w, cx| cancel_key(w, cx))
             .on_action(move |_: &Send, w, cx| save_key(w, cx))
+            // The Send command's key belongs to text fields; here it saves from a list, a button
+            // or the sheet itself too. In a field the command has already taken the key.
+            .on_key_down(move |ev: &gpui::KeyDownEvent, w, cx| {
+                if ev.keystroke.key == "enter"
+                    && ev.keystroke.modifiers == gpui::Modifiers::control()
+                {
+                    cx.stop_propagation();
+                    on_save(w, cx);
+                }
+            })
             .capture_key_down(move |ev: &gpui::KeyDownEvent, w, cx| {
                 let m = ev.keystroke.modifiers;
                 let plain = !(m.control || m.alt || m.shift || m.platform);
@@ -398,7 +456,14 @@ impl Sheet {
         }
         sheet = match self.placement {
             Placement::Beside => sheet.h_full(),
-            Placement::OverPage => sheet.absolute().top_0().right_0().bottom_0().shadow_lg(),
+            // Never wider than the page it lies over.
+            Placement::OverPage => sheet
+                .max_w_full()
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .shadow_lg(),
         };
         sheet.child(header).child(body).child(footer)
     }

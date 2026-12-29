@@ -380,15 +380,16 @@ impl Model {
             Panel::Pick { rows, cursor, .. } => {
                 let mut p = PanelView::new("Pick the right one");
                 p.lines.push(muted(
-                    "Posted rows on the account within ten days of the scheduled date.",
+                    "Posted bank transactions on the account within ten days of the scheduled date.",
                 ));
                 match rows {
                     Load::Ready(rows) => {
                         if rows.is_empty() {
-                            p.lines
-                                .push(line("No posted row on the account is close enough."));
+                            p.lines.push(line(
+                                "No posted bank transaction on the account is close enough.",
+                            ));
                         }
-                        p.choices_label = "Posted rows".into();
+                        p.choices_label = "Posted bank transactions".into();
                         p.choices = rows
                             .iter()
                             .map(|r| Choice {
@@ -417,7 +418,7 @@ impl Model {
                         p.actions
                             .push(act(ActId::PanelRetry, "Retry", Style::Outline));
                     }
-                    _ => p.busy = Some("Loading posted rows…".into()),
+                    _ => p.busy = Some("Loading posted bank transactions…".into()),
                 }
                 p.actions
                     .push(act(ActId::PanelCancel, "Cancel", Style::Ghost));
@@ -533,11 +534,11 @@ impl Model {
         };
         let key = format!("m:{}:{combination}", g.account_id);
         let busy = self.busy.contains(&key);
-        let mut p = PanelView::new(format!("Merge split entries on {}", g.account_name));
+        let mut p = PanelView::new(format!("Match split entries on {}", g.account_name));
         p.lines.push(muted(
-            "Tick the split entries and the bank rows that match them; both sides add up to the \
-             same amount. The bank rows become the record on this account, on the bank's dates, \
-             and list the entries they cover. Unmerge undoes it.",
+            "Tick the split entries and the bank transactions that match them; both sides add up to the \
+             same amount. The bank transactions become the record on this account, on the bank's dates, \
+             and list the entries they cover. You can undo the match later.",
         ));
         for (i, e) in g.entries.iter().enumerate() {
             p.checks.push(Check {
@@ -555,7 +556,7 @@ impl Model {
         for (i, r) in g.rows.iter().enumerate() {
             p.checks.push(Check {
                 label: format!(
-                    "Bank row: {} {} {} {}",
+                    "Bank transaction: {} {} {} {}",
                     words::date(&r.date),
                     r.description.clone().unwrap_or_default(),
                     money(Some(&r.amount)),
@@ -572,7 +573,7 @@ impl Model {
         let ready = ne > 0 && nr > 0;
         let agree = et == rt;
         let mut status = format!(
-            "Split entries {} · Bank rows {}",
+            "Split entries {} · Bank transactions {}",
             money(Some(&words::dec_string(et))),
             money(Some(&words::dec_string(rt)))
         );
@@ -599,12 +600,12 @@ impl Model {
         let previewed = preview.as_ref().filter(|_| *preview_key == current);
         if let Some(r) = previewed {
             p.lines.push(line(format!(
-                "Merging makes {} the record on this account{}, {}, covering {}. The entries leave \
+                "Matching makes {} the record on this account{}, {}, covering {}. The entries leave \
                  this register and are listed on the record.",
                 if r.rows.len() == 1 {
-                    "the bank row".to_string()
+                    "the bank transaction".to_string()
                 } else {
-                    format!("the {} bank rows", r.rows.len())
+                    format!("the {} bank transactions", r.rows.len())
                 },
                 r.date
                     .as_deref()
@@ -631,11 +632,11 @@ impl Model {
                 },
             )
             .enabled(ready && !busy)
-            .hint("Tick at least one split entry and one bank row"),
+            .hint("Tick at least one split entry and one bank transaction"),
         );
         if previewed.is_some() {
             p.actions
-                .push(act(ActId::PanelMerge, "Merge", Style::Primary).enabled(!busy));
+                .push(act(ActId::PanelMerge, "Match", Style::Primary).enabled(!busy));
         }
         p.actions
             .push(act(ActId::PanelCancel, "Cancel", Style::Ghost));

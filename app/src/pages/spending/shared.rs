@@ -1,6 +1,8 @@
 //! Each read lives exactly as long as its report filters. Replacing a watch
 //! invalidates late responses, including those from a previous sign-in.
 use crate::{
+    kit::notice::{self, Notice},
+    net::NetError,
     reads,
     shell::state::AppState,
     ui::{self, PressExt as _},
@@ -75,14 +77,26 @@ impl Data {
             .and_then(|r| r.as_ref().ok())
             .unwrap_or(&Value::Null)
     }
-    pub fn errors(&self) -> Vec<String> {
-        self.data
-            .values()
-            .filter_map(|r| r.as_ref().err().map(ToString::to_string))
-            .collect()
+    /// What the page says about its failed reads, under `id`: `sentence` for each with the raw
+    /// text, and once for all of them that the server cannot be reached.
+    pub fn problems(&self, id: &str, sentence: &'static str) -> Vec<Notice> {
+        let mut out = Vec::new();
+        let mut unreachable = false;
+        for e in self.data.values().filter_map(|r| r.as_ref().err()) {
+            let (words, raw) = match e {
+                NetError::Unreachable(_) if unreachable => continue,
+                NetError::Unreachable(_) => {
+                    unreachable = true;
+                    notice::error_sentence(e)
+                }
+                _ => (sentence.to_string(), e.to_string()),
+            };
+            out.push(Notice::error(format!("{id}-{}", out.len()), words).details(raw));
+        }
+        out
     }
     /// Read `k`'s failure, if its last answer was one.
-    pub fn error(&self, k: &str) -> Option<&crate::net::NetError> {
+    pub fn error(&self, k: &str) -> Option<&NetError> {
         self.data.get(k).and_then(|r| r.as_ref().err())
     }
     /// Set read `k`'s answer, as the read would (tests).

@@ -543,7 +543,7 @@ impl SearchPage {
         let names = self.names.clone();
         let core = |t: &Tx| {
             let t = self.prepare(t);
-            t.row(&search::row_view(&t, &names, "USD").name)
+            t.row(&search::row_view(&t, &names, "USD", false).name)
         };
         let mut merge = live::glow::Merge {
             added: change.added.clone(),
@@ -699,6 +699,13 @@ impl SearchPage {
         Some((a.id.clone(), a.name.clone(), currency))
     }
 
+    /// Nothing on the row's account is known to wait for a bank row.
+    fn no_feed(&self, t: &Tx) -> bool {
+        self.accounts
+            .iter()
+            .any(|a| Some(&a.path) == t.account_path.as_ref() && !a.sends_own_rows())
+    }
+
     fn currency_of(&self, t: &Tx, cx: &App) -> String {
         self.account_of(t, cx)
             .map(|(_, _, c)| c)
@@ -718,7 +725,7 @@ impl SearchPage {
 
     fn shown_row(&self, row: &Tx, cx: &App) -> (Tx, RowView) {
         let t = self.prepare(row);
-        let v = search::row_view(&t, &self.names, &self.currency_of(&t, cx));
+        let v = search::row_view(&t, &self.names, &self.currency_of(&t, cx), self.no_feed(&t));
         (t, v)
     }
 

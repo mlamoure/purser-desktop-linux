@@ -193,7 +193,55 @@ pub struct AssetKind {
     pub kind: Option<String>,
 }
 
+/// Whether an account answer (`GET /accounts/{id}`, `GET /accounts`) has a bank feed: only its
+/// `feed_provider` says so. `connection_id` is null for a sign-in without the administrator's
+/// scope, and an account without a feed has clearing marks and a `register_balance` too.
+pub fn has_feed(account: &Value) -> bool {
+    account["feed_provider"]
+        .as_str()
+        .is_some_and(|p| !p.is_empty())
+}
+
+/// Whether an entry on an account waits for that account's own bank row: it has a feed, and is
+/// not a loan or property, whose feed reports a balance (the web's `sendsOwnRows`; server
+/// decisions 406 and 469).
+fn sends_own_rows(fed: bool, account_type: &str) -> bool {
+    fed && !matches!(account_type, "loan" | "property")
+}
+
+/// The account types whose transactions are cleared one by one: Reconcile lists them.
+pub fn clears(account_type: &str) -> bool {
+    matches!(
+        account_type,
+        "checking" | "savings" | "cash" | "credit_card"
+    )
+}
+
+/// An open account of those types without a bank feed: a transaction there is cleared once a
+/// person marks it (server #1665).
+pub fn cleared_by_hand(account: &Value) -> bool {
+    clears(account["type"].as_str().unwrap_or_default())
+        && account["closed_at"].is_null()
+        && !has_feed(account)
+}
+
 impl AccountDetail {
+    /// [`has_feed`] of the typed answer.
+    pub fn has_feed(&self) -> bool {
+        self.feed_provider.as_deref().is_some_and(|p| !p.is_empty())
+    }
+
+    /// [`sends_own_rows`] of the typed answer.
+    pub fn sends_own_rows(&self) -> bool {
+        sends_own_rows(self.has_feed(), &self.account_type)
+    }
+
+    /// A loan or property with a feed: an entry there waits for no bank row, and stays pending
+    /// so that one can still match it (the web's `staysPending`; server decision 469).
+    pub fn stays_pending(&self) -> bool {
+        self.has_feed() && !self.sends_own_rows()
+    }
+
     pub fn currency(&self) -> &str {
         self.currency.as_deref().unwrap_or("USD")
     }
@@ -208,6 +256,8 @@ impl AccountDetail {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct BankSnapshot {
+    /// "ok", or why there is no usable online balance ("not_connected": no bank feed).
+    pub status: String,
     pub balance: Option<String>,
     pub balance_at: Option<String>,
     pub balance_date: Option<String>,
@@ -433,11 +483,61 @@ pub struct Named {
     pub account_type: String,
     pub is_virtual: bool,
     pub closed_at: Option<String>,
-    pub connection_id: Option<String>,
+    /// Who sends its transactions; `None` without a bank feed.
+    pub feed_provider: Option<String>,
+}
+
+impl Named {
+    /// [`has_feed`] of the typed answer.
+    pub fn has_feed(&self) -> bool {
+        self.feed_provider.as_deref().is_some_and(|p| !p.is_empty())
+    }
+
+    /// [`sends_own_rows`] of the typed answer.
+    pub fn sends_own_rows(&self) -> bool {
+        sends_own_rows(self.has_feed(), &self.account_type)
+    }
+
+    /// As [`AccountDetail::stays_pending`].
+    pub fn stays_pending(&self) -> bool {
+        self.has_feed() && !self.sends_own_rows()
+    }
 }
 
 /// A list read that answers a bare array or a page (`{"items": [...]}`).
 pub fn list<T: for<'de> Deserialize<'de>>(v: &Value) -> Vec<T> {
     let items = v.get("items").unwrap_or(v);
     serde_json::from_value(items.clone()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// #1665: only `feed_provider` says an account has a bank feed.
+    #[test]
+    fn an_account_is_cleared_by_hand_without_a_feed_provider() {
+        let account = |kind: &str| json!({"type": kind, "feed_provider": null, "closed_at": null});
+        for kind in ["checking", "savings", "cash", "credit_card"] {
+            assert!(cleared_by_hand(&account(kind)), "{kind}");
+        }
+        for kind in ["brokerage", "loan", "property", ""] {
+            assert!(!cleared_by_hand(&account(kind)), "{kind}");
+        }
+        let mut a = account("savings");
+        // Marks and figures say nothing about a feed.
+        a["bank_snapshot"] = json!({"status": "not_connected", "register_balance": {}});
+        assert!(cleared_by_hand(&a));
+        a["closed_at"] = json!("2026-09-01T00:00:00Z");
+        assert!(!cleared_by_hand(&a));
+        // A sign-in without the administrator's scope reads no connection.
+        let mut fed = account("checking");
+        fed["feed_provider"] = json!("simplefin");
+        fed["connection_id"] = Value::Null;
+        assert!(has_feed(&fed) && !cleared_by_hand(&fed));
+        let detail: AccountDetail = serde_json::from_value(fed.clone()).unwrap();
+        let named: Named = serde_json::from_value(fed).unwrap();
+        assert!(detail.has_feed() && named.has_feed());
+    }
 }

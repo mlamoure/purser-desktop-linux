@@ -472,6 +472,59 @@ fn recent_keeps_the_selected_row_in_view_on_a_short_window(cx: &mut TestAppConte
     }
 }
 
+/// Issue #32: Recent transactions in a list too narrow for its five columns puts the category and
+/// the account under the payee, so the amount stays whole and on the card (L111).
+#[gpui::test]
+fn recent_keeps_its_amounts_on_the_card_in_a_narrow_window(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    for (width, stacked) in [
+        (1600., false),
+        (1000., true),
+        (913., true),
+        (900., true),
+        (640., true),
+    ] {
+        app.cx
+            .simulate_resize(gpui::size(gpui::px(width), gpui::px(700.)));
+        app.cx.run_until_parked();
+        // The app draws once more when the width calls for the other layout.
+        app.cx.update(|window, cx| window.draw(cx).clear(cx));
+        app.cx.run_until_parked();
+        let card = app.cx.debug_bounds("overview-recent").expect("the card");
+        for ix in 0..app.labels().1.len() {
+            let mut at = |cell: &str| {
+                let name = format!("overview-recent-{cell}{ix}");
+                let selector: &'static str = Box::leak(name.into_boxed_str());
+                app.cx.debug_bounds(selector)
+            };
+            let row = at("").expect("a recent row");
+            let amount = at("amount-").expect("its amount");
+            let account = at("account-").expect("its account");
+            assert!(
+                amount.right() <= row.right() && row.right() <= card.right(),
+                "at {width}: the amount {amount:?} runs past its row {row:?} on {card:?}"
+            );
+            assert!(
+                account.right() <= amount.left(),
+                "at {width}: the account {account:?} runs into the amount {amount:?}"
+            );
+            if let Some(category) = at("category-") {
+                assert!(
+                    category.right() <= account.left() || category.bottom() <= account.top(),
+                    "at {width}: the category {category:?} runs into the account {account:?}"
+                );
+                assert_eq!(
+                    category.left() < gpui::px(PAYEE_LEFT) + row.left(),
+                    stacked,
+                    "at {width}: under the payee only where the columns do not fit"
+                );
+            }
+        }
+    }
+}
+/// Left of where a category column of its own starts: the date, the payee's least width.
+const PAYEE_LEFT: f32 = 200.;
+
 #[gpui::test]
 fn a_recent_splits_card_opens_from_the_keyboard_and_on_hover(cx: &mut TestAppContext) {
     let mut app = open(cx);
@@ -503,6 +556,27 @@ fn a_recent_splits_card_opens_from_the_keyboard_and_on_hover(cx: &mut TestAppCon
         .advance_clock(purser_desktop::pages::split_card::HOVER_OPEN);
     app.cx.run_until_parked();
     assert!(app.drawn("split-card"), "the hovered split's card");
+}
+
+/// The forecast line opens the account with the 30-day forecast it speaks of, as the web's
+/// `?forecast=30` (L135).
+#[gpui::test]
+fn the_forecast_line_opens_the_accounts_forecast(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    app.tab_to("coming");
+    app.keys("end enter");
+    let shell = app.shell.clone();
+    let (forecast, shown) = app.cx.update(|_, cx| {
+        let page = shell
+            .read(cx)
+            .page_view()
+            .downcast::<purser_desktop::pages::account::AccountPage>()
+            .expect("the account page");
+        let page = page.read(cx);
+        (page.chart_forecast(cx), page.chart_shown())
+    });
+    assert_eq!(forecast, Some(30));
+    assert!(shown);
 }
 
 /// L112: Needs attention on the Overview holds live reads of its own, which stop with the

@@ -217,7 +217,7 @@ pub(super) const COLUMNS: [(&str, &str); 16] = [
     ("open_lots", "Lots"),
     ("added", "You added"),
     ("period_gain", "Gain"),
-    ("paid_out", "Paid out"),
+    ("paid_out", "Dividends paid"),
     ("return", "Your return"),
     ("vs_benchmark_points", "vs benchmark"),
 ];

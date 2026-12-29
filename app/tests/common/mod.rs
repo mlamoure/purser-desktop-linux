@@ -67,6 +67,8 @@ pub struct State {
     pub expires_in: u64,
     /// The issuer discovery reports (defaults to the server's own address).
     pub issuer: Option<String>,
+    /// A status discovery answers with in place of the metadata.
+    pub discovery_status: Option<&'static str>,
     pub purser_version: Option<String>,
     serial: u32,
 }
@@ -126,6 +128,9 @@ pub async fn start() -> Mock {
                 let Some((method, path, headers, body)) = read_request(&mut tls).await else {
                     return;
                 };
+                if slow(&mut tls, &path).await {
+                    return;
+                }
                 let (status, json) = answer(&st, &origin, &method, &path, &headers, &body).await;
                 let body = json.to_string();
                 let resp = format!(
@@ -138,6 +143,59 @@ pub async fn start() -> Mock {
         }
     });
     Mock { base, ca, state }
+}
+
+/// How often [`slow`] sends the next piece, and how many there are.
+pub const PIECE_EVERY: Duration = Duration::from_millis(100);
+pub const PIECES: usize = 20;
+/// How long [`slow`]'s silent work takes.
+pub const WORK: Duration = Duration::from_millis(1200);
+
+/// The paths of the time limits' tests: a server that is slow, or silent, on an open connection.
+/// Its computer confirms every byte it gets, as a real one does.
+async fn slow<S: tokio::io::AsyncWrite + Unpin>(s: &mut S, path: &str) -> bool {
+    let body = serde_json::json!(vec!["a slow answer"; PIECES]).to_string();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    match path {
+        // Takes the request and says nothing more.
+        "/test/silent" => std::future::pending::<()>().await,
+        // Stops in the middle of the answer.
+        "/test/half" => {
+            let part = format!("{head}{}", &body[..body.len() / 2]);
+            s.write_all(part.as_bytes()).await.unwrap();
+            s.flush().await.unwrap();
+            std::future::pending::<()>().await
+        }
+        // Sends steadily, for longer than the app waits in silence.
+        "/test/pieces" => {
+            s.write_all(head.as_bytes()).await.unwrap();
+            for piece in body.as_bytes().chunks(body.len().div_ceil(PIECES)) {
+                if s.write_all(piece).await.is_err() || s.flush().await.is_err() {
+                    return true;
+                }
+                tokio::time::sleep(PIECE_EVERY).await;
+            }
+        }
+        // Works in silence, then answers.
+        "/import/csv/preview"
+        | "/categorize/ask"
+        | "/connections/sync"
+        | "/connections/c1/sync"
+        | "/connections/c1/refetch"
+        | "/prices/fetch"
+        | "/plaid/links/l1/poll"
+        | "/webhooks/deliver"
+        | "/test/work" => {
+            tokio::time::sleep(WORK).await;
+            let _ = s.write_all(format!("{head}{body}").as_bytes()).await;
+        }
+        _ => return false,
+    }
+    let _ = s.shutdown().await;
+    true
 }
 
 async fn read_request<S: tokio::io::AsyncRead + Unpin>(
@@ -203,6 +261,9 @@ async fn answer(
     match (method, path) {
         ("GET", "/.well-known/oauth-authorization-server") => {
             let s = st.lock().unwrap();
+            if let Some(status) = s.discovery_status {
+                return (status, serde_json::json!({"detail": "synthetic"}));
+            }
             let iss = s.issuer.clone().unwrap_or_else(|| origin.to_string());
             (
                 "200 OK",

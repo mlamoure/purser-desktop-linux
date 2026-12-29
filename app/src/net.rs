@@ -9,6 +9,7 @@ use crate::auth::{CLIENT_ID, ConnectLink, Trust};
 use crate::tls::PinProbe;
 use serde::Deserialize;
 use std::sync::OnceLock;
+use std::time::Duration;
 use url::Url;
 
 /// The network runtime: HTTP reads and the `/live` socket.
@@ -74,6 +75,7 @@ impl std::fmt::Display for NetError {
             NetError::Unreachable(e) => write!(f, "the server did not answer ({e})"),
             NetError::Unauthorized => f.write_str("the server no longer accepts this sign-in"),
             NetError::InvalidGrant(e) => write!(f, "signed out by the server ({e})"),
+            NetError::Status(s, body) if body.is_empty() => write!(f, "the server answered {s}"),
             NetError::Status(s, body) => write!(f, "the server answered {s}: {body}"),
             NetError::Other(e) => f.write_str(e),
         }
@@ -84,11 +86,58 @@ impl std::error::Error for NetError {}
 
 pub type NetResult<T> = Result<T, NetError>;
 
+/// How long the app waits for the server. No limit is on a whole request: one that is still
+/// receiving is never cut, however long it takes.
+#[derive(Clone, Copy, Debug)]
+pub struct Timeouts {
+    /// Opening a connection (name lookup, TCP and TLS).
+    pub connect: Duration,
+    /// The other end's computer has confirmed nothing for this long, not even the kernel's own
+    /// probes: the way there is lost. A server that is busy still confirms, so this cuts no slow
+    /// answer.
+    pub lost: Duration,
+    /// The connection is there and nothing of the answer (or of the rest of it) has come.
+    pub silent: Duration,
+    /// [`Timeouts::silent`] for a request the server says nothing during
+    /// ([`says_nothing_meanwhile`]).
+    pub patient: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Timeouts {
+            connect: Duration::from_secs(10),
+            lost: Duration::from_secs(30),
+            silent: Duration::from_secs(60),
+            patient: Duration::from_secs(900),
+        }
+    }
+}
+
+/// Requests the server answers only when all the work is done, which can take minutes: reading an
+/// import, asking the banks or the price provider one after another, asking the AI about each
+/// transaction, waiting for Plaid, sending the pending events to each receiver.
+fn says_nothing_meanwhile(path_and_query: &str) -> bool {
+    let path = path_and_query.split('?').next().unwrap_or_default();
+    path.starts_with("/import/")
+        || path == "/categorize/ask"
+        || path.starts_with("/config/ai/")
+        || path.starts_with("/plaid/")
+        || path == "/prices/fetch"
+        || path == "/webhooks/deliver"
+        || (path.starts_with("/connections")
+            && ["/sync", "/backfill", "/refetch"]
+                .iter()
+                .any(|work| path.ends_with(work)))
+}
+
 #[derive(Clone)]
 pub struct Server {
     pub base: Url,
     pub trust: Trust,
     client: reqwest::Client,
+    /// For [`says_nothing_meanwhile`]: reqwest has the silence limit on the client only.
+    patient: reqwest::Client,
     probe: PinProbe,
     /// System trust's authorities, for the live socket's own TLS connection.
     roots: Option<rustls::RootCertStore>,
@@ -167,26 +216,43 @@ impl Server {
 
     /// As [`Server::new`], with the authorities system trust uses given (the tests' own).
     pub fn with_roots(link: &ConnectLink, roots: Option<rustls::RootCertStore>) -> NetResult<Self> {
+        Self::with_timeouts(link, roots, Timeouts::default())
+    }
+
+    /// As [`Server::with_roots`], waiting this long (the tests' own are short).
+    pub fn with_timeouts(
+        link: &ConnectLink,
+        roots: Option<rustls::RootCertStore>,
+        timeouts: Timeouts,
+    ) -> NetResult<Self> {
         let probe = PinProbe::default();
         let roots = match link.trust {
             Trust::System => Some(roots.unwrap_or_else(rustls::RootCertStore::empty)),
             Trust::PurserCa(_) => None,
         };
         let tls = tls_config(link.trust, &probe, roots.as_ref())?;
-        let client = reqwest::Client::builder()
-            .use_preconfigured_tls(tls)
-            .https_only(true)
-            // Redirects could leave the server; the API does not use them.
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(60))
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|e| NetError::Other(e.to_string()))?;
+        let client = |silent: Duration| {
+            reqwest::Client::builder()
+                .use_preconfigured_tls(tls.clone())
+                .https_only(true)
+                // Redirects could leave the server; the API does not use them.
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(timeouts.connect)
+                // The kernel asks for the sign of life, also while an answer is awaited.
+                .tcp_keepalive(timeouts.lost / 2)
+                .tcp_keepalive_interval(timeouts.lost / 2)
+                .tcp_user_timeout(timeouts.lost)
+                .read_timeout(silent)
+                .user_agent(USER_AGENT)
+                .build()
+                .map_err(|e| NetError::Other(e.to_string()))
+        };
+        let (client, patient) = (client(timeouts.silent)?, client(timeouts.patient)?);
         Ok(Server {
             base: link.server.clone(),
             trust: link.trust,
             client,
+            patient,
             probe,
             roots,
         })
@@ -224,11 +290,26 @@ impl Server {
             .await
             .map_err(|e| self.failed(e))?;
         let status = resp.status().as_u16();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| NetError::Other(e.to_string()))?;
-        Ok((status, bytes.to_vec()))
+        Ok((status, self.body(resp).await?))
+    }
+
+    /// The whole answer. One that stops on the way is the connection's failure: nothing was wrong
+    /// with what the server said.
+    async fn body(&self, resp: reqwest::Response) -> NetResult<Vec<u8>> {
+        let bytes = resp.bytes().await.map_err(|e| match self.failed(e) {
+            NetError::Other(why) => NetError::Unreachable(why),
+            known => known,
+        })?;
+        Ok(bytes.to_vec())
+    }
+
+    /// The client for a request to `path_and_query`.
+    fn client_for(&self, path_and_query: &str) -> &reqwest::Client {
+        if says_nothing_meanwhile(path_and_query) {
+            &self.patient
+        } else {
+            &self.client
+        }
     }
 
     /// Classify a failed request.
@@ -280,23 +361,18 @@ impl Server {
         if !status.is_success() {
             return Err(if status.as_u16() == 404 {
                 NetError::Other(
-                    "this server does not offer sign-in for Purser apps: is it Purser, and is it \
-                     up to date?"
+                    "this server does not offer sign-in for Purser apps: check that it is Purser, \
+                     and that it is up to date"
                         .into(),
                 )
             } else {
                 NetError::Status(status.as_u16(), String::new())
             });
         }
-        let meta: Metadata = resp
-            .json()
-            .await
+        let meta: Metadata = serde_json::from_slice(&self.body(resp).await?)
             .map_err(|_| NetError::Other("this server's answer is not Purser's".into()))?;
         if !crate::auth::same_origin(&meta.issuer, self.base.as_str()) {
-            return Err(NetError::Other(format!(
-                "the server calls itself {}, not {}: check Purser's public address",
-                meta.issuer, self.base
-            )));
+            return Err(NetError::Other(another_address(&self.base, &meta.issuer)));
         }
         let endpoints = [
             Some(&meta.authorization_endpoint),
@@ -333,9 +409,7 @@ impl Server {
             .map_err(|e| self.failed(e))?;
         let status = resp.status();
         if status.is_success() {
-            return resp
-                .json()
-                .await
+            return serde_json::from_slice(&self.body(resp).await?)
                 .map_err(|e| NetError::Other(format!("the token answer did not read: {e}")));
         }
         let text = resp.text().await.unwrap_or_default();
@@ -426,7 +500,10 @@ impl Server {
             .base
             .join(path_and_query)
             .map_err(|e| NetError::Other(e.to_string()))?;
-        let mut req = self.client.request(method, url).bearer_auth(token);
+        let mut req = self
+            .client_for(path_and_query)
+            .request(method, url)
+            .bearer_auth(token);
         if let Some(body) = body {
             req = req.json(body);
         }
@@ -435,10 +512,7 @@ impl Server {
         if status == 401 {
             return Err(NetError::Unauthorized);
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| NetError::Other(e.to_string()))?;
+        let bytes = self.body(resp).await?;
         let json = if bytes.is_empty() {
             serde_json::Value::Null
         } else {
@@ -474,7 +548,7 @@ impl Server {
             return Err(NetError::Unauthorized);
         }
         if !status.is_success() {
-            let bytes = resp.bytes().await.map_err(|e| self.failed(e))?;
+            let bytes = self.body(resp).await?;
             return Err(refused(
                 status,
                 &bytes,
@@ -482,8 +556,7 @@ impl Server {
                 path_and_query,
             ));
         }
-        resp.json()
-            .await
+        serde_json::from_slice(&self.body(resp).await?)
             .map_err(|e| NetError::Other(format!("GET {path_and_query}: {e}")))
     }
 
@@ -500,7 +573,10 @@ impl Server {
             .base
             .join(path_and_query)
             .map_err(|e| NetError::Other(format!("{path_and_query}: {e}")))?;
-        let mut req = self.client.request(method.clone(), url).bearer_auth(token);
+        let mut req = self
+            .client_for(path_and_query)
+            .request(method.clone(), url)
+            .bearer_auth(token);
         if let Some(b) = body {
             req = req.json(b);
         }
@@ -526,11 +602,10 @@ impl Server {
             .map_err(|e| NetError::Other(e.to_string()))?;
         let (content_type, body) = quicken_form(file, request);
         let req = self
-            .client
+            .client_for(path)
             .post(url)
             .bearer_auth(token)
             .header(reqwest::header::CONTENT_TYPE, content_type)
-            .timeout(std::time::Duration::from_secs(900))
             .body(body);
         self.json_response(req, reqwest::Method::POST, path).await
     }
@@ -546,7 +621,7 @@ impl Server {
         if status.as_u16() == 401 {
             return Err(NetError::Unauthorized);
         }
-        let bytes = resp.bytes().await.map_err(|e| self.failed(e))?;
+        let bytes = self.body(resp).await?;
         if !status.is_success() {
             return Err(refused(status, &bytes, &method, path_and_query));
         }
@@ -591,6 +666,38 @@ pub fn names_the_request(text: &str) -> bool {
     })
 }
 
+/// The refusal of a server that reports another address than the one this app was given: both
+/// addresses, then what decides the part that differs. Purser reports the address each request
+/// reached it at: the scheme it was asked over (a proxy's `X-Forwarded-Proto`, only from a proxy
+/// that `FORWARDED_ALLOW_IPS` names) and the request's `Host`. Its public address
+/// (`PURSER_PUBLIC_URL`) and its allowed hosts have no part in it, so the hint names neither.
+fn another_address(given: &Url, reported: &str) -> String {
+    let compared = format!(
+        "the server calls itself {reported}, not {}",
+        given.origin().ascii_serialization()
+    );
+    let Ok(said) = Url::parse(reported) else {
+        return compared;
+    };
+    let scheme = said.scheme() != given.scheme();
+    // The default port goes with the scheme, so leaving it out both times is the same port.
+    let host = said.host() != given.host()
+        || (said.port() != given.port()
+            && said.port_or_known_default() != given.port_or_known_default());
+    let check = match (scheme, host) {
+        (true, false) => {
+            "sends X-Forwarded-Proto, and that FORWARDED_ALLOW_IPS on the server names that proxy"
+        }
+        (false, true) => "passes on the Host header unchanged, with its port",
+        (true, true) => {
+            "sends X-Forwarded-Proto and passes on the Host header unchanged, with its port, and \
+             that FORWARDED_ALLOW_IPS on the server names that proxy"
+        }
+        (false, false) => return compared,
+    };
+    format!("{compared}: check that the proxy in front of Purser {check}")
+}
+
 /// Neither the local path nor the original file name is part of the upload.
 fn quicken_form(file: &[u8], request: &str) -> (String, Vec<u8>) {
     let boundary = format!("purser-{:032x}", rand::random::<u128>());
@@ -612,5 +719,50 @@ mod import_tests {
         let mut suffix = file.to_vec();
         suffix.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         assert!(body.ends_with(&suffix));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_default_port_goes_with_its_scheme() {
+        let hint = |given: &str, reported| another_address(&Url::parse(given).unwrap(), reported);
+        let (host, scheme) = ("Host header", "FORWARDED_ALLOW_IPS");
+        for (given, reported, names) in [
+            (
+                "https://purser.example.com",
+                "http://purser.example.com",
+                [false, true],
+            ),
+            (
+                "https://purser.example.com",
+                "http://purser.example.com:443",
+                [false, true],
+            ),
+            (
+                "https://purser.example.com:5000",
+                "http://purser.example.com:5000",
+                [false, true],
+            ),
+            (
+                "https://purser.example.com",
+                "http://purser.example.com:8000",
+                [true, true],
+            ),
+            (
+                "https://purser.example.com:5000",
+                "https://purser.example.com",
+                [true, false],
+            ),
+        ] {
+            let said = hint(given, reported);
+            assert_eq!(
+                [said.contains(host), said.contains(scheme)],
+                names,
+                "{said}"
+            );
+        }
     }
 }

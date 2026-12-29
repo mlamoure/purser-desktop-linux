@@ -43,7 +43,7 @@ use gpui_component::{
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::rc::Rc;
-use words::Issued;
+use words::{Issued, Why};
 
 /// Which of the four sections this page shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,6 +79,8 @@ impl Section {
 enum Entry {
     ChangePassword,
     Reset,
+    Disable,
+    Enable,
     Unlink,
     Replace,
     Revoke,
@@ -116,6 +118,8 @@ enum Form {
 #[derive(Clone)]
 enum Then {
     Reset(String),
+    Disabled(String),
+    Enabled(String),
     Done(&'static str),
     SignOutHere,
 }
@@ -619,7 +623,7 @@ impl AccessPage {
                     cx,
                     move |p, v, cx| {
                         p.form = None;
-                        p.issued = Issued::from_answer(&v, &address, false);
+                        p.issued = Issued::from_answer(&v, &address, Why::Added);
                         if p.issued.is_none() {
                             p.success(format!("Added {address}. They sign in through SSO."));
                         }
@@ -722,6 +726,11 @@ impl AccessPage {
             crate::commands::spec(CommandId::CopyRows).keys,
         ));
         match self.kind {
+            // A disabled user has nothing to reset or unlink until they are enabled.
+            Section::Users if words::disabled(v) => {
+                items.push(Item::new(Entry::Enable, "enable", "Enable…"));
+                items.push(copy);
+            }
             Section::Users => {
                 let mine = text(v, "id") == self.my_id();
                 if v["has_password"] == true && mine {
@@ -744,6 +753,10 @@ impl AccessPage {
                             )
                             .destructive(),
                     );
+                }
+                // Nobody can disable their own account.
+                if words::can_disable(v) && !self.my_id().is_empty() && !mine {
+                    items.push(Item::new(Entry::Disable, "disable", "Disable…").destructive());
                 }
             }
             Section::Tokens => {
@@ -846,6 +859,20 @@ impl AccessPage {
                 format!("/users/{id}/password-reset"),
                 Then::Reset(text(&v, "email").into()),
             ),
+            Entry::Disable => ask(
+                words::disable_prompt(&v),
+                "Disable",
+                Method::POST,
+                format!("/users/{id}/disable"),
+                Then::Disabled(text(&v, "email").into()),
+            ),
+            Entry::Enable => ask(
+                words::enable_prompt(&v),
+                "Enable",
+                Method::POST,
+                format!("/users/{id}/enable"),
+                Then::Enabled(text(&v, "email").into()),
+            ),
             Entry::Unlink => ask(
                 words::unlink_prompt(text(&v, "email")),
                 "Unlink SSO",
@@ -888,7 +915,12 @@ impl AccessPage {
         let then = p.then.clone();
         self.send(p.method, p.path, None, password, cx, move |page, v, cx| {
             match then {
-                Then::Reset(email) => page.issued = Issued::from_answer(&v, &email, true),
+                Then::Reset(email) => page.issued = Issued::from_answer(&v, &email, Why::Reset),
+                Then::Enabled(email) => page.issued = Issued::from_answer(&v, &email, Why::Enabled),
+                // Disabling ends a code still on show.
+                Then::Disabled(email) => {
+                    page.issued = page.issued.take().filter(|i| i.email != email)
+                }
                 Then::Done(words) => page.success(words.into()),
                 Then::SignOutHere => {
                     page.state.update(cx, |s, cx| s.sign_out(cx));
@@ -1074,7 +1106,7 @@ impl AccessPage {
                     )
                     .into_any_element(),
                     (Section::Users, 3) => {
-                        let hint = words::code_hint(v, now);
+                        let hint = words::sign_in_hint(v, now);
                         let pill = v["password_reset_expires_at"].is_string();
                         div()
                             .id(SharedString::from(format!("sign-in-{ix}")))
@@ -1084,7 +1116,9 @@ impl AccessPage {
                             .gap_1()
                             .overflow_hidden()
                             .children(words::sign_in(v, now).into_iter().map(|w| {
-                                let tone = if pill && w.starts_with("Code") {
+                                let tone = if words::disabled(v) {
+                                    Tone::Negative
+                                } else if pill && w.starts_with("Code") {
                                     Tone::Warning
                                 } else {
                                     Tone::Neutral
@@ -1320,6 +1354,12 @@ impl AccessPage {
                 let setup = words::setup(self.client, url, token);
                 for (i, (what, snippet)) in setup.steps.into_iter().enumerate() {
                     panel = panel.child(div().text_sm().child(what));
+                    if let Some((title, url)) = words::guide(self.client).filter(|_| i == 0) {
+                        panel = panel.child(div().flex().child(ui::on_press(
+                            controls::link("setup-guide", title),
+                            move |_, cx| cx.open_url(url),
+                        )));
+                    }
                     if let Some(s) = snippet {
                         panel = panel
                             .child(rows::code(&format!("setup-{i}"), s.clone(), cx))
@@ -1332,9 +1372,9 @@ impl AccessPage {
                             )));
                     }
                 }
-                panel = panel
-                    .child(rows::help(setup.note, cx))
-                    .child(rows::help(words::SETUP_ADDRESS, cx));
+                panel = panel.child(rows::help(setup.note, cx)).children(
+                    words::address_note(self.client, url).map(|note| rows::help(note, cx)),
+                );
             }
             None => {
                 panel = panel.child(rows::help(
@@ -1796,7 +1836,8 @@ impl Render for AccessPage {
         });
         let confirm = self.confirm.as_ref().map(|p| {
             Confirm::new("access-confirm", p.words.clone())
-                .action(p.action, true)
+                // Enabling is the one question here that ends nothing.
+                .action(p.action, !matches!(p.then, Then::Enabled(_)))
                 .cancel_focus(&self.confirm_cancel)
                 .on_answer(cx, |this, yes, w, cx| this.answered(yes, w, cx))
                 .render(cx)
@@ -1911,6 +1952,63 @@ mod tests {
         assert_eq!(menu_names(&page, view), ["copy", "unlink"]);
     }
 
+    fn people(cx: &mut TestAppContext) -> (Entity<AccessPage>, &mut VisualTestContext) {
+        page(
+            cx,
+            "users",
+            json!([
+                {"id":"me","email":"me@example.com","role":"admin","has_password":true,
+                 "disabled_at":null,"api_tokens":[],"created_at":"2026-12-01T10:00:00Z"},
+                {"id":"kim","email":"kim@example.com","role":"member","has_password":true,
+                 "disabled_at":null,"api_tokens":[],"created_at":"2026-12-02T10:00:00Z"},
+                {"id":"ann","email":"ann@example.com","role":"member","has_password":true,"has_oidc":true,
+                 "disabled_at":"2026-12-24T12:00:00Z","api_tokens":[],"created_at":"2026-12-03T10:00:00Z"},
+            ]),
+        )
+    }
+
+    /// server #1711: everyone but yourself can be disabled; a disabled person can only be
+    /// enabled. `each_user_row_offers_what_the_web_offers` is the previous release: neither.
+    #[gpui::test]
+    fn others_can_be_disabled_and_a_disabled_user_enabled(cx: &mut TestAppContext) {
+        let (page, view) = people(cx);
+        for (row, items) in [
+            ("row-0-more", vec!["change-password", "copy"]),
+            ("row-1-more", vec!["reset", "copy", "disable"]),
+            ("row-2-more", vec!["enable", "copy"]),
+        ] {
+            click(view, row);
+            assert_eq!(menu_names(&page, view), items);
+            view.update(|w, cx| page.update(cx, |p, cx| p.close_menu(w, cx)));
+        }
+        assert!(
+            page.read_with(view, |p, _| p.row_text(2))
+                .contains("\tDisabled\t")
+        );
+        for (row, entry, action, path) in [
+            (1, Entry::Disable, "Disable", "/users/kim/disable"),
+            (2, Entry::Enable, "Enable", "/users/ann/enable"),
+        ] {
+            view.update(|w, cx| page.update(cx, |p, cx| p.act(row, entry, w, cx)));
+            page.read_with(view, |p, _| {
+                let pending = p.confirm.as_ref().expect("a confirmation");
+                assert_eq!((pending.action, pending.path.as_str()), (action, path));
+                assert_eq!(pending.method, Method::POST);
+            });
+            view.run_until_parked();
+            click(view, "access-confirm-cancel");
+        }
+    }
+
+    /// Without knowing who is signed in, nobody is offered Disable: it could be yourself.
+    #[gpui::test]
+    fn disable_waits_until_the_person_is_known(cx: &mut TestAppContext) {
+        let (page, view) = people(cx);
+        page.update(view, |p, _| p.me = json!({"scopes":["admin"]}));
+        click(view, "row-1-more");
+        assert_eq!(menu_names(&page, view), ["reset", "copy"]);
+    }
+
     #[gpui::test]
     fn a_reset_asks_first_in_the_webs_words(cx: &mut TestAppContext) {
         let (page, view) = users(cx);
@@ -1991,6 +2089,33 @@ mod tests {
         click(view, "access-sheet-cancel");
         page.read_with(view, |p, _| assert!(p.form.is_none()));
         assert!(view.debug_bounds("token-name-input").is_none());
+    }
+
+    /// Muse's message goes into a chat: its Copy never puts the new token on the clipboard.
+    #[gpui::test]
+    fn copying_the_muse_message_leaves_the_token_out(cx: &mut TestAppContext) {
+        let (page, view) = page(cx, "agents", json!([]));
+        view.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1200.)));
+        page.update(view, |p, cx| {
+            p.minted = Some("tok_synthetic".into());
+            p.mcp_url = Some("https://purser.example.com/mcp".into());
+            p.client = "muse";
+            cx.notify();
+        });
+        view.run_until_parked();
+        click(view, "copy-setup-1");
+        let copied = view
+            .update(|_, cx| cx.read_from_clipboard())
+            .and_then(|c| c.text())
+            .expect("the message on the clipboard");
+        assert!(copied.starts_with("Connect to my Purser, "));
+        assert!(copied.contains("https://purser.example.com/mcp"));
+        assert!(!copied.contains("tok_synthetic"));
+        click(view, "setup-guide");
+        assert_eq!(
+            view.opened_url().as_deref(),
+            Some("https://mlamoure.github.io/purser/how-to/connect-muse/")
+        );
     }
 
     #[gpui::test]

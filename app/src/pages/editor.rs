@@ -455,7 +455,7 @@ impl Render for SplitEditor {
                         d.child(tag(
                             "split-remove",
                             ui::button("split-remove", "Remove the split")
-                                .tooltip("Back to one category; the bank rows that backed account lines come back")
+                                .tooltip("Back to one category; the bank transactions that backed account lines come back")
                                 .on_click(cx.listener(|this, _, w, cx| this.ask_remove(w, cx))),
                         ))
                     })
@@ -521,7 +521,7 @@ impl Render for SplitEditor {
 }
 
 /// The web's question before Remove split (`SplitEditor.tsx`, `confirmingRemove`).
-pub const REMOVE_SPLIT_QUESTION: &str = "Remove this split? The row goes back to one category, Uncategorized, and the bank rows that backed its account lines come back as they were.";
+pub const REMOVE_SPLIT_QUESTION: &str = "Remove this split? The row goes back to one category, Uncategorized, and the bank transactions that backed its account lines come back as they were.";
 
 impl SplitEditor {
     /// Remove the split: ask first, the focus on Keep split (A11).

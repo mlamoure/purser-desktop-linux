@@ -106,16 +106,72 @@ async fn system_trust_refuses_a_certificate_it_does_not_trust() {
     assert!(matches!(err, NetError::Untrusted(_)), "{err:?}");
 }
 
+/// The server reports the address a request reached it at (its `admin/oauth.py`, `issuer`): the
+/// scheme from a trusted proxy's X-Forwarded-Proto and the request's Host, never
+/// PURSER_PUBLIC_URL or PURSER_ALLOWED_HOSTS.
 #[tokio::test(flavor = "multi_thread")]
-async fn discovery_refuses_an_issuer_that_is_not_the_address() {
+async fn discovery_refuses_an_issuer_that_is_not_the_address_and_names_what_decides_it() {
+    const PROXY: &str = "check that the proxy in front of Purser";
+    const SCHEME: &str = "sends X-Forwarded-Proto, and that FORWARDED_ALLOW_IPS on the server \
+                          names that proxy";
+    const HOST: &str = "passes on the Host header unchanged, with its port";
+    const BOTH: &str = "sends X-Forwarded-Proto and passes on the Host header unchanged, with its \
+                        port, and that FORWARDED_ALLOW_IPS on the server names that proxy";
     let m = common::start().await;
-    m.state.lock().unwrap().issuer = Some("https://elsewhere.example.com".into());
-    let err = Server::new(&pinned(&m, m.ca.fingerprint()))
-        .unwrap()
-        .discover()
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("elsewhere.example.com"), "{err}");
+    let given = m.base.origin().ascii_serialization();
+    let host = m.base.host_str().unwrap();
+    for (reported, check) in [
+        // The proxy's headers are not trusted, or not sent.
+        (given.replace("https:", "http:"), Some(SCHEME)),
+        // The proxy asks Purser under another name, or leaves the port out.
+        ("https://elsewhere.example.com".to_string(), Some(HOST)),
+        (format!("https://{host}"), Some(HOST)),
+        (format!("https://{host}:1"), Some(HOST)),
+        ("http://backend:8000".to_string(), Some(BOTH)),
+        (format!("http://{host}"), Some(BOTH)),
+        ("nothing like an address".to_string(), None),
+    ] {
+        m.state.lock().unwrap().issuer = Some(reported.clone());
+        let err = Server::new(&pinned(&m, m.ca.fingerprint()))
+            .unwrap()
+            .discover()
+            .await
+            .unwrap_err();
+        let compared = format!("the server calls itself {reported}, not {given}");
+        assert_eq!(
+            err.to_string(),
+            match check {
+                Some(check) => format!("{compared}: {PROXY} {check}"),
+                None => compared,
+            }
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_on_the_connect_screen_ends_once() {
+    let m = common::start().await;
+    let said = |status| {
+        let m = &m;
+        async move {
+            m.state.lock().unwrap().discovery_status = Some(status);
+            let e = Server::new(&pinned(m, m.ca.fingerprint()))
+                .unwrap()
+                .discover()
+                .await
+                .unwrap_err();
+            purser_desktop::connect::could_not_connect("purser.example.com", &e)
+        }
+    };
+    assert_eq!(
+        said("404 Not Found").await,
+        "Could not connect to purser.example.com: this server does not offer sign-in for Purser \
+         apps: check that it is Purser, and that it is up to date."
+    );
+    assert_eq!(
+        said("502 Bad Gateway").await,
+        "Could not connect to purser.example.com: the server answered 502."
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

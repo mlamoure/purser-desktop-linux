@@ -13,6 +13,8 @@ the app's report, the speech log, the browser log and the screenshots show. Writ
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import functools
 import json
 import os
 import re
@@ -31,6 +33,7 @@ gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from bills_day import day_not_due  # noqa: E402
 from event_log import records, reports_write  # noqa: E402
 from scripted_agent import SUFFIX, ScriptedAgent  # noqa: E402
 
@@ -48,9 +51,9 @@ REGISTER = f"{START_ACCOUNT} register"
 # The review ledger (SUITE_SEED_PROFILE=review) has fewer rows; review/up.py says how many.
 ROWS_EXPECTED = int(os.environ.get("SUITE_ROWS", "50000"))
 # The seed leaves its newest week uncleared: those imported rows are `expected`, which the web's
-# views (and the register, issue #7) list under Upcoming, not All activity.
+# views (and the register, issue #7) list under Upcoming. Whether All activity and Not cleared list
+# them too is the server's release (`marks_without_a_feed`).
 SEED_UPCOMING = 7
-REGISTER_ROWS = ROWS_EXPECTED - SEED_UPCOMING
 AGENT_SENTENCES = [
     "You spent $412.38 at Northwind Grocers in November",
     "The largest trip was $96.42 on November 22",
@@ -631,7 +634,7 @@ def check_signin(d: Desktop, args) -> dict:
         "start_account_shown": (last_event("page_shown") or {}).get("title") == START_ACCOUNT,
         "register_rows": rows,
         # The seeded rows, plus what live checks on earlier desktops wrote to the shared server.
-        "register_complete": rows == REGISTER_ROWS + suite_writes(),
+        "register_complete": rows == activity_rows() + suite_writes(),
     }
     ok = all(v for k, v in facts.items() if k != "register_rows")
     shot = d.screenshot("signed-in")
@@ -936,7 +939,7 @@ def check_bench(d: Desktop, args) -> dict:
                      check=False).strip()
     hz = int(os.environ.get("SUITE_OUTPUT_HZ") or 60)
     budget_ms = round(1000.0 / hz, 2)
-    ok = (result["rows"] == REGISTER_ROWS and result["fling"]["p95_ms"] <= budget_ms * 1.1
+    ok = (result["rows"] == activity_rows() and result["fling"]["p95_ms"] <= budget_ms * 1.1
           and result["jumps"]["p95_ms"] <= budget_ms * 1.1)
     gpu_ok = "NVIDIA" in adapter or "GeForce" in adapter
     # The gate is 60 Hz; a faster output only measures the headroom 60 Hz pacing hides.
@@ -1452,6 +1455,19 @@ def check_charts(d: Desktop, args) -> dict:
                 click(hide)
                 wait_for(lambda: button("Show panel"), 5, what="the uncovered chart")
                 shots.append(d.screenshot("charts-overview-uncovered"))
+                # The page's end: Recent transactions, whose amounts ran off the card (issue #32).
+                pointer = Pointer(d)
+                try:
+                    pointer.move(600, 300)
+                    time.sleep(0.2)
+                    pointer.scroll(60)
+                    wait_for(lambda: 0 < button("All transactions").get_component_iface().get_extents(
+                        Atspi.CoordType.WINDOW).y < 600, 5, what="Recent transactions in view")
+                    time.sleep(0.8)
+                    shots.append(d.screenshot("charts-overview-narrow-recent"))
+                    pointer.scroll(-60)
+                finally:
+                    pointer.close()
                 click(button("Show panel"))
                 wait_for(lambda: button("Hide panel"), 5, what="the restored panel")
         finally:
@@ -1812,6 +1828,7 @@ def check_bills(d: Desktop, args) -> dict:
     evidence = ["app-report.jsonl", "../server/stub.log"]
     payee = f"Suite Bills {d.name}"
     edited = f"{payee} edited"
+    day = day_not_due(dt.date.today())  # a schedule due today is entered at once (#158)
     entered: list[str] = []
     typing = d.has_keyboard_injection()
     if "signed in" not in status("Server"):
@@ -1844,13 +1861,13 @@ def check_bills(d: Desktop, args) -> dict:
             sheet = lambda: dialog("New scheduled transaction")
             fill(d, inside(sheet, "combo box", "Payee"), payee, "the Payee field")
             fill(d, inside(sheet, "entry", "Amount (negative = money out)"), "-45.00", "the Amount field")
-            fill(d, inside(sheet, "entry", "Day of month (1–28)"), "28", "the day field")
+            fill(d, inside(sheet, "entry", "Day of month (1–28)"), str(day), "the day field")
             evidence.append(d.screenshot("bills-form"))
             saved = act("Create", inside(sheet, "button", "Create"), "bills_saved", timeout=20)
             facts["created_in_app"] = saved["ok"] and saved["method"] == "POST"
             sid = (saved.get("id") or "")
         else:
-            sid = control("/_suite/schedule", {"payee": payee})["id"]
+            sid = control("/_suite/schedule", {"payee": payee, "rrule": f"FREQ=MONTHLY;BYMONTHDAY={day}"})["id"]
             facts["created_on_server_info"] = "no keyboard injection on this desktop"
         facts["row_shown"] = bool(wait_for(lambda: bills_row(payee), 15, what="the new row"))
 
@@ -2143,6 +2160,22 @@ def control(path: str, body: dict) -> dict:
         return json.loads(resp.read())
 
 
+@functools.cache
+def marks_without_a_feed() -> bool:
+    """Whether this server marks an account without a bank feed (server #1665, after 2026.12.9): its
+    uncleared rows then carry the mark "not_cleared", and All activity and Not cleared list them.
+    Read from the mark on a seeded row, not from a count, so the counts stay the suite's own."""
+    api = ScriptedAgent(os.environ["SUITE_PURSER"], os.environ["SUITE_AGENT_TOKEN"])
+    account = next(a for a in api.call("GET", "/accounts") if a["name"] == START_ACCOUNT)["id"]
+    row = api.call("GET", f"/transactions?account={account}&status=expected&limit=1")["items"][0]
+    return row.get("clearing_status") == "not_cleared"
+
+
+def activity_rows() -> int:
+    """How many of the seeded rows All activity lists."""
+    return ROWS_EXPECTED if marks_without_a_feed() else ROWS_EXPECTED - SEED_UPCOMING
+
+
 def suite_writes() -> int:
     try:
         return control("/_suite/writes", {})["count"]
@@ -2287,6 +2320,49 @@ def check_live(d: Desktop, args) -> dict:
         live_wait(m, "live_state", lambda e: e["state"] == "open", timeout=40, what="the socket back")
         facts["socket_back_after_proxy"] = True
 
+        # 5b. The way to the server is lost and nothing closes the socket (issue #173): the status
+        #     line stops saying "on" within a minute, a page opened meanwhile says the server
+        #     cannot be reached, and both recover by themselves.
+        m = mark()
+        control("/_suite/live", {"action": "away", "on": True})
+        lost = time.time()
+        sidebar_go("Budgets", "budgets")
+        live_wait(m, "live_state", lambda e: e["state"] == "reconnecting", timeout=60,
+                  what="the silent socket noticed")
+        facts["silent_noticed_s"] = round(time.time() - lost, 1)
+        facts["status_line_reconnecting"] = "reconnecting" in status("Live updates")
+        wait_for(lambda: find_text("Purser could not reach your server"), 30,
+                 what="the page saying the server cannot be reached")
+        facts["page_says_unreachable_s"] = round(time.time() - lost, 1)
+        evidence.append(d.screenshot("live-lost"))
+        m = mark()
+        control("/_suite/live", {"action": "away", "on": False})
+        live_wait(m, "live_state", lambda e: e["state"] == "open", timeout=45, what="the socket back")
+        wait_for(lambda: find_text("Purser could not reach your server") is None, 20,
+                 what="the page's answer")
+        facts["status_line_on_again"] = status("Live updates") == "Live updates: on"
+        evidence.append(d.screenshot("live-back"))
+        # A tab that reads once, over REST, comes back too.
+        sidebar_go("Investments", "investments")
+        m = mark()
+        control("/_suite/live", {"action": "drop"})
+        control("/_suite/live", {"action": "away", "on": True})
+        live_wait(m, "live_state", lambda e: e["state"] == "reconnecting", what="the drop")
+        click(wait_for(lambda: button("Performance") or find("page tab", "Performance")
+                       or find("toggle button", "Performance") or find("radio button", "Performance"),
+                       10, what="the Performance tab"))
+        wait_for(lambda: find_text("Purser could not reach your server"), 30,
+                 what="Performance saying the server cannot be reached")
+        evidence.append(d.screenshot("live-lost-performance"))
+        m = mark()
+        control("/_suite/live", {"action": "away", "on": False})
+        live_wait(m, "live_state", lambda e: e["state"] == "open", timeout=45, what="the socket back")
+        wait_for(lambda: find_text("Purser could not reach your server") is None, 20,
+                 what="Performance's answer")
+        facts["performance_came_back"] = True
+        evidence.append(d.screenshot("live-back-performance"))
+        sidebar_go(START_ACCOUNT, "account")
+
         # 6. The grant is revoked: the socket closes with 4401, the refresh is refused, and the
         #    app returns to sign-in with the server kept.
         m = mark()
@@ -2302,6 +2378,7 @@ def check_live(d: Desktop, args) -> dict:
         evidence.append(d.screenshot("live-revoked"))
     finally:
         try:
+            control("/_suite/live", {"action": "away", "on": False})
             control("/_suite/live", {"action": "refuse", "on": False})
             # Leave the shared server as the next desktop expects it: the seeded rows only.
             facts["writes_removed_info"] = control("/_suite/cleanup", {})
@@ -2676,10 +2753,10 @@ def check_register(d: Desktop, args) -> dict:
         facts["reopened_at_once"] = loaded["seconds"] < 0.1
         loaded = wait_event(m, "register_refreshed", timeout=120, what="the first page read again")
         facts["refresh_seconds_info"] = loaded.get("seconds")
-    facts["rows"] = loaded["rows"] == REGISTER_ROWS + suite_writes()
+    facts["rows"] = loaded["rows"] == activity_rows() + suite_writes()
     showing = wait_for(lambda: find_text("Showing 1–200 of "), 15, what="the page footer")
     facts["footer_counts_per_page"] = (showing.get_name() or "").startswith(
-        f"Showing 1–200 of {REGISTER_ROWS + suite_writes():,} transactions")
+        f"Showing 1–200 of {activity_rows() + suite_writes():,} transactions")
     box = wait_for(register_box, 10, what="the register")
     rows = wait_for(lambda: find_all("list item", register_box()) or None, 15, what="register rows")
     first = rows[0].get_name() or ""
@@ -2697,8 +2774,8 @@ def check_register(d: Desktop, args) -> dict:
             if event_pred else None
 
     # The views and filters read again (each its own first page).
-    toggle("Not cleared", lambda e: e["view"] == "unmatched", "Not cleared")
-    facts["not_cleared_view"] = True
+    not_cleared = toggle("Not cleared", lambda e: e["view"] == "unmatched", "Not cleared")
+    facts["not_cleared_view"] = not_cleared["rows"] == (SEED_UPCOMING if marks_without_a_feed() else 0)
     upcoming = toggle("Upcoming", lambda e: e["view"] == "upcoming", "Upcoming")
     facts["upcoming_lists_the_uncleared_imports"] = upcoming["rows"] == SEED_UPCOMING
     m = mark()
@@ -3898,6 +3975,14 @@ def palette_go(d: Desktop, words: str, route: str) -> None:
     wait_event(m, "overlay", lambda e: e["open"] == "palette", what="the palette")
     d.type_text(words)
     d.press("Return")
+    wait_event(m, "page_shown", lambda e: e["route"] == route, timeout=20, what=f"the {route} page")
+
+
+def sidebar_go(name: str, route: str) -> None:
+    """Go to a page by a click on its sidebar row (KDE takes no keys from the suite)."""
+    m = mark()
+    click(wait_for(inside(lambda: find("list box", "Pages and accounts"), "list item", name), 10,
+                   what=f"the sidebar's {name}"))
     wait_event(m, "page_shown", lambda e: e["route"] == route, timeout=20, what=f"the {route} page")
 
 

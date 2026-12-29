@@ -504,7 +504,7 @@ impl Cards {
             }
         } else if self.terms.is_some() {
             let mut words = "The balance is the register. Record the balance your lender states, or a change the register does not show (interest, a fee).".to_string();
-            if !self.detail["connection_id"].is_null() {
+            if crate::register::wire::has_feed(&self.detail) {
                 words.push_str(" This loan follows its lender: an entry you make is kept, and the next sync on or after its date brings the balance back to the lender's figure.");
             }
             loan = loan.child(

@@ -1304,7 +1304,7 @@ impl Model {
                         "split_entries",
                         &key,
                         format!(
-                            "Merged {}.",
+                            "Matched {}.",
                             plural(m.entries.len() as i64, "split entry", "split entries")
                         ),
                     );

@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 pub struct Fake {
     /// Expected rows (late bills and unmatched entries) still open.
-    bills: Vec<Value>,
+    pub bills: Vec<Value>,
     /// Suggestion cards: (card, open).
     suggestions: Vec<(Value, bool)>,
     /// Review rows per account: (account id, name, uncategorized, recent, adjustments).
@@ -294,16 +294,16 @@ impl Fake {
                 "possible_transfers",
                 "Possible transfers",
                 "decide",
-                "Bank transactions that may be one movement between your accounts, or the bank row of a split's account line.",
+                "Bank transactions that may be one movement between your accounts, or the bank transaction of a split's account line.",
                 k("transfer_pair") + k("split_backing"),
                 k("transfer_pair") + k("split_backing"),
                 kinds(&["transfer_pair", "split_backing"]),
             ),
             ty(
                 "split_entries",
-                "Split entries to merge",
+                "Split entries to match",
                 "decide",
-                "A bank row that equals several split lines counted before it came. Review and merge the row with the lines it covers.",
+                "A bank transaction that equals several split lines counted before it came. Review and match it with the lines it covers.",
                 u32::from(self.merges),
                 u32::from(self.merges),
                 json!([]),
@@ -333,7 +333,7 @@ impl Fake {
                 "Ways to file incoming transactions like ones you filed before. A new rule stays a draft until you activate it.",
                 k("split") + k("trade_rule"),
                 0,
-                kinds(&["split", "transfer_link", "trade_rule"]),
+                kinds(&["split", "trade_rule"]),
             ),
             ty(
                 "uncategorized_other",

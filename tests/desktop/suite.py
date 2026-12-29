@@ -51,7 +51,7 @@ def free_port() -> int:
 # The release this app ships with: its register check and references need a server that sorts,
 # totals a selection and keeps favorites (#125).
 # SUITE_PURSER_IMAGE runs another server image (review captures of an unreleased server, §11).
-PURSER_IMAGE = os.environ.get("SUITE_PURSER_IMAGE", "ghcr.io/mlamoure/purser:v2026.12.9")
+PURSER_IMAGE = os.environ.get("SUITE_PURSER_IMAGE", "ghcr.io/mlamoure/purser:v2027.1.0")
 # SUITE_SEED_PROFILE=review seeds a household-sized ledger instead (server/seed.py --profile).
 SEED_PROFILE = os.environ.get("SUITE_SEED_PROFILE", "")
 # Older images whose cached seed the current image can start from: Purser migrates its database
@@ -510,7 +510,7 @@ GATE = [
             "cards' negative subtotal spoken (screenshot reference), then restarted on the server", "sidebar_groups"),
     ("—", "Screenshots match the approved references", "references"),
     ("#5", "Live updates: a write in the open register within 1 s, reconnect with ETags, re-auth, "
-           "fallback polling, revocation", "live"),
+           "fallback polling, a server lost in silence (#173), revocation", "live"),
     ("#39", "Split card: the grouped card in the row's name on the Overview and in the register, opened by "
             "keyboard focus (Orca reads it, Esc closes it) and on hover; Coming up's occurrence date in the "
             "agent anchor", "split"),
@@ -531,7 +531,8 @@ GATE = [
 # references; so is the sign-in in a window too short for it (`-offscreen-connect`).
 REFERENCE_SHOTS = ("-chrome.png", "-signed-in.png", "-theme-", "-scale-1.5.png", "-palette.png", "-keys.png",
                    "-connect.png", "-connect-http-refused.png", "-accounts.png",
-                   "-charts-account.png", "-charts-overview.png", "-sidebar-groups.png")
+                   "-charts-account.png", "-charts-overview.png", "-charts-overview-narrow.png",
+                   "-charts-overview-narrow-recent.png", "-sidebar-groups.png")
 
 
 def approve(run: Path) -> None:

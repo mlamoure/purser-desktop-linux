@@ -154,6 +154,12 @@ struct Account {
     old_days: Entity<InputState>,
     invert: bool,
     investment: bool,
+    /// The amounts look reversed for the target's type: the flip says so.
+    suspect: bool,
+    /// The target the cutoff and the flip above were set for (null: none).
+    set_for: Value,
+    /// That target was only now picked, and the server has not yet said what it suggests for it.
+    waiting: bool,
 }
 struct Category {
     name: String,
@@ -214,6 +220,13 @@ pub struct ImportPage {
     sheet_return: Return,
     admin: bool,
     dropping: bool,
+    /// The preview that says what the server suggests for targets just picked (purser#1700):
+    /// on its way, its answer, and the request it refused (not sent again until a target changes).
+    asking: bool,
+    offered: Option<(Value, Result<Value, String>)>,
+    refused: Option<Value>,
+    /// Review was pressed while it was on its way: go on when it is in.
+    review_next: bool,
 }
 impl Focusable for ImportPage {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -283,6 +296,10 @@ impl ImportPage {
             sheet_return: Return::default(),
             admin: false,
             dropping: false,
+            asking: false,
+            offered: None,
+            refused: None,
+            review_next: false,
         }
     }
     fn reset(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -370,6 +387,10 @@ impl ImportPage {
         }
         self.file_problem = None;
         self.source = Some(Arc::new(source));
+        self.asking = false;
+        self.offered = None;
+        self.refused = None;
+        self.review_next = false;
         self.name = name;
         self.pasting = false;
         self.columns.clear();
@@ -620,7 +641,14 @@ impl ImportPage {
                 old_days: input(&threshold(&opts["uncleared"]), w, cx),
                 invert: opts["invert"] == true,
                 investment,
+                suspect: opts["invert"] == true || row["sign"]["suspect"] == true,
+                set_for: Value::Null,
+                waiting: false,
             });
+        }
+        // The starting request's own targets: its options are already theirs.
+        for i in 0..self.accounts.len() {
+            self.accounts[i].set_for = self.target_of(&self.accounts[i], cx).unwrap_or_default();
         }
         for c in array(&self.base["category_details"]) {
             let name = string(&c["name"]);
@@ -680,6 +708,152 @@ impl ImportPage {
             });
         }
     }
+    /// Where a file account goes, as the request says it (null: left out).
+    fn target_of(&self, a: &Account, cx: &App) -> Result<Value, String> {
+        let name = a.name.as_str();
+        let target = a.target.value(cx).unwrap_or_default();
+        Ok(match target.as_str() {
+            "" => return Err(format!("Choose an account or leave out {name}.")),
+            "skip" => Value::Null,
+            "create" => {
+                let label = a.create_name.read(cx).value().trim().to_string();
+                let Some(kind) = a.kind.value(cx) else {
+                    return Err(format!("Choose a type for {name}."));
+                };
+                if label.is_empty() {
+                    return Err("Enter a name for the new account.".into());
+                }
+                let mut create = json!({"name":label,"type":kind});
+                if label == name
+                    && let Some(path) = self.request["account_map"][name]["create"]["path"].as_str()
+                {
+                    create["path"] = json!(path);
+                }
+                json!({"create":create})
+            }
+            _ => json!(target),
+        })
+    }
+
+    /// A QIF or CSV account's cutoff and flip belong to the target they were set for. When the
+    /// person picks another, they go, and the server is asked what it suggests for the new one
+    /// (its bank feed's cutoff, a flip when the signs look reversed), which fills them in for the
+    /// person to keep, change or clear (purser#1700). A Quicken file has its own cutoff choices.
+    fn follow_targets(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.quicken() || !matches!(self.stage, Stage::Map | Stage::Details) {
+            return;
+        }
+        if let Some((asked, answer)) = self.offered.take() {
+            self.take_offer(asked, answer, w, cx);
+        }
+        for i in 0..self.accounts.len() {
+            let now = self.target_of(&self.accounts[i], cx).unwrap_or_default();
+            let a = &mut self.accounts[i];
+            if a.set_for == now {
+                continue;
+            }
+            a.waiting = !now.is_null();
+            a.set_for = now;
+            a.invert = false;
+            a.suspect = false;
+            a.cutoff.update(cx, |f, cx| f.set_quietly(None, w, cx));
+            self.refused = None;
+        }
+        let picked: Vec<(&str, &Value)> = self
+            .accounts
+            .iter()
+            .filter(|a| a.waiting)
+            .map(|a| (a.name.as_str(), &a.set_for))
+            .collect();
+        if self.asking || picked.is_empty() {
+            return;
+        }
+        let ask = asking(&self.request, &picked);
+        if self.refused.as_ref() == Some(&ask) {
+            return;
+        }
+        let (Some(source), Some(api)) = (self.source.clone(), self.state.read(cx).api.clone())
+        else {
+            return;
+        };
+        self.asking = true;
+        let (sent, from) = (ask.clone(), source.clone());
+        let rx = crate::net::spawn(async move { source.send(&api, sent, false).await });
+        cx.spawn(async move |weak, cx| {
+            let answer = rx
+                .recv()
+                .await
+                .unwrap_or_else(|e| Err(NetError::Other(e.to_string())));
+            weak.update(cx, |this, cx| {
+                // The answer is about a file that is no longer the one being imported.
+                if !this.source.as_ref().is_some_and(|s| Arc::ptr_eq(s, &from)) {
+                    return;
+                }
+                this.asking = false;
+                let answer = answer.map_err(|e| {
+                    this.state.update(cx, |s, cx| s.request_failed(&e, cx));
+                    crate::kit::notice::error_sentence(&e).0
+                });
+                this.offered = Some((ask, answer));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Fill in what the server suggests for the targets it was asked about, where they are
+    /// still the ones chosen; what the person entered meanwhile stays.
+    fn take_offer(
+        &mut self,
+        asked: Value,
+        answer: Result<Value, String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(problem) => {
+                self.problem = Some(problem);
+                self.refused = Some(asked);
+                self.review_next = false;
+                return;
+            }
+        };
+        self.problem = None;
+        for a in &mut self.accounts {
+            if !a.waiting || asked["account_map"].get(&a.name) != Some(&a.set_for) {
+                continue;
+            }
+            a.waiting = false;
+            let offer = offer(&answer, &a.name);
+            a.suspect = offer.suspect;
+            a.invert |= offer.invert;
+            if offer.cutoff.is_some() && a.cutoff.read(cx).current(cx) == Ok(None) {
+                a.cutoff
+                    .update(cx, |f, cx| f.set_quietly(offer.cutoff, w, cx));
+            }
+        }
+    }
+
+    /// Count the request. A target whose suggestion is not in yet waits for it, so nothing is
+    /// counted without the cutoff the person has not been shown.
+    fn review(&mut self, cx: &mut Context<Self>) {
+        match self.prepare(cx) {
+            Ok(_) if self.accounts.iter().any(|a| a.waiting) => {
+                self.review_next = true;
+                self.refused = None;
+                self.problem = None;
+                cx.notify();
+            }
+            Ok(request) => self.transmit(request, false, cx),
+            Err(e) => {
+                self.problem = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
     fn account_mapping(&self, cx: &App) -> Result<(Value, bool), String> {
         let mut request = self.request.clone();
         let mut investing = false;
@@ -690,27 +864,7 @@ impl ImportPage {
             if a.investment && target != "skip" {
                 investing = true;
             }
-            let mapped = match target.as_str() {
-                "" => return Err(format!("Choose an account or leave out {name}.")),
-                "skip" => Value::Null,
-                "create" => {
-                    let label = a.create_name.read(cx).value().trim().to_string();
-                    let Some(kind) = a.kind.value(cx) else {
-                        return Err(format!("Choose a type for {name}."));
-                    };
-                    if label.is_empty() {
-                        return Err("Enter a name for the new account.".into());
-                    }
-                    let mut create = json!({"name":label,"type":kind});
-                    if label == name
-                        && let Some(path) = request["account_map"][name]["create"]["path"].as_str()
-                    {
-                        create["path"] = json!(path);
-                    }
-                    json!({"create":create})
-                }
-                _ => json!(target),
-            };
+            let mapped = self.target_of(a, cx)?;
             request["account_map"][name] = mapped;
             if !a.investment && target != "skip" {
                 let cutoff = a
@@ -787,6 +941,39 @@ impl ImportPage {
     }
 }
 
+/// The preview that says what the server suggests for targets just picked: the request with those
+/// accounts alone and no options, since the server suggests only what a request does not say.
+fn asking(request: &Value, picked: &[(&str, &Value)]) -> Value {
+    let mut ask = request.clone();
+    ask["account_map"] = picked
+        .iter()
+        .map(|(name, target)| (name.to_string(), (*target).clone()))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    ask["account_options"] = json!({});
+    ask
+}
+
+/// What a preview suggests for one file account.
+#[derive(Debug, PartialEq, Eq)]
+struct Offer {
+    cutoff: Option<String>,
+    invert: bool,
+    suspect: bool,
+}
+fn offer(answer: &Value, name: &str) -> Offer {
+    let option = &answer["suggested_request"]["account_options"][name];
+    let invert = option["invert"] == true;
+    Offer {
+        cutoff: option["cutoff"].as_str().map(String::from),
+        invert,
+        suspect: invert
+            || array(&answer["accounts"])
+                .iter()
+                .any(|a| a["name"] == name && a["sign"]["suspect"] == true),
+    }
+}
+
 fn old_options(default: &str) -> Vec<Opt> {
     Opt::list(&[
         ("", default),
@@ -821,6 +1008,9 @@ fn rule(action: &str, threshold: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+    use gpui_component::Root;
+    use std::{cell::RefCell, rc::Rc};
     #[test]
     fn detects_files_and_pastes_without_converting_sqlite_to_text() {
         assert!(matches!(
@@ -853,6 +1043,221 @@ mod tests {
             json!({"action":"expected"})
         );
         assert!(rule("leave_out", "").is_err());
+    }
+    /// A bank CSV sent to an account picked by hand, as the server answers it (purser#1700).
+    #[test]
+    fn a_target_just_picked_is_asked_about_alone_and_without_options() {
+        let request = json!({
+            "date_format": "mdy",
+            "account_map": {"Card": "liabilities.card"},
+            "account_options": {"__default__": {"cutoff": "2026-01-02", "invert": false}},
+        });
+        assert_eq!(
+            asking(&request, &[("__default__", &json!("assets.everyday"))]),
+            json!({
+                "date_format": "mdy",
+                "account_map": {"__default__": "assets.everyday"},
+                "account_options": {},
+            })
+        );
+    }
+    #[test]
+    fn the_servers_suggestion_for_a_target_is_read_from_its_preview() {
+        let answer = |cutoff: Value, invert: bool, suspect: bool| {
+            json!({
+                "accounts": [{"name": "__default__", "sign": {"suspect": suspect}}],
+                "suggested_request": {"account_options": {
+                    "__default__": {"cutoff": cutoff, "invert": invert, "uncleared": null}
+                }},
+            })
+        };
+        // A bank feed: its cutoff.
+        assert_eq!(
+            offer(&answer(json!("2026-03-03"), false, false), "__default__"),
+            Offer {
+                cutoff: Some("2026-03-03".into()),
+                invert: false,
+                suspect: false
+            }
+        );
+        // A card whose export has spending as positive: the flip. For a card to create, only
+        // the suggestion says so.
+        for suspect in [true, false] {
+            assert_eq!(
+                offer(&answer(Value::Null, true, suspect), "__default__"),
+                Offer {
+                    cutoff: None,
+                    invert: true,
+                    suspect: true
+                }
+            );
+        }
+        // Nothing suggested.
+        assert_eq!(
+            offer(
+                &json!({"accounts": [], "suggested_request": {"account_options": {}}}),
+                "__default__"
+            ),
+            Offer {
+                cutoff: None,
+                invert: false,
+                suspect: false
+            }
+        );
+    }
+    /// A bank CSV on the Accounts step: it names no account, and the household has a checking
+    /// account with a bank feed and a card. No server is signed in, so a test answers for it.
+    fn accounts_step(cx: &mut TestAppContext) -> (Entity<ImportPage>, &mut VisualTestContext) {
+        cx.update(gpui_component::init);
+        let slot: Rc<RefCell<Option<Entity<ImportPage>>>> = Rc::default();
+        let capture = slot.clone();
+        let (_, view) = cx.add_window_view(move |w, cx| {
+            let config = crate::config::Config {
+                synthetic: true,
+                synthetic_rows: 10,
+                memory_secrets: true,
+                watch_desktop: false,
+                ..Default::default()
+            };
+            let shell = crate::shell::build(config, w, cx);
+            let state = shell.read(cx).state().clone();
+            let page = cx.new(|cx| ImportPage::new(state, w, cx));
+            page.update(cx, |p, _| {
+                p.source = Some(Arc::new(Source::Text {
+                    kind: "csv",
+                    content: "Date,Payee,Amount".into(),
+                }));
+                p.stage = Stage::Map;
+                p.known_accounts = vec![
+                    json!({"path": "assets.second", "name": "Second", "type": "checking"}),
+                    json!({"path": "liabilities.card", "name": "Card", "type": "credit_card"}),
+                ];
+                p.base = json!({
+                    "accounts": [{"name": "__default__", "type": "checking", "transactions": 3,
+                        "sign": {"suspect": false}}],
+                    "category_details": [],
+                });
+                p.request = json!({"date_format": "mdy", "account_map": {}, "category_map": {},
+                    "account_options": {}});
+                p.initialize = true;
+            });
+            *capture.borrow_mut() = Some(page.clone());
+            Root::new(page, w, cx)
+        });
+        view.run_until_parked();
+        let page = slot.borrow().clone().unwrap();
+        (page, view)
+    }
+    fn pick(page: &Entity<ImportPage>, view: &mut VisualTestContext, path: &str) {
+        view.update(|w, cx| {
+            page.update(cx, |p, cx| {
+                p.accounts[0].target.show(path, w, cx);
+                cx.notify();
+            })
+        });
+        view.run_until_parked();
+    }
+    /// The server's answer about the target just picked.
+    fn suggest(page: &Entity<ImportPage>, view: &mut VisualTestContext, option: Value) {
+        page.update(view, |p, cx| {
+            assert!(p.accounts[0].waiting, "the server is asked");
+            let ask = asking(&p.request, &[("__default__", &p.accounts[0].set_for)]);
+            p.offered = Some((
+                ask,
+                Ok(json!({"suggested_request": {"account_options": {"__default__": option}}})),
+            ));
+            cx.notify();
+        });
+        view.run_until_parked();
+    }
+    fn sent(page: &Entity<ImportPage>, view: &mut VisualTestContext) -> Value {
+        page.read_with(view, |p, cx| {
+            let options =
+                p.account_mapping(cx).unwrap().0["account_options"]["__default__"].clone();
+            json!([options["cutoff"], options["invert"]])
+        })
+    }
+    #[gpui::test]
+    fn a_target_picked_by_hand_brings_its_own_cutoff_and_flip(cx: &mut TestAppContext) {
+        let (page, view) = accounts_step(cx);
+        assert!(!page.read_with(view, |p, _| p.accounts[0].waiting));
+
+        // An account with a bank feed: the server's cutoff.
+        pick(&page, view, "assets.second");
+        suggest(
+            &page,
+            view,
+            json!({"cutoff": "2026-03-03", "invert": false}),
+        );
+        assert_eq!(sent(&page, view), json!(["2026-03-03", false]));
+
+        // The person's own edit stays.
+        view.update(|w, cx| {
+            let field = page.read(cx).accounts[0].cutoff.clone();
+            field.update(cx, |f, cx| f.set_quietly(None, w, cx));
+            page.update(cx, |_, cx| cx.notify());
+        });
+        view.run_until_parked();
+        assert_eq!(sent(&page, view), json!([null, false]));
+        assert!(!page.read_with(view, |p, _| p.accounts[0].waiting));
+
+        // Back to it by way of a card: the first one's cutoff goes with it, and the card's
+        // reversed signs are offered flipped, in the card's words.
+        pick(&page, view, "liabilities.card");
+        suggest(&page, view, json!({"cutoff": null, "invert": true}));
+        assert_eq!(sent(&page, view), json!([null, true]));
+        page.read_with(view, |p, cx| {
+            assert_eq!(
+                p.option_words(&p.accounts[0], cx),
+                ["Amounts look reversed for a credit card: their signs are flipped"]
+            );
+        });
+        pick(&page, view, "assets.second");
+        assert_eq!(sent(&page, view), json!([null, false]));
+        suggest(
+            &page,
+            view,
+            json!({"cutoff": "2026-03-03", "invert": false}),
+        );
+        assert_eq!(sent(&page, view), json!(["2026-03-03", false]));
+    }
+    /// What happens to the signs is said to its last word, on as many lines as the column needs.
+    #[gpui::test]
+    fn the_flip_is_said_whole_in_a_narrow_column(cx: &mut TestAppContext) {
+        let (page, view) = accounts_step(cx);
+        pick(&page, view, "liabilities.card");
+        suggest(&page, view, json!({"cutoff": null, "invert": true}));
+        let mut height = |width: f32| {
+            view.simulate_resize(gpui::size(gpui::px(width), gpui::px(900.)));
+            view.run_until_parked();
+            view.debug_bounds("account-words-0-0")
+                .expect("the sentence")
+                .size
+                .height
+        };
+        let line = height(2000.);
+        assert!(height(800.) >= line * 2., "it goes on to a second line");
+    }
+    #[gpui::test]
+    fn review_waits_for_the_suggestion(cx: &mut TestAppContext) {
+        let (page, view) = accounts_step(cx);
+        pick(&page, view, "assets.second");
+        page.update(view, |p, cx| p.review(cx));
+        view.run_until_parked();
+        page.read_with(view, |p, _| assert!(p.review_next && !p.busy));
+        suggest(
+            &page,
+            view,
+            json!({"cutoff": "2026-03-03", "invert": false}),
+        );
+        // It went on by itself; with no server signed in, that is as far as it gets.
+        page.read_with(view, |p, _| {
+            assert!(!p.review_next);
+            assert_eq!(
+                p.problem.as_deref(),
+                Some("Sign in to a Purser server to import.")
+            );
+        });
     }
     #[test]
     fn refuse_device_and_binary_uploads() {

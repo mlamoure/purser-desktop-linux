@@ -44,10 +44,11 @@ pub mod glow;
 pub mod protocol;
 pub mod registry;
 
-use crate::net::Server;
+use crate::kit::notice;
+use crate::net::{NetError, Server};
 use crate::report;
 use driver::{Command, Event, State};
-use gpui::{App, AppContext as _, Context, Entity, EntityId, EventEmitter, Global};
+use gpui::{App, AppContext as _, Context, Entity, EntityId, EventEmitter, Global, Task};
 use protocol::{Changed, Query};
 use registry::Note;
 use std::collections::{BTreeMap, HashSet};
@@ -65,6 +66,9 @@ pub enum LiveEvent {
         body: Arc<serde_json::Value>,
         first: bool,
     },
+    /// A subscription nothing has answered yet could not be read over REST either (the server
+    /// cannot be reached). Tried again until an [`LiveEvent::Answer`] comes.
+    Failed { id: String, error: NetError },
     /// Rows a write changed (ids only), before the updates it causes.
     Changed(Changed),
     /// The server wants the current token within 30 seconds (`auth_required`).
@@ -119,6 +123,10 @@ impl Shared {
 pub struct LiveHub {
     status: Status,
     shared: Arc<Mutex<Shared>>,
+    /// Subscriptions nothing has answered yet, and why ([`LiveEvent::Failed`]).
+    failed: BTreeMap<String, NetError>,
+    /// How often the socket has opened ([`once_back`]).
+    opened: u64,
     /// Bumped on every start and stop, so a stopped driver's late events are ignored.
     generation: u64,
 }
@@ -136,6 +144,8 @@ pub fn init(cx: &mut App) {
     let hub = cx.new(|_| LiveHub {
         status: Status::Off,
         shared: Arc::default(),
+        failed: BTreeMap::new(),
+        opened: 0,
         generation: 0,
     });
     cx.set_global(LiveGlobal(hub));
@@ -267,6 +277,84 @@ pub fn status(cx: &App) -> Status {
         .unwrap_or(Status::Off)
 }
 
+/// The socket is open: a new subscription is answered at once, so its first answer can be the read.
+pub fn is_open(cx: &App) -> bool {
+    status(cx) == Status::Live(State::Open)
+}
+
+/// How often the socket has opened: a view notes it as it starts a read that it makes once, over
+/// REST, for [`once_back`].
+pub fn opened(cx: &App) -> u64 {
+    hub(cx).read(cx).opened
+}
+
+/// Whether the socket has opened again since [`opened`] was `began`: a read that failed was lost
+/// in an outage that is over.
+pub fn is_back(began: u64, cx: &App) -> bool {
+    is_open(cx) && opened(cx) != began
+}
+
+/// Call `again` when the server may be back for a read that could not reach it: as soon as the
+/// socket has opened again since `began`, else after the polling interval (a short outage the
+/// socket outlived, or a server without one). Dropping the task stops it.
+pub fn once_back<V: 'static>(
+    cx: &mut Context<V>,
+    began: u64,
+    again: impl FnOnce(&mut V, &mut Context<V>) + 'static,
+) -> Task<()> {
+    let (tx, reopened) = async_channel::bounded(1);
+    if is_back(began, cx) {
+        let _ = tx.try_send(());
+    }
+    let events = cx.subscribe(&hub(cx), move |_, _, ev: &LiveEvent, cx| {
+        if matches!(ev, LiveEvent::StateChanged) && is_back(began, cx) {
+            let _ = tx.try_send(());
+        }
+    });
+    let interval = cx.background_executor().timer(protocol::POLL_INTERVAL);
+    cx.spawn(async move |this, cx| {
+        let reopened = std::pin::pin!(reopened.recv());
+        futures::future::select(reopened, interval).await;
+        drop(events);
+        this.update(cx, again).ok();
+    })
+}
+
+/// What a view shows for a read it has no answer to: `loading`, or that the server cannot be
+/// reached.
+pub fn waiting_words(sub: Option<&Subscription>, loading: &str, cx: &App) -> String {
+    sub.and_then(|s| {
+        hub(cx)
+            .read(cx)
+            .failed
+            .get(s.id())
+            .map(notice::read_failure)
+    })
+    .unwrap_or_else(|| loading.to_string())
+}
+
+/// The socket as tests need it: its state, and what views ask of it instead of a driver.
+#[cfg(test)]
+pub fn stand_in(state: State, cx: &mut App) -> async_channel::Receiver<Command> {
+    let (tx, commands) = async_channel::unbounded();
+    hub(cx).update(cx, |h, cx| {
+        h.shared.lock().expect("live state").commands = Some(tx);
+        h.set_status(Status::Live(state), cx);
+    });
+    commands
+}
+
+/// Every subscription views hold: its id and path.
+#[cfg(test)]
+pub fn wanted(cx: &App) -> Vec<(String, String)> {
+    let shared = hub(cx).read(cx).shared.clone();
+    let s = shared.lock().expect("live state");
+    s.wanted
+        .iter()
+        .map(|(id, w)| (id.clone(), w.path.clone()))
+        .collect()
+}
+
 /// The status line's live part (DESIGN.md §4).
 pub fn status_words(cx: &App) -> String {
     words(&status(cx))
@@ -307,6 +395,9 @@ impl LiveHub {
             "live_state",
             serde_json::json!({"state": state, "reason": reason, "words": words(&status)}),
         );
+        if status == Status::Live(State::Open) {
+            self.opened += 1;
+        }
         self.status = status;
         cx.emit(LiveEvent::StateChanged);
         cx.notify();
@@ -349,6 +440,7 @@ impl LiveHub {
     fn stop(&mut self, cx: &mut Context<Self>) {
         // Dropping the only sender ends the driver, which closes the socket.
         self.shared.lock().expect("live state").commands = None;
+        self.failed.clear();
         self.generation += 1;
         self.set_status(Status::Off, cx);
     }
@@ -363,12 +455,21 @@ impl LiveHub {
                     serde_json::json!({"id": answer.id, "status": answer.status, "first": first,
                         "via": if answer.etag.is_empty() { "rest" } else { "socket" }}),
                 );
+                self.failed.remove(&answer.id);
                 cx.emit(LiveEvent::Answer {
                     id: answer.id,
                     status: answer.status,
                     body: Arc::new(answer.body),
                     first,
                 });
+            }
+            Event::ReadFailed { id, error } => {
+                {
+                    let shared = self.shared.lock().expect("live state");
+                    self.failed.retain(|id, _| shared.wanted.contains_key(id));
+                }
+                self.failed.insert(id.clone(), error.clone());
+                cx.emit(LiveEvent::Failed { id, error });
             }
             Event::Note(Note::Unchanged { id }) => {
                 report::event(cx, "live_unchanged", serde_json::json!({"id": id}));

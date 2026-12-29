@@ -184,7 +184,7 @@ impl SelectionPage {
                     }
                     Err(e) => {
                         this.state.update(cx, |s, cx| s.request_failed(&e, cx));
-                        this.problem = Some(e.to_string());
+                        this.problem = Some(crate::kit::notice::read_failure(&e));
                     }
                 }
                 cx.notify();

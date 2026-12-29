@@ -245,6 +245,15 @@ pub fn offers_sign_in(words: &str) -> bool {
     words.ends_with(SIGN_IN_AGAIN)
 }
 
+/// Why a page's read failed, beside what it was reading: every page says it the same way when the
+/// server could not be reached.
+pub fn read_failure(e: &NetError) -> String {
+    match e {
+        NetError::Unreachable(_) => error_sentence(e).0,
+        _ => e.to_string(),
+    }
+}
+
 /// A failed request as a sentence a person can act on, and the raw text for "Show details"
 /// (§17.4 "Values": an error says what went wrong and what to do). Where the server explained
 /// itself (a `detail` in its answer), its words lead, as the web shows them.
@@ -348,14 +357,10 @@ pub fn server_detail(body: &str) -> Option<Detail> {
 /// Capital first letter, a full stop at the end.
 fn sentence_case(s: &str) -> String {
     let mut chars = s.chars();
-    let mut out: String = match chars.next() {
-        Some(c) => c.to_uppercase().chain(chars).collect(),
-        None => return String::new(),
-    };
-    if !out.ends_with(['.', '!', '?']) {
-        out.push('.');
+    match chars.next() {
+        Some(c) => super::values::full_stop(&c.to_uppercase().chain(chars).collect::<String>()),
+        None => String::new(),
     }
-    out
 }
 
 #[cfg(test)]

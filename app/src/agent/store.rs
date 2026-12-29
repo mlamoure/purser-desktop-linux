@@ -107,7 +107,7 @@ impl EventEmitter<StoreEvent> for AgentStore {}
 
 /// A watched read's body as `T`, or why there is none, in words.
 fn decoded<T: serde::de::DeserializeOwned>(what: &str, body: Body) -> Result<T, String> {
-    let body = body.map_err(|e| e.to_string())?;
+    let body = body.map_err(|e| crate::kit::notice::read_failure(&e))?;
     api::decode(what, body).map_err(|e| e.to_string())
 }
 

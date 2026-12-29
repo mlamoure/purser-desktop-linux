@@ -364,6 +364,27 @@ fn an_unmatched_entry() {
     );
 }
 
+/// Paying without a bank row is a late bill's (purser#1665), whatever the entry's account.
+#[test]
+fn an_unmatched_entry_is_never_paid_from_its_card() {
+    let mut r = Run::new();
+    let mut entry = serde_json::Value::Null;
+    for b in &mut r.fake.bills {
+        if b["transaction_id"] == "syn-entry-1" {
+            b["connected"] = false.into();
+            entry = b.clone();
+        }
+    }
+    assert_eq!(entry["connected"], false);
+    let read = r.m.start();
+    r.exec(read);
+    assert_eq!(
+        r.labels("e:syn-entry-1"),
+        ["Find transaction", "Edit entry"]
+    );
+    assert_eq!(r.labels("b:syn-bill-tax")[0], "Mark paid");
+}
+
 #[test]
 fn payment_variations_confirm_offers_undo_and_bulk() {
     let mut r = Run::new();
@@ -622,11 +643,10 @@ fn split_entries_review_preview_merge() {
     r.panel_press("Preview");
     assert_eq!(r.last_call().2.unwrap()["dry_run"], json!(true));
     let p = r.m.open_panel_view().unwrap();
-    assert!(
-        p.lines
-            .iter()
-            .any(|l| l.text.starts_with("Merging makes the bank row the record"))
-    );
+    assert!(p.lines.iter().any(|l| {
+        l.text
+            .starts_with("Matching makes the bank transaction the record")
+    }));
     // Unticking one entry makes the preview stale: Merge goes until a new preview.
     let e = r.m.panel_toggle(0);
     r.exec(e);
@@ -635,18 +655,18 @@ fn split_entries_review_preview_merge() {
             .unwrap()
             .actions
             .iter()
-            .any(|a| a.label == "Merge")
+            .any(|a| a.label == "Match")
     );
     let e = r.m.panel_toggle(0);
     r.exec(e);
-    r.panel_press("Merge");
+    r.panel_press("Match");
     let body = r.last_call().2.unwrap();
     assert_eq!(body["dry_run"], json!(false));
     assert_eq!(body["create_rule"], json!(false));
     assert!(!r.has(key), "the merged combination left the list");
     assert!(
         r.heading_lines("split_entries")
-            .contains(&"Merged 2 split entries.".to_string())
+            .contains(&"Matched 2 split entries.".to_string())
     );
 }
 
@@ -1142,7 +1162,7 @@ fn a_match_card_shows_the_row_as_it_will_be_recorded() {
     assert_eq!(
         purser_desktop::attention::words::money(Some(&lines.total)),
         posted,
-        "the total is the bank row's"
+        "the total is the bank transaction's"
     );
     assert!(
         recorded

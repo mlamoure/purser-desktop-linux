@@ -96,7 +96,7 @@ pub fn link_question(path: &str, count: u64) -> Option<String> {
     };
     Some(if path.ends_with("/state") {
         format!(
-            "Activating this rule links {} now, as soon as you confirm (also any your matching option would leave as cards). Merging rows changes no balance, so the balance check cannot catch a wrong one; unlink one from the rule's list.",
+            "Activating this rule links {} now, as soon as you confirm (also any your matching option would leave as cards). Linking transactions changes no balance, so the balance check cannot catch a wrong one; unlink one from the rule's list.",
             pairs("")
         )
     } else {
@@ -148,7 +148,7 @@ mod tests {
         assert_eq!(link_question("/rules/r1/state", 0), None);
         assert_eq!(
             link_question("/rules/r1/state", 1).unwrap(),
-            "Activating this rule links 1 pair now, as soon as you confirm (also any your matching option would leave as cards). Merging rows changes no balance, so the balance check cannot catch a wrong one; unlink one from the rule's list."
+            "Activating this rule links 1 pair now, as soon as you confirm (also any your matching option would leave as cards). Linking transactions changes no balance, so the balance check cannot catch a wrong one; unlink one from the rule's list."
         );
         assert!(
             link_question("/rules/r1", 3)

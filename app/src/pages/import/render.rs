@@ -74,7 +74,7 @@ fn line(words: impl Into<SharedString>, ok: bool, cx: &App) -> Div {
 }
 
 impl ImportPage {
-    fn quicken(&self) -> bool {
+    pub(super) fn quicken(&self) -> bool {
         matches!(self.source.as_deref(), Some(Source::Quicken(_)))
     }
 
@@ -362,6 +362,50 @@ impl ImportPage {
         rows
     }
 
+    /// The type of the account the rows go into.
+    fn target_type(&self, a: &Account, cx: &App) -> String {
+        let target = a.target.value(cx).unwrap_or_default();
+        if target == "create" {
+            return a.kind.value(cx).unwrap_or_default();
+        }
+        self.known_accounts
+            .iter()
+            .find(|k| string(&k["path"]) == target)
+            .map_or_else(
+                || string(&a.row["type"]).to_string(),
+                |k| string(&k["type"]).to_string(),
+            )
+    }
+
+    /// What a QIF or CSV account's options do to its rows, under its target: what the server
+    /// suggested for the target, or the person set. Options… changes either.
+    pub(super) fn option_words(&self, a: &Account, cx: &App) -> Vec<String> {
+        let mut out = vec![];
+        if self.quicken() || a.target.value(cx).as_deref() == Some("skip") {
+            return out;
+        }
+        if let Ok(Some(day)) = a.cutoff.read(cx).current(cx) {
+            out.push(format!(
+                "Rows from {} on are left to your bank feed",
+                values::date(&day)
+            ));
+        }
+        if a.suspect {
+            out.push(format!(
+                "Amounts look reversed for a {}: {}",
+                values::humanize(&self.target_type(a, cx)).to_lowercase(),
+                if a.invert {
+                    "their signs are flipped"
+                } else {
+                    "their signs are left as they are"
+                }
+            ));
+        } else if a.invert {
+            out.push("The amounts' signs are flipped".into());
+        }
+        out
+    }
+
     fn target_words(&self, a: &Account, cx: &App) -> (String, Option<Tone>) {
         let target = a.target.value(cx).unwrap_or_default();
         match target.as_str() {
@@ -384,7 +428,7 @@ impl ImportPage {
                     .known_accounts
                     .iter()
                     .find(|k| string(&k["path"]) == path);
-                let feed = known.is_some_and(|k| !k["connection_id"].is_null());
+                let feed = known.is_some_and(crate::register::wire::has_feed);
                 let same = string(&a.row["existing_account"]["path"]) == path;
                 (
                     if same {
@@ -572,6 +616,16 @@ impl ImportPage {
                             d.child(controls::state_pill("Bank feed", Tone::Positive, cx))
                         }),
                 );
+            for (n, words_) in self.option_words(a, cx).into_iter().enumerate() {
+                // On as many lines as it needs: the cell ends its words in an ellipsis after the
+                // first, which cut off what happens to the signs.
+                into = into.child(
+                    help(words_, cx)
+                        .debug_selector(move || format!("account-words-{i}-{n}"))
+                        .whitespace_normal()
+                        .line_clamp(4),
+                );
+            }
             if let Some(n) = need {
                 into = into.child(
                     div()
@@ -832,14 +886,13 @@ impl ImportPage {
                         ),
                 );
             }
-            let suspect = a.row["sign"]["suspect"] == true;
             sheet = sheet.child(ui::tagged(
                 "options-invert",
                 Checkbox::new("options-invert")
-                    .label(if suspect {
+                    .label(if a.suspect {
                         format!(
                             "Amounts look reversed for a {}: flip their signs",
-                            values::humanize(string(&a.row["type"])).to_lowercase()
+                            values::humanize(&self.target_type(a, cx)).to_lowercase()
                         )
                     } else {
                         "Flip the amounts' signs".to_string()
@@ -1168,7 +1221,7 @@ impl ImportPage {
                 d = d.child(Notice::warning(
                     format!("differs-{}", string(&a["name"])),
                     format!(
-                        "{}: the file and Purser differ on the day before the feed. With this cutoff, {} in the file and {} in Purser. Choose another cutoff in the account's Options….",
+                        "{}: the file and Purser differ on the day before the feed. With this cutoff, {} in the file and {} in Purser. Use the account's Options… to choose another cutoff.",
                         words::account_label(string(&a["name"])),
                         values::money(check["file_balance"].as_str(), "USD"),
                         values::money(check["ledger_balance"].as_str(), "USD")
@@ -1659,16 +1712,8 @@ impl ImportPage {
     fn review_button(&self, cx: &mut Context<Self>) -> Div {
         tag(
             "import-review",
-            controls::button("import-review", "Review", Kind::Main).on_press(ui::pressed(
-                cx,
-                |this, _, cx| match this.prepare(cx) {
-                    Ok(request) => this.transmit(request, false, cx),
-                    Err(e) => {
-                        this.problem = Some(e);
-                        cx.notify();
-                    }
-                },
-            )),
+            controls::button("import-review", "Review", Kind::Main)
+                .on_press(ui::pressed(cx, |this, _, cx| this.review(cx))),
         )
     }
 }
@@ -1677,6 +1722,11 @@ impl Render for ImportPage {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.initialize {
             self.mapping(w, cx);
+        }
+        self.follow_targets(w, cx);
+        if self.review_next && !self.accounts.iter().any(|a| a.waiting) {
+            self.review_next = false;
+            self.review(cx);
         }
         if matches!(self.stage, Stage::Map | Stage::Details) {
             self.sync_symbols(w, cx);

@@ -535,13 +535,13 @@ pub fn review_count(key: &str, n: u32) -> String {
     }
 }
 
-/// "2 days before the row", "the same day as the row".
+/// "2 days before the bank transaction", "the same day as the bank transaction".
 pub fn days_from_row(days: i64) -> String {
     if days == 0 {
-        return "the same day as the row".into();
+        return "the same day as the bank transaction".into();
     }
     format!(
-        "{} {} the row",
+        "{} {} the bank transaction",
         plural(days.abs(), "day", "days"),
         if days < 0 { "before" } else { "after" }
     )
@@ -689,7 +689,7 @@ mod tests {
         );
         assert!(dismiss_all_prompt("late_bills", 2).is_none());
         assert_eq!(days_apart_text(-3), "3 days earlier");
-        assert_eq!(days_from_row(0), "the same day as the row");
+        assert_eq!(days_from_row(0), "the same day as the bank transaction");
         assert_eq!(
             closed_target_message("payee = Contoso", "-> [Old Savings]"),
             "Rule payee = Contoso sends rows to Old Savings, which is closed: reopen the account \

@@ -912,7 +912,7 @@ fn rows_waiting_for_a_decision_say_so() {
     );
     assert_eq!(
         transfer.words,
-        "A transfer to Rainy Day Savings, its row Dec 11, 2026, plus $4.50"
+        "A transfer to Rainy Day Savings, its date Dec 11, 2026, plus $4.50"
     );
     let matched = v.recommendation(RecKind::Match).unwrap();
     assert_eq!(
@@ -1439,7 +1439,7 @@ fn a_match_places_the_difference_on_its_line() {
     let groups: Vec<_> = card.groups.iter().map(|g| g.key.title()).collect();
     assert_eq!(groups, ["Income", "Expenses", "Transfers"]);
     assert_eq!(card.total_label, "Total · this deposit");
-    assert_eq!(card.total, "3194.7800", "the bank row's amount");
+    assert_eq!(card.total, "3194.7800", "the bank transaction's amount");
     assert_eq!(
         changed(&r),
         [(
@@ -1766,7 +1766,7 @@ fn mark_paid_finds_the_bank_row_of_a_transfers_fed_side(cx: &mut TestAppContext)
     assert_eq!(app.requests(&format!("GET /expected/{id}/candidates")), 1);
     assert!(
         app.drawn("paid-0"),
-        "the other account's bank row is listed"
+        "the other account's bank transaction is listed"
     );
     app.click("paid-0");
     app.click("sheet-save");
@@ -1923,7 +1923,10 @@ fn mark_paid_posts_a_transfer_no_bank_feeds(cx: &mut TestAppContext) {
     plan_transfer(&mut app, SAVINGS, CARD);
     app.go(account("syn-savings", "Rainy Day Savings"));
     let id = mark_paid(&mut app);
-    assert!(!app.drawn("paid-0"), "there is no bank row to choose");
+    assert!(
+        !app.drawn("paid-0"),
+        "there is no bank transaction to choose"
+    );
     assert_eq!(app.requests("GET /expected/"), 0);
 
     let to = |path: &str| serde_json::json!({"category": format!("[{path}]")});
@@ -2063,6 +2066,54 @@ fn personal_clearing_mark_round_trips_through_the_register(cx: &mut TestAppConte
     assert_eq!(app.read(|p| p.total()), Some(1));
 }
 
+/// Without a bank feed the person is the evidence (purser#1665): the ring, the Not cleared tab
+/// with its count and its words, and no balance band.
+#[gpui::test]
+fn an_account_without_a_feed_is_cleared_by_hand(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    let by_hand = serde_json::json!({"account": SAVINGS, "category": "expenses.food.dining",
+        "amount": "-3.00", "payee": "Contoso Coffee", "status": "pending"});
+    app.read(|p| p.synthetic_write("POST", "/transactions", by_hand));
+    app.go(account("syn-savings", "Rainy Day Savings"));
+    assert!(app.drawn("row-0-mark"));
+    for part in ["band-purser", "band-not-cleared", "band-online"] {
+        assert!(!app.drawn(part), "{part}");
+    }
+    let id = app.top(1)[0].id.clone();
+    app.click("register-views-1");
+    let listed = app.read(|p| p.total()).unwrap();
+    assert!(listed > 0);
+    assert_eq!(app.top(1)[0].id, id);
+    // The ring marks it: it leaves the list, and the menu takes the mark back.
+    app.click("row-0-mark");
+    assert_eq!(app.events("row_written").last().unwrap()["ok"], true);
+    assert_eq!(app.read(|p| p.total()), Some(listed - 1));
+    app.click("register-views-0");
+    let marked = app.top(1)[0].clone();
+    assert_eq!(marked.id, id);
+    assert!(marked.clearing_marked);
+    app.click("row-0-more");
+    app.click("menu-unmark-cleared");
+    app.click("register-views-1");
+    assert_eq!(app.read(|p| p.total()), Some(listed));
+}
+
+/// A server of the release before (purser#1665) sends such an account no figures and no marks:
+/// no ring, no count, no error.
+#[gpui::test]
+fn an_account_without_a_feed_looks_as_before_with_an_older_server(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    app.read(|p| p.synthetic_marks_need_a_feed(true));
+    app.go(account("syn-savings", "Rainy Day Savings"));
+    assert!(app.read(|p| p.total()).unwrap() > 0);
+    assert!(!app.drawn("row-0-mark"));
+    assert!(!app.drawn("band-purser"));
+    assert!(!app.drawn("account-error"));
+    app.click("row-0-more");
+    let menu = app.read(|p| p.menu_keys()).unwrap();
+    assert!(!menu.iter().any(|k| k.starts_with("mark-")), "{menu:?}");
+}
+
 #[gpui::test]
 fn recommended_split_opens_its_own_card_and_editor(cx: &mut TestAppContext) {
     let mut app = open(cx, 40);
@@ -2120,7 +2171,7 @@ fn merged_record_explains_coverage_and_unmerges_the_record_after_confirmation() 
     let Cell::Fixed(tag) = v.cell else {
         panic!("expected a merge record")
     };
-    assert_eq!(tag.label, "Merged");
+    assert_eq!(tag.label, "Matched");
     assert!(tag.why.contains("Payroll") && tag.why.contains("automatically"));
     assert!(Action::Unmerge.confirm().is_some());
     let w = purser_desktop::register::forms::action_request(&row, Action::Unmerge).unwrap();
@@ -2171,6 +2222,59 @@ fn a_recommendations_decisions_fit_the_category_cell(cx: &mut TestAppContext) {
             );
         }
     }
+}
+
+/// Issue #112: Match and Not this one are never cut short. At every width of the register they
+/// are whole in words, or both are a mark; GPUI's test text gives every character 0.6 em, as a
+/// monospace UI font does.
+#[gpui::test]
+fn a_recommendations_decisions_are_never_cut_short(cx: &mut TestAppContext) {
+    let mut app = open(cx, 40);
+    let matched = app.read(|p| p.proposed_row()).expect("a proposed match");
+    let matched = app.read(|p| p.position_of(&matched)).unwrap();
+    if app.read(|p| p.chart_shown()) {
+        app.keys("g");
+    }
+    app.keys("home");
+    for _ in 0..matched {
+        app.keys("j");
+    }
+    let mut drawn = std::collections::BTreeSet::new();
+    for width in (800..1500).step_by(25).chain([2400]) {
+        app.cx
+            .simulate_resize(gpui::size(gpui::px(width as f32), gpui::px(1400.0)));
+        app.cx.run_until_parked();
+        app.keys("k j");
+        let bounds = |app: &mut App, s: String| {
+            let s: &'static str = Box::leak(s.into_boxed_str());
+            app.cx.debug_bounds(s).unwrap()
+        };
+        let cell = bounds(&mut app, format!("row-{matched}-category-cell"));
+        let marks: Vec<bool> = [("match", "Match"), ("not-this-one", "Not this one")]
+            .into_iter()
+            .map(|(button, label)| {
+                let b = bounds(&mut app, format!("row-{matched}-{button}"));
+                assert!(
+                    b.left() >= cell.left() && b.right() <= cell.right(),
+                    "{button} inside the category cell at {width}: {b:?} in {cell:?}"
+                );
+                // The label at 12 px and the button's own padding, 4 px a side.
+                let words = gpui::px(label.len() as f32 * 0.6 * 12.0 + 8.0);
+                let mark = b.size.width <= b.size.height + gpui::px(4.0);
+                assert!(
+                    mark || b.size.width >= words,
+                    "{label} is cut at {width}: {b:?} for {words:?} of words"
+                );
+                mark
+            })
+            .collect();
+        assert_eq!(
+            marks[0], marks[1],
+            "both in words or both a mark at {width}"
+        );
+        drawn.insert(marks[0]);
+    }
+    assert_eq!(drawn.len(), 2, "both ways were drawn");
 }
 
 /// A11: Remove the split asks first, in the web's words; Esc and Keep split keep it, and only

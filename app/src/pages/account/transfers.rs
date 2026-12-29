@@ -107,7 +107,7 @@ impl AccountPage {
                 }
                 Err(f)=>{
                     this.failed(&f,cx);
-                    this.sheet_error=Some(format!("Could not check for matching rows. {}",super::sentence(&f)));
+                    this.sheet_error=Some(format!("Could not check for matching transactions. {}",super::sentence(&f)));
                 }
             }
             cx.notify();
@@ -126,7 +126,7 @@ impl AccountPage {
         }
         if let Some(tx) = self.tx(id) {
             if let Some(rows) = rows {
-                d = d.child(note(format!("Link to a row on {target}?"), cx));
+                d = d.child(note(format!("Link to a transaction on {target}?"), cx));
                 for (i, row) in rows.iter().enumerate() {
                     let Some(pair) = partner(&tx, target, row) else {
                         continue;

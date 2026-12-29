@@ -576,7 +576,7 @@ pub fn working_strip(store: &Entity<AgentStore>, cx: &App) -> Option<Div> {
             .children(working.into_iter().enumerate().map(|(ix, w)| {
                 let (line, changed) = words::working(&w.first_line, w.changed);
                 let spoken = match &changed {
-                    Some(c) => format!("{line}. {c}"),
+                    Some(c) => crate::kit::values::sentences([&line, c]),
                     None => line.clone(),
                 };
                 let id = w.request_id.clone();

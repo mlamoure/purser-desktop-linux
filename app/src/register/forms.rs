@@ -76,26 +76,23 @@ pub enum EntryMode {
     OneSide,
 }
 
-pub fn entry_mode(here_fed: bool, other_fed: Option<bool>) -> EntryMode {
-    match other_fed {
+/// By whether each account's bank sends its own rows (`sends_own_rows`); `there` is a
+/// transfer's other account.
+pub fn entry_mode(here: bool, there: Option<bool>) -> EntryMode {
+    match there {
         None => {
-            if here_fed {
+            if here {
                 EntryMode::Waits
             } else {
                 EntryMode::Posts
             }
         }
-        Some(there) => match (here_fed, there) {
+        Some(there) => match (here, there) {
             (true, true) => EntryMode::Waits,
             (false, false) => EntryMode::Posts,
             _ => EntryMode::OneSide,
         },
     }
-}
-
-/// A loan or property feed reports balances, not individual transfer rows (decision 406).
-fn sends_own_rows(connected: bool, account_type: &str) -> bool {
-    connected && !matches!(account_type, "loan" | "property")
 }
 
 /// The Add transaction form.
@@ -130,15 +127,13 @@ impl AddDraft {
 
     /// The mode, once a transfer's other account is known (None while it is not).
     pub fn mode(&self, account: &AccountDetail, accounts: &[Named]) -> Option<EntryMode> {
-        let here = account.connection_id.is_some();
+        let here = account.sends_own_rows();
         match self.transfer_to() {
             None => Some(entry_mode(here, None)),
-            Some(p) => accounts.iter().find(|a| a.path == p).map(|o| {
-                entry_mode(
-                    sends_own_rows(here, &account.account_type),
-                    Some(sends_own_rows(o.connection_id.is_some(), &o.account_type)),
-                )
-            }),
+            Some(p) => accounts
+                .iter()
+                .find(|a| a.path == p)
+                .map(|o| entry_mode(here, Some(o.sends_own_rows()))),
         }
     }
 
@@ -157,7 +152,7 @@ impl AddDraft {
     /// The help line under the form.
     pub fn help(&self, account: &AccountDetail, accounts: &[Named]) -> String {
         let transfer = self.transfer_to().is_some();
-        let fed_name = if sends_own_rows(account.connection_id.is_some(), &account.account_type) {
+        let fed_name = if account.sends_own_rows() {
             account.name.clone()
         } else {
             self.transfer_to()
@@ -166,10 +161,10 @@ impl AddDraft {
                 .unwrap_or_default()
         };
         let mut s = match self.mode(account, accounts) {
-            Some(EntryMode::Waits) if transfer => "Both accounts have a bank feed, so the transfer waits for both bank rows before it counts.".to_string(),
-            Some(EntryMode::Waits) => "The manual transaction counts from its date. When the bank’s row matches, it takes the entry’s place.".into(),
-            Some(EntryMode::OneSide) => format!("Only {fed_name}'s bank sends a row for this transfer, so it counts on both accounts now; {fed_name}'s bank row joins it when it arrives."),
-            Some(EntryMode::Posts) if transfer => "Neither account's bank sends a row for this transfer, so it is posted and counts in both balances now.".into(),
+            Some(EntryMode::Waits) if transfer => "Both accounts have a bank feed, so the transfer waits for both bank transactions before it counts.".to_string(),
+            Some(EntryMode::Waits) => "The manual transaction counts from its date. When the bank’s transaction matches, it takes the entry’s place.".into(),
+            Some(EntryMode::OneSide) => format!("Only {fed_name}'s bank sends a transaction for this transfer, so it counts on both accounts now; {fed_name}'s bank transaction joins it when it arrives."),
+            Some(EntryMode::Posts) if transfer => "Neither account's bank sends a transaction for this transfer, so it is posted and counts in both balances now.".into(),
             Some(EntryMode::Posts) => "The manual transaction counts from its date.".into(),
             None => String::new(),
         };
@@ -761,7 +756,7 @@ mod tests {
             name: "Everyday Checking".into(),
             path: "assets.checking".into(),
             account_type: "checking".into(),
-            connection_id: fed.then(|| "c1".into()),
+            feed_provider: fed.then(|| "simplefin".into()),
             ..AccountDetail::default()
         }
     }
@@ -771,7 +766,7 @@ mod tests {
             id: "a2".into(),
             name: "Rainy Day Savings".into(),
             path: "assets.savings".into(),
-            connection_id: fed.then(|| "c1".into()),
+            feed_provider: fed.then(|| "simplefin".into()),
             ..Named::default()
         }
     }
@@ -818,6 +813,24 @@ mod tests {
     }
 
     #[test]
+    fn a_manual_transaction_on_a_loan_or_property_never_waits() {
+        // Its feed reports a balance: no bank row has to come (purser#1660).
+        for kind in ["loan", "property"] {
+            let mut here = account(true);
+            here.account_type = kind.into();
+            let mut d = AddDraft::new("2026-12-13");
+            d.category = "expenses.dining".into();
+            d.amount = "100".into();
+            assert_eq!(d.mode(&here, &[]), Some(EntryMode::Posts), "{kind}");
+            assert_eq!(
+                d.help(&here, &[]),
+                "The manual transaction counts from its date."
+            );
+            assert_eq!(d.outcome(&here, &[], "2026-12-13"), (false, false, false));
+        }
+    }
+
+    #[test]
     fn transfer_status_and_hint_follow_the_bank_rows_in_either_direction() {
         let mut draft = AddDraft::new("2026-12-13");
         draft.category = "[assets.savings]".into();
@@ -828,15 +841,20 @@ mod tests {
                     "checking",
                     kind,
                     "pending",
-                    "Only Everyday Checking's bank sends a row",
+                    "Only Everyday Checking's bank sends a transaction",
                 ),
                 (
                     kind,
                     "savings",
                     "pending",
-                    "Only Rainy Day Savings's bank sends a row",
+                    "Only Rainy Day Savings's bank sends a transaction",
                 ),
-                (kind, kind, "posted", "Neither account's bank sends a row"),
+                (
+                    kind,
+                    kind,
+                    "posted",
+                    "Neither account's bank sends a transaction",
+                ),
                 (
                     "checking",
                     "savings",
@@ -865,7 +883,7 @@ mod tests {
         assert_eq!(d.mode(&account(true), &accts), Some(EntryMode::OneSide));
         assert!(
             d.help(&account(true), &accts)
-                .starts_with("Only Everyday Checking's bank sends a row for this transfer")
+                .starts_with("Only Everyday Checking's bank sends a transaction for this transfer")
         );
         let b = d
             .request(&account(true), &accts, "2026-12-13")

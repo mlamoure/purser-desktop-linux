@@ -432,6 +432,46 @@ fn pointer_creates_a_schedule_with_split_lines(cx: &mut TestAppContext) {
     assert!(name.contains("estimated minus $95.00"), "{name}");
 }
 
+/// purser#1675: a card payment of the spending so far leaves later payments without an estimate,
+/// and Statements to average shows only for a choice that averages. A server that does not know
+/// the choice refuses it: its words stand in the form, which stays open with what was chosen.
+#[gpui::test]
+fn a_card_payment_can_be_the_spending_so_far(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    app.keys("n");
+    app.choose("target", "[liabilities.northwind_rewards_card]");
+    assert!(app.drawn("bills-form-payment_amount"));
+    assert!(!app.drawn("bills-form-later_estimate"));
+    app.choose("payment_amount", "statement_balance");
+    assert!(app.drawn("bills-form-later_window"));
+    app.choose("payment_amount", "cycle_to_date");
+    assert_eq!(app.form("later_estimate"), "none");
+    assert!(app.drawn("bills-form-later_estimate"));
+    assert!(!app.drawn("bills-form-later_window"));
+    app.choose("later_estimate", "statement_average");
+    assert!(app.drawn("bills-form-later_window"));
+    app.choose("later_estimate", "none");
+
+    let page = app.page();
+    app.cx
+        .update(|_, cx| page.read(cx).synthetic_without_spending_so_far());
+    app.click("bills-form-save");
+    let saved = app.last("bills_saved");
+    assert_eq!(saved["ok"], false, "{saved}");
+    let words = saved["error"].as_str().unwrap();
+    assert!(
+        words.starts_with("payment_amount: Input should be"),
+        "{words}"
+    );
+    assert!(app.drawn("bills-form-error"));
+    assert_eq!(app.form("payment_amount"), "cycle_to_date");
+
+    app.choose("payment_amount", "statement_balance");
+    assert_eq!(app.form("later_estimate"), "statement_average");
+    app.click("bills-form-save");
+    assert_eq!(app.last("bills_saved")["ok"], true);
+}
+
 /// The form's three groups, everything in view: no part of it waits behind a disclosure, and the
 /// split is one button until it is opened (purser#1622).
 #[gpui::test]
@@ -591,33 +631,6 @@ fn the_bank_texts_keep_the_servers_limits(cx: &mut TestAppContext) {
     assert!(!app.drawn("bills-text-10"));
     app.click("bills-text-9-remove");
     assert!(app.drawn("bills-text-add"));
-}
-
-/// A server of the release before the preview: the form has none, says no error, and saves a
-/// bank text in the field that server has.
-#[gpui::test]
-fn an_older_server_has_no_preview(cx: &mut TestAppContext) {
-    let mut app = open(cx);
-    app.keys("n");
-    assert!(app.drawn("bills-form-preview"));
-    app.keys("escape");
-    let page = app.page();
-    app.cx
-        .update(|_, cx| page.read(cx).synthetic_older_server(true));
-    app.keys("n");
-    app.cx
-        .executor()
-        .advance_clock(std::time::Duration::from_millis(400));
-    app.cx.run_until_parked();
-    assert!(!app.drawn("bills-form-preview") && !app.drawn("bills-preview-error"));
-    app.choose("target", "expenses.utilities");
-    app.fill("bills-form-payee", "Lucerne Util");
-    app.fill("bills-form-amount", "-86.00");
-    app.choose("payee_match", "contains");
-    app.fill("bills-text-0", "LUCERNE");
-    app.click("bills-form-save");
-    let saved = app.last("bills_saved");
-    assert_eq!(saved["ok"], true, "{saved}");
 }
 
 #[gpui::test]

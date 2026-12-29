@@ -57,6 +57,14 @@ pub fn ago(ts: Option<&str>, now: i64) -> String {
     }
 }
 
+/// The day of a server timestamp on this computer's calendar ("Dec 24, 2026").
+fn local_day(ts: &str) -> String {
+    crate::accounts::parse_timestamp(ts)
+        .and_then(|unix| chrono::DateTime::from_timestamp(unix, 0))
+        .map(|t| t.with_timezone(&chrono::Local).date_naive().to_string())
+        .map_or_else(|| ts.into(), |day| values::date(&day))
+}
+
 /// Whether a timestamp is at or before `now`.
 pub fn past(ts: Option<&str>, now: i64) -> bool {
     ts.and_then(crate::accounts::parse_timestamp)
@@ -71,9 +79,24 @@ pub fn role(code: &str) -> &'static str {
     }
 }
 
+/// Whether an administrator disabled this user.
+pub fn disabled(v: &Value) -> bool {
+    v["disabled_at"].is_string()
+}
+
+/// Whether the server can disable and enable people: it sends `disabled_at` (null for an enabled
+/// one) and `api_tokens` with every user. Release 2026.12.9 sends neither and has no such action.
+pub fn can_disable(v: &Value) -> bool {
+    v.get("disabled_at").is_some() && v["api_tokens"].is_array()
+}
+
 /// How a user signs in, as the web's badges say it: "Password", "SSO", "Code not used yet",
-/// "Code expired". Until a code is used, no password of theirs works.
+/// "Code expired". Until a code is used, no password of theirs works. A disabled user has only
+/// "Disabled": no way of signing in works.
 pub fn sign_in(v: &Value, now: i64) -> Vec<&'static str> {
+    if disabled(v) {
+        return vec!["Disabled"];
+    }
     let mut words = Vec::new();
     match v["password_reset_expires_at"].as_str() {
         Some(until) if past(Some(until), now) => words.push("Code expired"),
@@ -90,8 +113,14 @@ pub fn sign_in(v: &Value, now: i64) -> Vec<&'static str> {
     words
 }
 
-/// The explainer for a pending code (the web's hint on its badge).
-pub fn code_hint(v: &Value, now: i64) -> Option<String> {
+/// The explainer for a disabled user or a pending code (the web's hint on its badge).
+pub fn sign_in_hint(v: &Value, now: i64) -> Option<String> {
+    if let Some(at) = v["disabled_at"].as_str() {
+        return Some(format!(
+            "Disabled on {}. They cannot sign in.",
+            local_day(at)
+        ));
+    }
     let until = v["password_reset_expires_at"].as_str()?;
     Some(if past(Some(until), now) {
         "Their last one-time code expired unused. If they cannot sign in, choose Reset password… for a new one.".into()
@@ -103,10 +132,21 @@ pub fn code_hint(v: &Value, now: i64) -> Option<String> {
     })
 }
 
-/// A one-time code just issued, for a user just added or for a reset (the web's `CodePanel`).
+/// Why a one-time code was issued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    Added,
+    Reset,
+    Enabled,
+}
+
+/// A one-time code just issued, for a user just added, a reset or a user enabled again (the web's
+/// `CodePanel`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Issued {
-    pub reset: bool,
+    pub why: Why,
+    /// They can also sign in through SSO.
+    pub sso: bool,
     pub email: String,
     pub code: String,
     pub url: String,
@@ -114,10 +154,11 @@ pub struct Issued {
 }
 
 impl Issued {
-    /// From the answer to Add user (`reset` false) or Reset password; an SSO-only user has none.
-    pub fn from_answer(v: &Value, email: &str, reset: bool) -> Option<Self> {
+    /// From the answer to Add user, Reset password or Enable; an SSO-only user has none.
+    pub fn from_answer(v: &Value, email: &str, why: Why) -> Option<Self> {
         Some(Issued {
-            reset,
+            why,
+            sso: v["has_oidc"] == true,
             email: v["email"].as_str().unwrap_or(email).to_string(),
             code: v["reset_code"].as_str()?.to_string(),
             url: v["reset_url"].as_str().unwrap_or_default().to_string(),
@@ -130,10 +171,15 @@ impl Issued {
     }
 
     pub fn what_happened(&self) -> String {
-        let first = if self.reset {
-            "Their old password no longer works, and they were signed out everywhere."
-        } else {
-            "They have no password until they use this code."
+        let first = match self.why {
+            Why::Reset => {
+                "Their old password no longer works, and they were signed out everywhere."
+            }
+            Why::Added => "They have no password until they use this code.",
+            Why::Enabled if self.sso => {
+                "They choose a new password with this code. Single sign-on works without the code."
+            }
+            Why::Enabled => "They choose a new password with this code.",
         };
         format!("{first} Give them this code and this address: {}", self.url)
     }
@@ -150,6 +196,52 @@ pub fn reset_prompt(email: &str) -> String {
     format!(
         "Reset the password of {email}? Their old password stops working and they are signed out everywhere, at once. You get a one-time code to give them, and they choose a new password with it. Their API tokens keep working."
     )
+}
+
+/// Before Disable (the web's `disableQuestion`): what ends, what stays, and what to look at.
+pub fn disable_prompt(v: &Value) -> String {
+    let mut parts = vec![format!(
+        "Disable {}? They are signed out everywhere, at once, and cannot sign in until you enable them again. Everything they entered stays.",
+        text(v, "email")
+    )];
+    let tokens: Vec<&str> = v["api_tokens"]
+        .as_array()
+        .map(|t| t.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !tokens.is_empty() {
+        parts.push(format!(
+            "These API tokens stop working for good, with the agents and scripts that use them: {}. To keep one running, first create a new token for it under your own account.",
+            tokens.join(", ")
+        ));
+    }
+    parts.push(
+        if v["role"] == "admin" {
+            "Webhooks they set up keep sending. Check them in Settings."
+        } else {
+            "An API token an administrator gave them keeps working. The administrator who created it can revoke it in Settings, Agents & API."
+        }
+        .into(),
+    );
+    parts.join("\n\n")
+}
+
+/// Before Enable (the web's `enableQuestion`): how they sign in again.
+pub fn enable_prompt(v: &Value) -> String {
+    let email = text(v, "email");
+    let mut words = if v["has_password"] == true {
+        format!(
+            "Enable {email}? They can sign in again. You get a one-time code to give them, and they choose a new password with it."
+        )
+    } else {
+        format!("Enable {email}? They can sign in again with single sign-on.")
+    };
+    if v["has_password"] == true && v["has_oidc"] == true {
+        words.push_str(" Single sign-on works without the code.");
+    }
+    if v["role"] == "admin" {
+        words.push_str(" Their old API tokens stay revoked.");
+    }
+    words
 }
 
 pub fn unlink_prompt(email: &str) -> String {
@@ -279,12 +371,13 @@ pub fn connect_trust(v: &Value) -> Vec<String> {
 }
 
 /// The MCP clients Purser documents, in the web's order.
-pub const CLIENTS: [(&str, &str); 6] = [
+pub const CLIENTS: [(&str, &str); 7] = [
     ("claude-code", "Claude Code"),
     ("claude-desktop", "Claude Desktop"),
     ("codex", "Codex"),
     ("gemini", "Gemini"),
     ("openclaw", "OpenClaw"),
+    ("muse", "Meta Muse"),
     ("other", "Other"),
 ];
 
@@ -306,12 +399,36 @@ pub fn needs_allow_http(mcp_url: &str) -> bool {
     })
 }
 
+/// Stands in for the tailnet address when Purser's own is not https.
+const EXAMPLE_TAILNET_MCP_URL: &str = "https://purser.example.ts.net/mcp";
+
+fn is_https(mcp_url: &str) -> bool {
+    url::Url::parse(mcp_url).is_ok_and(|u| u.scheme() == "https")
+}
+
+/// The chat message that has Muse build its own connector. It never holds the token: Muse asks
+/// for that in a prompt of its own, outside the chat.
+fn muse_message(mcp_url: &str) -> String {
+    format!(
+        "Connect to my Purser, the self-hosted personal finance app I run at home. It is on my tailnet and offers an MCP server over streamable HTTP at {mcp_url}, signed in with an API token sent as an Authorization: Bearer header. Build a custom connector for it. Ask me for the token through your secure credential prompt, not in this chat. Then call its describe tool, tell me which accounts you can see, and save the connection so you can use it in future conversations."
+    )
+}
+
+/// The guide a client's first step refers to, as the link shown under that step: the guide's
+/// title and its address.
+pub fn guide(client: &str) -> Option<(&'static str, &'static str)> {
+    (client == "muse").then_some((
+        "Connect Meta Muse",
+        "https://mlamoure.github.io/purser/how-to/connect-muse/",
+    ))
+}
+
 fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_default()
 }
 
 /// The ready-to-paste setup for `client`, with the token and the server's MCP address filled in
-/// (the web's `ClientInstructions`).
+/// (the web's `ClientInstructions`). Muse's message goes into a chat, so the token is left out.
 pub fn setup(client: &str, mcp_url: &str, token: &str) -> Setup {
     let bearer = format!("Bearer {token}");
     match client {
@@ -375,6 +492,36 @@ pub fn setup(client: &str, mcp_url: &str, token: &str) -> Setup {
             )],
             note: "Restart the gateway afterwards so the tools are picked up.".into(),
         },
+        "muse" => {
+            let https = is_https(mcp_url);
+            let address = if https {
+                mcp_url
+            } else {
+                EXAMPLE_TAILNET_MCP_URL
+            };
+            let mut steps: Vec<(String, Option<String>)> = vec![
+                (
+                    "Meta Muse runs in Meta's cloud and reaches Purser over your own Tailscale network. First put Purser on that network and let Muse join it.".into(),
+                    None,
+                ),
+                (
+                    "Then send Muse this message:".into(),
+                    Some(muse_message(address)),
+                ),
+            ];
+            if !https {
+                steps.push((
+                    format!(
+                        "Replace {EXAMPLE_TAILNET_MCP_URL} with the https:// address Tailscale gives Purser, followed by /mcp. Muse cannot use {mcp_url}."
+                    ),
+                    None,
+                ));
+            }
+            Setup {
+                steps,
+                note: "Muse asks for the token in a prompt of its own. Paste it there, never into the chat.".into(),
+            }
+        }
         _ => Setup {
             steps: vec![(
                 "Any MCP client that speaks streamable HTTP. The usual config shape:".into(),
@@ -387,8 +534,13 @@ pub fn setup(client: &str, mcp_url: &str, token: &str) -> Setup {
     }
 }
 
-/// Said under every client's setup.
-pub const SETUP_ADDRESS: &str = "The address above is the one Purser gives out (PURSER_PUBLIC_URL). If your agent reaches Purser at another address, change the host in the snippet.";
+const SETUP_ADDRESS: &str = "The address above is the one Purser gives out (PURSER_PUBLIC_URL). If your agent reaches Purser at another address, change the host in the snippet.";
+
+/// Said under a client's setup. Not under Muse's when Purser's address is not https: its message
+/// then carries the example address, not the one Purser gives out.
+pub fn address_note(client: &str, mcp_url: &str) -> Option<&'static str> {
+    (client != "muse" || is_https(mcp_url)).then_some(SETUP_ADDRESS)
+}
 
 #[cfg(test)]
 mod tests {
@@ -437,7 +589,7 @@ mod tests {
                 "reset_url":"https://purser.example.com/reset-password"
             }),
             "new@example.com",
-            false,
+            Why::Added,
         )
         .unwrap();
         assert_eq!(
@@ -452,8 +604,65 @@ mod tests {
         );
         assert!(issued.how_long(NOW).contains("you never see the password"));
         assert!(
-            Issued::from_answer(&json!({"reset_code":null}), "sso@example.com", false).is_none()
+            Issued::from_answer(&json!({"reset_code":null}), "sso@example.com", Why::Added)
+                .is_none()
         );
+    }
+
+    /// #1711: the web's words, and the previous release (no `disabled_at`, no `api_tokens`).
+    #[test]
+    fn disabling_and_enabling_say_what_ends_and_what_stays() {
+        let kim = json!({"email":"kim@example.com","role":"member","has_password":true,"disabled_at":null,"api_tokens":[]});
+        assert_eq!(
+            disable_prompt(&kim),
+            "Disable kim@example.com? They are signed out everywhere, at once, and cannot sign in until you enable them again. Everything they entered stays.\n\nAn API token an administrator gave them keeps working. The administrator who created it can revoke it in Settings, Agents & API."
+        );
+        assert_eq!(
+            enable_prompt(&kim),
+            "Enable kim@example.com? They can sign in again. You get a one-time code to give them, and they choose a new password with it."
+        );
+        let admin = json!({"email":"ada@example.com","role":"admin","has_password":true,"has_oidc":true,"disabled_at":null,"api_tokens":["my-agent","backup script"]});
+        assert_eq!(
+            disable_prompt(&admin),
+            "Disable ada@example.com? They are signed out everywhere, at once, and cannot sign in until you enable them again. Everything they entered stays.\n\nThese API tokens stop working for good, with the agents and scripts that use them: my-agent, backup script. To keep one running, first create a new token for it under your own account.\n\nWebhooks they set up keep sending. Check them in Settings."
+        );
+        assert_eq!(
+            enable_prompt(&admin),
+            "Enable ada@example.com? They can sign in again. You get a one-time code to give them, and they choose a new password with it. Single sign-on works without the code. Their old API tokens stay revoked."
+        );
+        let sso =
+            json!({"email":"sso@example.com","role":"member","has_password":false,"has_oidc":true});
+        assert_eq!(
+            enable_prompt(&sso),
+            "Enable sso@example.com? They can sign in again with single sign-on."
+        );
+        assert!(can_disable(&kim));
+        assert!(!can_disable(&sso), "release 2026.12.9 cannot");
+        let mut off = kim.clone();
+        off["disabled_at"] = json!("2026-12-24T12:00:00Z");
+        assert_eq!(sign_in(&off, NOW), ["Disabled"]);
+        assert_eq!(
+            sign_in_hint(&off, NOW).as_deref(),
+            Some("Disabled on Dec 24, 2026. They cannot sign in.")
+        );
+        let answer = |oidc: bool| {
+            json!({"email":"kim@example.com","has_oidc":oidc,"reset_code":"AAAA-BBBB",
+                "expires_at":"2026-12-25T12:00:00Z","reset_url":"https://purser.example.com/reset-password"})
+        };
+        for (oidc, first) in [
+            (
+                false,
+                "They choose a new password with this code. Give them",
+            ),
+            (
+                true,
+                "They choose a new password with this code. Single sign-on works without the code. Give them",
+            ),
+        ] {
+            let issued =
+                Issued::from_answer(&answer(oidc), "kim@example.com", Why::Enabled).unwrap();
+            assert!(issued.what_happened().starts_with(first));
+        }
     }
 
     #[test]
@@ -494,7 +703,7 @@ mod tests {
     #[test]
     fn each_client_gets_its_setup_with_the_token_and_address() {
         let url = "https://purser.example.com/mcp";
-        for (client, _) in CLIENTS {
+        for (client, _) in CLIENTS.into_iter().filter(|(c, _)| *c != "muse") {
             let s = setup(client, url, "tok_synthetic");
             let snippets: String = s.steps.iter().filter_map(|(_, s)| s.clone()).collect();
             if client != "codex" || !snippets.is_empty() {
@@ -518,6 +727,54 @@ mod tests {
                 .contains("--allow-http")
         );
         assert!(!needs_allow_http("http://localhost:8000/mcp"));
+    }
+
+    #[test]
+    fn meta_muse_is_listed_after_openclaw_and_before_other() {
+        let names: Vec<&str> = CLIENTS.iter().map(|(_, name)| *name).collect();
+        assert_eq!(names[4..], ["OpenClaw", "Meta Muse", "Other"]);
+        assert_eq!(
+            guide("muse").map(|(_, url)| url),
+            Some("https://mlamoure.github.io/purser/how-to/connect-muse/")
+        );
+        assert_eq!(guide("openclaw"), None);
+    }
+
+    /// Everything Muse's setup shows, and the one text of it that can be copied.
+    fn muse(mcp_url: &str) -> (String, String) {
+        let s = setup("muse", mcp_url, "tok_synthetic");
+        let copied: Vec<String> = s.steps.iter().filter_map(|(_, c)| c.clone()).collect();
+        assert_eq!(copied.len(), 1);
+        (format!("{s:?}"), copied[0].clone())
+    }
+
+    #[test]
+    fn muse_gets_a_message_with_an_https_address_and_never_the_token() {
+        let url = "https://purser.tailnet.example/mcp";
+        let (shown, message) = muse(url);
+        // Word for word the web's message: its `ClientInstructions.test.tsx` holds the same text.
+        assert_eq!(
+            message,
+            "Connect to my Purser, the self-hosted personal finance app I run at home. It is on my tailnet and offers an MCP server over streamable HTTP at https://purser.tailnet.example/mcp, signed in with an API token sent as an Authorization: Bearer header. Build a custom connector for it. Ask me for the token through your secure credential prompt, not in this chat. Then call its describe tool, tell me which accounts you can see, and save the connection so you can use it in future conversations."
+        );
+        assert!(!shown.contains("tok_synthetic"));
+        assert!(shown.contains("Paste it there, never into the chat."));
+        assert!(!shown.contains("Muse cannot use"));
+        assert_eq!(address_note("muse", url), Some(SETUP_ADDRESS));
+    }
+
+    #[test]
+    fn muse_gets_an_example_address_to_replace_when_pursers_own_is_plain_http() {
+        let url = "http://192.0.2.10:8000/mcp";
+        let (shown, message) = muse(url);
+        assert!(message.contains("at https://purser.example.ts.net/mcp, signed in"));
+        assert!(!message.contains(url));
+        assert!(!shown.contains("tok_synthetic"));
+        assert!(shown.contains(
+            "Replace https://purser.example.ts.net/mcp with the https:// address Tailscale gives Purser, followed by /mcp. Muse cannot use http://192.0.2.10:8000/mcp."
+        ));
+        assert_eq!(address_note("muse", url), None);
+        assert_eq!(address_note("claude-code", url), Some(SETUP_ADDRESS));
     }
 
     #[test]

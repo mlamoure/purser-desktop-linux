@@ -1905,7 +1905,8 @@ impl Model {
             Some(Panel::Bill { id, which, .. }) if id == &b.transaction_id => Some(*which),
             _ => None,
         };
-        let first = if b.connected == Some(false) {
+        // Only a late bill can be paid without a bank row: an unmatched entry waits for one.
+        let first = if !entry && b.connected == Some(false) {
             (ActId::BillSettle, words::settle_label(flow))
         } else {
             (ActId::BillFind, words::find_label(flow, entry))
@@ -2000,7 +2001,7 @@ impl Model {
             let mut c = Card::new(key.clone(), &t.key, CardKind::Item, &r.label);
             c.compact = true;
             c.lines.push(muted(format!(
-                "{} · {} on {} · attached to the split of {}",
+                "{} · {} on {} · matched to the split of {}",
                 r.account_name,
                 money(Some(&r.posted_amount)),
                 words::date(&r.posted_date),
@@ -2008,7 +2009,7 @@ impl Model {
             )));
             c.actions.push(
                 act(ActId::UndoAttached, "Undo", Style::Ghost)
-                    .hint("Detach the row from the split line; it comes back as it was and is never attached to that line again automatically")
+                    .hint("The bank transaction comes back as it was and is never matched to this split entry again automatically")
                     .enabled(!self.busy.contains(&key)),
             );
             c.error = self.errors.get(&key).cloned();
@@ -2095,9 +2096,9 @@ impl Model {
                     &g.account_name,
                 );
                 c.lines.push(muted(format!(
-                    "The bank changed a pending row, which undid {} this week: the split entries \
-                     wait again. When the posted row arrives, merge them in the account's register.",
-                    plural(g.undone.len() as i64, "merge", "merges")
+                    "The bank changed a pending transaction, which undid {} this week: the split entries \
+                     wait again. When the posted transaction arrives, match them in the account's register.",
+                    plural(g.undone.len() as i64, "match", "matches")
                 )));
                 c.actions.push(
                     act(ActId::OpenRegister, "Open in register", Style::Outline)
@@ -2123,14 +2124,14 @@ impl Model {
                     key.clone(),
                     &t.key,
                     CardKind::Item,
-                    format!("{}: bank row {row_name}", g.account_name),
+                    format!("{}: bank transaction {row_name}", g.account_name),
                 );
                 let mut table = Table {
                     headers: vec!["".into(), "Date".into(), "What".into(), "Amount".into()],
                     rows: Vec::new(),
                 };
                 table.rows.push(vec![
-                    "Bank row".into(),
+                    "Bank transaction".into(),
                     words::date(&cmb.row.date),
                     format!(
                         "{} ({})",
@@ -2153,7 +2154,7 @@ impl Model {
                 }
                 c.table = Some(table);
                 c.lines.push(line(format!(
-                    "Entries total {} · Difference from the row {}",
+                    "Entries total {} · Difference from the bank transaction {}",
                     money(Some(&cmb.total)),
                     money(Some(&cmb.difference))
                 )));
@@ -2615,7 +2616,7 @@ impl Model {
                      descriptions; purchases, refunds and investment allocations can coincide.",
                 ));
                 c.lines.push(muted(
-                    "Linking combines these rows as one transfer. You can unlink it in the account register.",
+                    "Linking combines these transactions as one transfer. You can unlink it in the account register.",
                 ));
                 let linking = matches!(&self.panel, Some(Panel::Link { id, .. }) if id == &s.id);
                 if rejecting {
@@ -2625,7 +2626,7 @@ impl Model {
                             "Not a transfer",
                             Style::Danger,
                         )
-                        .hint("Never link these two rows automatically — no rule or keyword will"),
+                        .hint("Never link these two transactions automatically — no rule or keyword will"),
                     );
                     c.actions
                         .push(act(ActId::RejectCancel, "Cancel", Style::Ghost));
@@ -2648,7 +2649,7 @@ impl Model {
                     .map(|p| format!(" ({p})"))
                     .unwrap_or_default();
                 c.lines.push(muted(format!(
-                    "The split of {} on {}{payee} has a split entry on {} of {}, waiting for its bank row.",
+                    "The split of {} on {}{payee} has a split entry on {} of {}, waiting for its bank transaction.",
                     words::date(s.draft_str("split_date").unwrap_or_default()),
                     self.account_name(s.draft_str("split_account").unwrap_or_default()),
                     self.account_name(s.draft_str("account").unwrap_or_default()),
@@ -2663,7 +2664,7 @@ impl Model {
                 c.table = Some(Table {
                     headers: vec![
                         format!(
-                            "Bank row on {}",
+                            "Bank transaction on {}",
                             self.account_name(s.draft_str("account").unwrap_or_default())
                         ),
                         "Status".into(),
@@ -2685,7 +2686,7 @@ impl Model {
                         .collect(),
                 });
                 c.lines.push(muted(if rows.len() > 1 {
-                    "These rows arrived together and add up to the entry exactly. Match them and the money counts once."
+                    "These bank transactions arrived together and add up to the entry exactly. Match them and the money counts once."
                 } else {
                     "Its amount is exactly the entry's. Match it and the money counts once instead of twice."
                 }));
@@ -2693,13 +2694,13 @@ impl Model {
                 if !linking {
                     c.actions.push(
                         act(ActId::LinkOpen, "Match to the split entry…", Style::Primary)
-                            .hint("The row becomes the split entry's record on that account, without changing the split"),
+                            .hint("The bank transaction becomes the split entry's record on that account, without changing the split"),
                     );
                 }
                 c.actions.push(snooze());
                 c.actions.push(
                     act(ActId::Decide("reject", "exact"), "Not this one", Style::Danger)
-                        .hint("Remembered: this row is never matched to that split entry, by a card or on its own"),
+                        .hint("Remembered: this bank transaction is never matched to that split entry, by a card or on its own"),
                 );
             }
             "split" => {
@@ -2758,7 +2759,7 @@ impl Model {
                                 if !account {
                                     String::new()
                                 } else if backing > 0 {
-                                    plural(backing as i64, "bank row", "bank rows")
+                                    plural(backing as i64, "bank transaction", "bank transactions")
                                 } else {
                                     "none yet".into()
                                 },
@@ -3107,7 +3108,11 @@ fn selection_label(s: &Suggestion) -> String {
             let several = s.draft["rows"].as_array().is_some_and(|r| r.len() > 1);
             format!(
                 "Inspect the split and {}",
-                if several { "the rows" } else { "the row" }
+                if several {
+                    "the bank transactions"
+                } else {
+                    "the bank transaction"
+                }
             )
         }
         _ => "Inspect transactions".into(),

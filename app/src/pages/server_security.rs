@@ -57,7 +57,7 @@ impl Section {
     fn help(self) -> &'static str {
         match self {
             Self::Oidc => {
-                "Log in via an OpenID Provider (e.g. Authentik). Enabled once issuer, client ID, and client secret are all set. Password login always keeps working, so a bad value here can't lock you out."
+                "Log in via an OpenID Provider (e.g. Authentik). Enabled once issuer, client ID, and client secret are all set. Logging in with a password keeps working whatever is set here. People who log in only through single sign-on cannot log in while a setting here is wrong or missing."
             }
             Self::Lifetime => {
                 "How long a sign-in lasts, for everyone. A browser's lasts the session lifetime; an app's (a native Purser client) lasts until it goes unused for the app lifetime. Each person sees and signs out their own devices under Signed-in devices."

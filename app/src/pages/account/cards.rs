@@ -494,7 +494,9 @@ impl Cards {
         );
         let sheet =
             cx.new(|cx| Options::new(backend, id, task, detail, admin, window, cx).with_rate(rate));
-        cx.subscribe(&sheet, |this, _, f: &Finished, cx| {
+        cx.subscribe_in(&sheet, window, |this, sheet, f: &Finished, w, cx| {
+            let focus = this.focus.clone();
+            sheet.update(cx, |s, cx| s.give_focus_back(&focus, w, cx));
             this.sheet = None;
             if let Some(words) = &f.said {
                 this.said = Some(Said {

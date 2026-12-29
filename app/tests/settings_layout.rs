@@ -20,13 +20,17 @@ use std::{cell::Cell, rc::Rc};
 struct Household {
     admin: bool,
     refused: bool,
+    /// `role_access` in `/auth/me`, which a server of the release before does not send.
+    role_access: Option<bool>,
+    /// `schedule_materialize_days`, which a server of the release before does not send.
+    schedule_days: Option<u64>,
     next: Cell<u64>,
 }
 
 impl ReadSource for Household {
     fn watch(&self, path: &str, on_body: OnBody, cx: &mut gpui::App) -> u64 {
         let route = path.split('?').next().unwrap_or(path);
-        let value: Value = match route {
+        let mut value: Value = match route {
             "/auth/me" => {
                 json!({"scopes": if self.admin { json!(["read", "write", "admin"]) } else { json!(["read", "write"]) },
                                  "user": {"role": if self.admin { "admin" } else { "member" }}})
@@ -53,6 +57,12 @@ impl ReadSource for Household {
             "/clock" => json!({"ledger_today": "2026-12-24"}),
             _ => json!([]),
         };
+        if let (Some(access), "/auth/me") = (self.role_access, route) {
+            value["role_access"] = json!(access);
+        }
+        if let (Some(days), "/config") = (self.schedule_days, route) {
+            value["values"]["schedule_materialize_days"] = json!(days);
+        }
         let body = if self.refused && route == "/config" {
             let refusal = json!({"code": "browser_sign_in_required",
                 "message": "Use Purser's web app in a browser to approve this action."});
@@ -85,6 +95,21 @@ fn open_as(
     admin: bool,
     refused: bool,
 ) -> &mut VisualTestContext {
+    let household = Household {
+        admin,
+        refused,
+        role_access: None,
+        schedule_days: None,
+        next: Cell::new(0),
+    };
+    open_with(cx, route, household)
+}
+
+fn open_with(
+    cx: &mut TestAppContext,
+    route: Route,
+    household: Household,
+) -> &mut VisualTestContext {
     cx.update(|cx| {
         gpui_component::init(cx);
         let bindings = commands::key_bindings(cx);
@@ -104,11 +129,7 @@ fn open_as(
         Root::new(shell, window, cx)
     });
     view.run_until_parked();
-    let source: Rc<dyn ReadSource> = Rc::new(Household {
-        admin,
-        refused,
-        next: Cell::new(0),
-    });
+    let source: Rc<dyn ReadSource> = Rc::new(household);
     view.update(|_, cx| reads::set_source(source, cx));
     view.run_until_parked();
     view
@@ -187,6 +208,53 @@ fn a_settings_line_opens_its_sheet_with_enter_and_change(cx: &mut TestAppContext
     assert!(!drawn(view, "general-sheet"));
 }
 
+/// purser#1674: how far ahead scheduled transactions are created, after Needs attention, by
+/// pointer and by keys; a number out of range is said in the sheet.
+#[gpui::test]
+fn general_has_how_far_ahead_scheduled_transactions_are_created(cx: &mut TestAppContext) {
+    let household = Household {
+        admin: true,
+        refused: false,
+        role_access: None,
+        schedule_days: Some(60),
+        next: Cell::new(0),
+    };
+    let view = open_with(cx, settings("general"), household);
+    assert!(drawn(view, "line-schedules"));
+    let top = |view: &mut VisualTestContext, line| view.debug_bounds(line).unwrap().top();
+    assert!(top(view, "line-attention") < top(view, "line-schedules"));
+    assert!(top(view, "line-schedules") < top(view, "line-links"));
+    click(view, "schedules-change");
+    assert!(drawn(view, "schedule-days"));
+    click(view, "general-sheet-cancel");
+    // From the list's keys: the fourth line, its field, a number out of range.
+    click(view, "line-timezone");
+    view.simulate_keystrokes("home j j j enter");
+    view.run_until_parked();
+    assert!(drawn(view, "schedule-days"));
+    view.simulate_keystrokes("ctrl-a backspace");
+    view.simulate_input("29");
+    assert!(!drawn(view, "general-sheet-error"));
+    view.simulate_keystrokes("ctrl-enter");
+    view.run_until_parked();
+    assert!(drawn(view, "general-sheet-error"));
+    assert!(drawn(view, "schedule-days"), "the sheet stays open");
+}
+
+/// A server of the release before does not send the setting: no line, and the keys go from Needs
+/// attention to Links.
+#[gpui::test]
+fn general_leaves_the_line_out_for_an_older_server(cx: &mut TestAppContext) {
+    let view = open(cx, settings("general"), true);
+    assert!(drawn(view, "line-attention"));
+    assert!(!drawn(view, "line-schedules"));
+    assert!(!drawn(view, "general-error-action"));
+    click(view, "line-timezone");
+    view.simulate_keystrokes("home j j j enter");
+    view.run_until_parked();
+    assert!(drawn(view, "grafana-url"));
+}
+
 /// The person is signed in to the server (synthetic data stands for it here).
 fn signed_in(cx: &mut VisualTestContext) -> bool {
     let shell = SHELL.with(|s| s.borrow().clone()).expect("shell built");
@@ -245,6 +313,73 @@ fn every_section_of_the_refused_settings_says_it(cx: &mut TestAppContext) {
         view.run_until_parked();
         assert!(drawn(view, action), "{section}");
     }
+}
+
+/// purser#1579: a server that says up front that this device may not use the role. Settings says
+/// it once, at the top, with the way to sign in again; the administrators' sections are left out
+/// and none of their reads is made, so nothing else on the page is a refusal.
+#[gpui::test]
+fn a_device_without_the_role_is_told_once(cx: &mut TestAppContext) {
+    let household = Household {
+        admin: true,
+        refused: true,
+        role_access: Some(false),
+        schedule_days: None,
+        next: Cell::new(0),
+    };
+    let view = open_with(cx, settings(""), household);
+    assert!(drawn(view, "settings-without-role"));
+    assert!(drawn(view, "settings-item-connections"));
+    assert!(!drawn(view, "settings-item-general"));
+    assert!(!drawn(view, "settings-item-users"));
+    for (section, refusal) in [
+        ("categories", "load-config-action"),
+        ("connections", "load-config-action"),
+        ("market-data", "market-error-config-action"),
+    ] {
+        view.update(|w, cx| shell::navigate(settings(section), w, cx));
+        view.run_until_parked();
+        assert!(drawn(view, "settings-without-role"), "{section}");
+        assert!(!drawn(view, refusal), "{section}");
+    }
+    // Sent to an administrator's section, the person reads what it needs, not who to ask.
+    view.update(|w, cx| shell::navigate(settings("users"), w, cx));
+    view.run_until_parked();
+    assert!(drawn(view, "settings-managed"));
+    click(view, "settings-without-role-action");
+    assert!(drawn(view, "sign-in-again"));
+    click(view, "sign-in-again-cancel");
+    assert!(signed_in(view));
+}
+
+/// A device allowed to use the role is told nothing.
+#[gpui::test]
+fn an_allowed_device_is_told_nothing(cx: &mut TestAppContext) {
+    let household = Household {
+        admin: true,
+        refused: false,
+        role_access: Some(true),
+        schedule_days: None,
+        next: Cell::new(0),
+    };
+    let view = open_with(cx, settings(""), household);
+    assert!(!drawn(view, "settings-without-role"));
+    assert!(drawn(view, "settings-item-users"));
+}
+
+/// A member whose device was not allowed the role either: a member's settings are all there.
+#[gpui::test]
+fn a_member_without_the_role_is_told_nothing(cx: &mut TestAppContext) {
+    let household = Household {
+        admin: false,
+        refused: false,
+        role_access: Some(false),
+        schedule_days: None,
+        next: Cell::new(0),
+    };
+    let view = open_with(cx, settings(""), household);
+    assert!(!drawn(view, "settings-without-role"));
+    assert!(drawn(view, "settings-item-connections"));
 }
 
 /// A member keeps the words about who manages it, with no sign-in to offer.

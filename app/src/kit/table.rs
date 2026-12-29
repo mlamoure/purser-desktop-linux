@@ -11,8 +11,9 @@
 //! the key context `List` (`List Tree` when rows open in place), so the registry's j/k, the
 //! arrows, Home/End, Page Up/Down and Enter, and → and ← ([`crate::commands::TREE`]) reach the
 //! page's `.on_action` handlers. It is built on the app's own rows rather than
-//! `gpui-component`'s virtual table: the lists it is for have tens of rows, group rows and rows
-//! that open in place, which the register's 50,000-row list does not need here.
+//! `gpui-component`'s virtual table: most lists it is for have tens of rows, group rows and rows
+//! that open in place. A list of like rows that can have thousands gives [`Table::lazy_rows`]
+//! instead of [`Table::rows`]: its rows have one height and only those in view are drawn.
 //!
 //! ```ignore
 //! use crate::kit::table::{Column, Row, Table};
@@ -47,8 +48,10 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AccessibleAction, AnyElement, App, Div, FocusHandle, FontFeatures, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Rems, Role, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px, rems,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle,
+    Window, div, px, rems, uniform_list,
 };
+use gpui_component::scroll::Scrollbar;
 use gpui_component::{Icon, Sizable as _};
 use gpui_kit_assets::IconName;
 use std::rc::Rc;
@@ -286,12 +289,23 @@ impl gpui::prelude::FluentBuilder for Row {}
 /// What a header click does: sort by the column's key.
 pub type OnSort = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
 
+/// The rows of a list of thousands: how many, their one height, and how to build one.
+struct Lazy {
+    count: usize,
+    height: Rems,
+    scroll: UniformListScrollHandle,
+    #[allow(clippy::type_complexity)]
+    row: Box<dyn Fn(usize, &mut Window, &mut App) -> Row>,
+}
+
 /// A table, built per frame from the page's state.
 pub struct Table {
     id: SharedString,
     label: SharedString,
     columns: Vec<Column>,
     rows: Vec<Row>,
+    lazy: Option<Lazy>,
+    heads: Vec<(&'static str, AnyElement)>,
     focused: Option<usize>,
     focus: Option<FocusHandle>,
     scroll: Option<ScrollHandle>,
@@ -314,6 +328,8 @@ impl Table {
             label: label.into(),
             columns,
             rows: Vec::new(),
+            lazy: None,
+            heads: Vec::new(),
             focused: None,
             focus: None,
             scroll: None,
@@ -327,6 +343,32 @@ impl Table {
 
     pub fn rows(mut self, rows: Vec<Row>) -> Self {
         self.rows = rows;
+        self
+    }
+
+    /// `count` like rows, each exactly `height` tall, of which only those in view are built (by
+    /// `row`) and drawn. The rows are the page's one scroll region with its scroll bar.
+    pub fn lazy_rows(
+        mut self,
+        count: usize,
+        height: Rems,
+        scroll: &UniformListScrollHandle,
+        row: impl Fn(usize, &mut Window, &mut App) -> Row + 'static,
+    ) -> Self {
+        self.lazy = Some(Lazy {
+            count,
+            height,
+            scroll: scroll.clone(),
+            row: Box::new(row),
+        });
+        self
+    }
+
+    /// A control in place of the title of the column with this key (the box that ticks every
+    /// row). It is a tab stop before the rows: the list, its keys and its focus are then the
+    /// rows alone.
+    pub fn head(mut self, key: &'static str, el: impl IntoElement) -> Self {
+        self.heads.push((key, el.into_any_element()));
         self
     }
 
@@ -378,8 +420,9 @@ impl Table {
 
     /// The table as an element: header, rows (or the empty state). The page adds its key
     /// handlers to it.
-    pub fn render(self, window: &Window, cx: &mut App) -> Stateful<Div> {
+    pub fn render(mut self, window: &Window, cx: &mut App) -> Stateful<Div> {
         let t = tokens(cx);
+        let apart = !self.heads.is_empty();
         let widths: Vec<CellWidth> = self
             .columns
             .iter()
@@ -406,7 +449,9 @@ impl Table {
             .text_sm()
             .text_color(hsla(t.text_secondary));
         for (ix, (col, width)) in self.columns.iter().zip(&widths).enumerate() {
+            let control = self.heads.iter().position(|(key, _)| *key == col.key);
             let title: AnyElement = match (&self.on_sort, col.sortable) {
+                _ if control.is_some() => self.heads.remove(control.expect("just found")).1,
                 (Some(on_sort), true) => {
                     let sorted = self.sort.filter(|(k, _)| *k == col.key).map(|(_, desc)| {
                         if desc {
@@ -437,7 +482,26 @@ impl Table {
         header = header.child(div().w(self.end_width).flex_shrink_0());
 
         // The rows.
-        let n = self.rows.iter().filter(|r| r.kind == Kind::Item).count();
+        let lazy = self.lazy.take();
+        let n = match &lazy {
+            Some(l) => l.count,
+            None => self.rows.iter().filter(|r| r.kind == Kind::Item).count(),
+        };
+        let lines = Lines {
+            table_id: self.id.clone(),
+            selector: self.selector,
+            cells: self
+                .columns
+                .iter()
+                .map(|c| c.align)
+                .zip(widths)
+                .map(|(align, width)| (width, align))
+                .collect(),
+            end_width: self.end_width,
+            tree,
+            focused: self.focused,
+            count: lazy.as_ref().map_or(self.rows.len(), |l| l.count),
+        };
         let mut body = div()
             .id(format!("{}-rows", self.id))
             .flex()
@@ -450,117 +514,38 @@ impl Table {
                 .flex_1()
                 .min_h_0();
         }
-        let count = self.rows.len();
-        let selector = self.selector;
-        let table_id = self.id.clone();
-        for (ix, row) in self.rows.into_iter().enumerate() {
-            let focused = self.focused == Some(ix);
-            let name = match selector {
-                Some(prefix) => format!("{prefix}-{ix}"),
-                None => format!("{table_id}-row-{ix}"),
-            };
-            let mut line = div()
-                .id(SharedString::from(format!("{}-{}", table_id, row.id)))
-                .debug_selector(move || name.clone())
-                .role(if tree {
-                    Role::TreeItem
-                } else {
-                    Role::ListBoxOption
-                })
-                .aria_label(row.label.clone())
-                .aria_selected(focused)
-                .when(focused, |d| d.aria_active_descendant())
-                .aria_position_in_set(ix + 1)
-                .aria_size_of_set(count)
-                .when(tree, |d| d.aria_level(row.depth + 1))
-                .when_some(row.open, |d, open| d.aria_expanded(open))
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_2()
-                .min_h(rems(2.25))
-                // In a scrolled region a row keeps its height; the region scrolls instead.
-                .flex_shrink_0()
-                .rounded_sm()
-                .when(row.kind == Kind::Item, |d| {
-                    d.border_b_1().border_color(hsla(t.border))
-                })
-                .when(row.kind == Kind::Group, |d| {
-                    d.mt_2()
-                        .bg(hsla(t.status_line))
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(row.kind == Kind::Total, |d| {
-                    d.font_weight(FontWeight::SEMIBOLD)
-                        .border_t_1()
-                        .border_color(hsla(t.border))
-                })
-                .when_some(row.tint, |d, c| d.bg(c))
-                .when(focused, |d| d.bg(hsla(t.selected_row)))
-                .hover(move |s| s.bg(hsla(t.selected_row)));
-            if let Some(press) = row.on_press.clone() {
-                line = line.cursor_pointer().on_press(move |w, cx| press(w, cx));
+        let fills = self.scroll.is_some() || lazy.is_some();
+        match lazy.filter(|l| l.count > 0) {
+            Some(Lazy {
+                count,
+                height,
+                scroll,
+                row,
+            }) => {
+                let bar = Scrollbar::vertical(&scroll).id(format!("{}-scrollbar", self.id));
+                body = body.flex_1().min_h_0().relative().child(
+                    uniform_list(
+                        SharedString::from(format!("{}-lines", self.id)),
+                        count,
+                        move |range, window, cx| {
+                            range
+                                .map(|ix| {
+                                    let row = row(ix, window, cx);
+                                    lines.draw(ix, row, cx).w_full().h(height).overflow_hidden()
+                                })
+                                .collect::<Vec<_>>()
+                        },
+                    )
+                    .track_scroll(&scroll)
+                    .flex_1(),
+                );
+                body = body.child(bar);
             }
-            if let Some(menu) = row.on_menu.clone() {
-                line = line.on_mouse_down(gpui::MouseButton::Right, move |e, w, cx| {
-                    cx.stop_propagation();
-                    menu(e.position, w, cx)
-                });
-            }
-            if let Some(focus) = row.on_focus.clone() {
-                line = line.on_a11y_action(AccessibleAction::Focus, move |_, w, cx| focus(w, cx));
-            }
-            let mut cells = row.cells.into_iter();
-            for (cx_ix, (col, width)) in self.columns.iter().zip(&widths).enumerate() {
-                let mut cell = cell_box(width, col.align);
-                if cx_ix == 0 && tree {
-                    let indent = rems(1.25 * row.depth as f32);
-                    let disclosure: AnyElement = match (row.open, row.on_toggle.clone()) {
-                        (Some(open), toggle) => {
-                            let icon = Icon::new(if open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .small();
-                            let mark = div()
-                                .id(SharedString::from(format!(
-                                    "{}-{}-toggle",
-                                    table_id, row.id
-                                )))
-                                .flex_shrink_0()
-                                .w(rems(1.25))
-                                .text_color(hsla(t.text_secondary))
-                                .child(icon);
-                            match toggle {
-                                Some(f) => mark
-                                    .cursor_pointer()
-                                    .on_click(move |_, w, cx| {
-                                        cx.stop_propagation();
-                                        f(w, cx)
-                                    })
-                                    .into_any_element(),
-                                None => mark.into_any_element(),
-                            }
-                        }
-                        (None, _) => div().flex_shrink_0().w(rems(1.25)).into_any_element(),
-                    };
-                    cell = cell.pl(indent).child(disclosure);
+            None => {
+                for (ix, row) in self.rows.into_iter().enumerate() {
+                    body = body.child(lines.draw(ix, row, cx));
                 }
-                if let Some(content) = cells.next() {
-                    cell = cell.child(content);
-                }
-                line = line.child(cell);
             }
-            line = line.child(
-                div()
-                    .w(self.end_width)
-                    .flex_shrink_0()
-                    .flex()
-                    .justify_end()
-                    .children(row.end),
-            );
-            body = body.child(line);
         }
         if n == 0
             && let Some(words) = self.empty.clone()
@@ -577,21 +562,154 @@ impl Table {
             );
         }
 
-        let mut table = div()
+        let label = self.label.clone();
+        let focus = self.focus.clone();
+        let as_list = move |d: Stateful<Div>| {
+            let d = d
+                .role(if tree { Role::Tree } else { Role::ListBox })
+                .aria_label(label)
+                .key_context(if tree { "List Tree" } else { "List" });
+            match &focus {
+                Some(focus) => d.track_focus(focus),
+                None => d,
+            }
+        };
+        let table = div()
             .id(self.id.clone())
-            .role(if tree { Role::Tree } else { Role::ListBox })
-            .aria_label(self.label.clone())
-            .key_context(if tree { "List Tree" } else { "List" })
             .flex()
             .flex_col()
             .min_w_0()
-            .when(self.scroll.is_some(), |d| d.flex_1().min_h_0())
-            .child(header)
-            .child(body);
-        if let Some(focus) = &self.focus {
-            table = table.track_focus(focus);
+            .when(fills, |d| d.flex_1().min_h_0())
+            .child(header);
+        if apart {
+            table.child(as_list(body))
+        } else {
+            as_list(table).child(body)
         }
-        table
+    }
+}
+
+/// What every line of one table shares.
+struct Lines {
+    table_id: SharedString,
+    selector: Option<&'static str>,
+    cells: Vec<(CellWidth, Align)>,
+    end_width: Rems,
+    tree: bool,
+    focused: Option<usize>,
+    count: usize,
+}
+
+impl Lines {
+    /// Row `ix` as an element.
+    fn draw(&self, ix: usize, row: Row, cx: &App) -> Stateful<Div> {
+        let t = tokens(cx);
+        let focused = self.focused == Some(ix);
+        let name = match self.selector {
+            Some(prefix) => format!("{prefix}-{ix}"),
+            None => format!("{}-row-{ix}", self.table_id),
+        };
+        let mut line = div()
+            .id(SharedString::from(format!("{}-{}", self.table_id, row.id)))
+            .debug_selector(move || name.clone())
+            .role(if self.tree {
+                Role::TreeItem
+            } else {
+                Role::ListBoxOption
+            })
+            .aria_label(row.label.clone())
+            .aria_selected(focused)
+            .when(focused, |d| d.aria_active_descendant())
+            .aria_position_in_set(ix + 1)
+            .aria_size_of_set(self.count)
+            .when(self.tree, |d| d.aria_level(row.depth + 1))
+            .when_some(row.open, |d, open| d.aria_expanded(open))
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_2()
+            .min_h(rems(2.25))
+            // In a scrolled region a row keeps its height; the region scrolls instead.
+            .flex_shrink_0()
+            .rounded_sm()
+            .when(row.kind == Kind::Item, |d| {
+                d.border_b_1().border_color(hsla(t.border))
+            })
+            .when(row.kind == Kind::Group, |d| {
+                d.mt_2()
+                    .bg(hsla(t.status_line))
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(row.kind == Kind::Total, |d| {
+                d.font_weight(FontWeight::SEMIBOLD)
+                    .border_t_1()
+                    .border_color(hsla(t.border))
+            })
+            .when_some(row.tint, |d, c| d.bg(c))
+            .when(focused, |d| d.bg(hsla(t.selected_row)))
+            .hover(move |s| s.bg(hsla(t.selected_row)));
+        if let Some(press) = row.on_press.clone() {
+            line = line.cursor_pointer().on_press(move |w, cx| press(w, cx));
+        }
+        if let Some(menu) = row.on_menu.clone() {
+            line = line.on_mouse_down(gpui::MouseButton::Right, move |e, w, cx| {
+                cx.stop_propagation();
+                menu(e.position, w, cx)
+            });
+        }
+        if let Some(focus) = row.on_focus.clone() {
+            line = line.on_a11y_action(AccessibleAction::Focus, move |_, w, cx| focus(w, cx));
+        }
+        let mut cells = row.cells.into_iter();
+        for (cx_ix, (width, align)) in self.cells.iter().enumerate() {
+            let mut cell = cell_box(width, *align);
+            if cx_ix == 0 && self.tree {
+                let indent = rems(1.25 * row.depth as f32);
+                let disclosure: AnyElement = match (row.open, row.on_toggle.clone()) {
+                    (Some(open), toggle) => {
+                        let icon = Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .small();
+                        let mark = div()
+                            .id(SharedString::from(format!(
+                                "{}-{}-toggle",
+                                self.table_id, row.id
+                            )))
+                            .flex_shrink_0()
+                            .w(rems(1.25))
+                            .text_color(hsla(t.text_secondary))
+                            .child(icon);
+                        match toggle {
+                            Some(f) => mark
+                                .cursor_pointer()
+                                .on_click(move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    f(w, cx)
+                                })
+                                .into_any_element(),
+                            None => mark.into_any_element(),
+                        }
+                    }
+                    (None, _) => div().flex_shrink_0().w(rems(1.25)).into_any_element(),
+                };
+                cell = cell.pl(indent).child(disclosure);
+            }
+            if let Some(content) = cells.next() {
+                cell = cell.child(content);
+            }
+            line = line.child(cell);
+        }
+        line.child(
+            div()
+                .w(self.end_width)
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .children(row.end),
+        )
     }
 }
 

@@ -1,7 +1,7 @@
 //! Settings › General (review findings G8, G9; the web's `pages/settings/General.tsx` and
 //! `AttentionWindow.tsx`): the household time zone, how a bank row is matched to what Purser
-//! already recorded, how far back uncategorized transactions count toward Needs attention, and
-//! the Grafana link. Each is a line with its value and the web's help; Change… (or Enter on the
+//! already recorded, how far back uncategorized transactions count toward Needs attention, how
+//! far ahead scheduled transactions are created, and the Grafana link. Each is a line with its value and the web's help; Change… (or Enter on the
 //! line) opens the side sheet with its fields. Administrators only (`GET`/`PUT /config`).
 
 use crate::commands::{EditItem, OpenItem, SelectFirst, SelectLast, SelectNext, SelectPrev};
@@ -26,32 +26,36 @@ use serde_json::{Value, json};
 const ENTRY_MATCH_MAX_DAYS: u32 = 14;
 /// The range `PUT /config` accepts for `attention_uncategorized_days`.
 const ATTENTION_DAYS: (u32, u32) = (1, 3650);
+/// How far ahead scheduled transactions are created (purser#1674), and its range.
+const SCHEDULE_DAYS_KEY: &str = "schedule_materialize_days";
+const SCHEDULE_DAYS: (u32, u32) = (30, 365);
 
 const TIME_ZONE_HELP: &str = "The household's time zone decides what \"today\" is: when a bill is \
     due or late, the week of upcoming bills, net worth for today, and when a price or a bank feed \
     is stale. The Purser UI also shows times (sign-ins, fetches, the audit log) in it. Scheduled \
     jobs keep running at their UTC times, and timestamps are stored in UTC.";
-const MATCHING_TITLE: &str = "When a bank row arrives for something Purser already recorded";
+const MATCHING_TITLE: &str =
+    "When a bank transaction arrives for something Purser already recorded";
 const MATCHING_HELP: &str = "The other side of a transfer, a scheduled bill, a transaction you \
-    entered by hand, a split entry. A match is certain when nothing else reads the row another \
-    way: for a transfer, the exact opposite amount with a transfer word or a rule; for a \
+    entered by hand, a split entry. A match is certain when nothing else reads the bank transaction another way: for a transfer, the exact opposite amount with a transfer word or a rule; for a \
     scheduled bill, the payee, the date and an amount the schedule's own Amount setting allows \
     (the exact amount for a fixed bill unless you change it, any amount for an estimate); for a \
-    transaction you entered by hand, exactly its amount inside the days set below, when the entry \
-    and the row are each other's only fit (its payee plays no part). Anything else waits as a \
-    card. Every match made on its own is listed under Done for you or in the register, with Undo. \
-    A bank row for a transfer you recorded yourself is added to it when it is the only row of \
-    that amount within the transfer window; under Recommend it waits for your approval too.";
-const TRANSFER_HELP: &str = "Two bank rows of exactly opposite amounts on two of your accounts \
+    transaction you entered by hand, exactly its amount inside the days set below, when the entry and the bank transaction are each other's only fit (its payee plays no part). Anything else waits as a \
+    card. A scheduled bill matched at another amount than the scheduled one is listed in Needs \
+    attention under Done for you, where you can send it back to review. \
+    A bank transaction for a transfer you recorded yourself is added to it when it is the only one of that amount within the transfer window; under Recommend it waits for your approval too.";
+const TRANSFER_HELP: &str = "Two bank transactions of exactly opposite amounts on two of your accounts \
     are paired as a transfer when they are at most this many days apart (5 by default): linked on \
-    their own when certain, otherwise recommended. Rows up to 7 days apart are recommended, not \
+    their own when certain, otherwise recommended. Those up to 7 days apart are recommended, not \
     linked on their own, unless a transfer rule you made covers them. In the register you can \
-    link any two rows yourself, whatever their dates.";
-const ENTRY_HELP: &str = "A manual entry matches the only bank row on its account with exactly \
+    link any two transactions yourself, whatever their dates.";
+const ENTRY_HELP: &str = "A manual transaction matches the only bank transaction on its account with exactly \
     its amount inside this many days (0 to 14; 5 by default).";
 const ATTENTION_HELP: &str = "How many days back a transaction with no category counts toward the \
     number of things that need your attention, shown in the sidebar and on the Overview. Older \
     ones stay listed under Uncategorized transactions; only the count changes.";
+const SCHEDULES_HELP: &str =
+    "How far ahead Upcoming lists them. The forecast looks a year ahead whatever this says.";
 const LINKS_HELP: &str =
     "Grafana base URL for dashboard deep links on tool responses. Leave blank to omit links.";
 
@@ -107,10 +111,24 @@ enum Kind {
     TimeZone,
     Matching,
     Attention,
+    Schedules,
     Links,
 }
 
-const KINDS: [Kind; 4] = [Kind::TimeZone, Kind::Matching, Kind::Attention, Kind::Links];
+/// The lines the server's settings have. A server of the release before does not send how far
+/// ahead it creates scheduled transactions: no line for it.
+fn kinds(values: &Value) -> Vec<Kind> {
+    [
+        Kind::TimeZone,
+        Kind::Matching,
+        Kind::Attention,
+        Kind::Schedules,
+        Kind::Links,
+    ]
+    .into_iter()
+    .filter(|k| *k != Kind::Schedules || values[SCHEDULE_DAYS_KEY].is_u64())
+    .collect()
+}
 
 /// The open sheet's fields.
 struct Edit {
@@ -127,7 +145,7 @@ pub struct GeneralPage {
     sheet_focus: FocusHandle,
     back: Return,
     data: Data,
-    focused: usize,
+    focused: Kind,
     edit: Option<Edit>,
     saved: Option<Kind>,
 }
@@ -140,7 +158,7 @@ impl Report for GeneralPage {
 }
 
 /// What General keeps for Back and Forward: the focused line.
-struct View(usize);
+struct View(Kind);
 
 impl GeneralPage {
     pub fn new(state: Entity<AppState>, _: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -150,7 +168,7 @@ impl GeneralPage {
             sheet_focus: cx.focus_handle(),
             back: Return::default(),
             data: Data::default(),
-            focused: 0,
+            focused: Kind::TimeZone,
             edit: None,
             saved: None,
         };
@@ -168,12 +186,27 @@ impl GeneralPage {
         &self.data.get("config")["values"]
     }
 
+    /// The focused line's place.
+    fn focused_ix(&self) -> usize {
+        kinds(self.values())
+            .iter()
+            .position(|k| *k == self.focused)
+            .unwrap_or(0)
+    }
+
+    /// Focus the line at `ix`, or the last one.
+    fn focus_line(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let kinds = kinds(self.values());
+        self.focused = kinds[ix.min(kinds.len() - 1)];
+        cx.notify();
+    }
+
     fn open(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.data.get("config").is_null() {
             return;
         }
-        let kind = KINDS[ix.min(KINDS.len() - 1)];
-        self.focused = ix;
+        self.focus_line(ix, cx);
+        let kind = self.focused;
         self.saved = None;
         self.back.remember(window, cx);
         let v = self.values().clone();
@@ -221,11 +254,12 @@ impl GeneralPage {
                 let days = v["entry_match_days"].as_u64().unwrap_or(5).to_string();
                 edit.inputs.push(text(days, window, cx));
             }
-            Kind::Attention => {
-                let days = v["attention_uncategorized_days"]
-                    .as_u64()
-                    .map(|d| d.to_string())
-                    .unwrap_or_default();
+            Kind::Attention | Kind::Schedules => {
+                let key = match kind {
+                    Kind::Schedules => SCHEDULE_DAYS_KEY,
+                    _ => "attention_uncategorized_days",
+                };
+                let days = v[key].as_u64().map(|d| d.to_string()).unwrap_or_default();
                 edit.inputs.push(text(days, window, cx));
             }
             Kind::Links => {
@@ -282,6 +316,9 @@ impl GeneralPage {
                 "attention_uncategorized_days":
                     whole_days(&input(0), ATTENTION_DAYS.0, ATTENTION_DAYS.1, "")?,
             }),
+            Kind::Schedules => json!({
+                SCHEDULE_DAYS_KEY: whole_days(&input(0), SCHEDULE_DAYS.0, SCHEDULE_DAYS.1, "")?,
+            }),
             Kind::Links => {
                 let url = input(0);
                 json!({ "grafana_url": if url.is_empty() { Value::Null } else { json!(url) } })
@@ -327,6 +364,14 @@ impl GeneralPage {
                         for path in ["/config", "/clock", "/attention"] {
                             crate::reads::refresh(path, cx);
                         }
+                        if kind == Some(Kind::Schedules) {
+                            // Planned transactions came or went at once. The register, Bills &
+                            // income and the Overview read theirs when they are shown again;
+                            // these are read for every page.
+                            for path in ["/attention/summary", "/accounts", "/matching/proposed"] {
+                                crate::reads::refresh(path, cx);
+                            }
+                        }
                     }
                     Ok(Err(e)) => {
                         p.state.update(cx, |s, cx| s.request_failed(&e, cx));
@@ -368,12 +413,13 @@ impl GeneralPage {
         let window = window_words(v["transfer_window_days"].as_u64().unwrap_or(5));
         let entry = v["entry_match_days"].as_u64().unwrap_or(5);
         let attention = v["attention_uncategorized_days"].as_u64().unwrap_or(0);
+        let ahead = v[SCHEDULE_DAYS_KEY].as_u64();
         let grafana = match v["grafana_url"].as_str() {
             Some(u) if !u.is_empty() => u.to_string(),
             _ => "No links".into(),
         };
         let _ = cx;
-        vec![
+        let mut lines = vec![
             Line {
                 id: "timezone",
                 title: "Time zone".into(),
@@ -410,15 +456,30 @@ impl GeneralPage {
                 notice: saved(Kind::Attention),
                 editable: loaded,
             },
-            Line {
-                id: "links",
-                title: "Links".into(),
-                help: Some(LINKS_HELP.into()),
-                value: words(grafana).into_any_element(),
-                notice: saved(Kind::Links),
+        ];
+        if let Some(days) = ahead {
+            lines.push(Line {
+                id: "schedules",
+                title: "Scheduled transactions".into(),
+                help: Some(SCHEDULES_HELP.into()),
+                value: words(format!(
+                    "Create them for the next {}",
+                    kit::values::plural(days as i64, "day", "days")
+                ))
+                .into_any_element(),
+                notice: saved(Kind::Schedules),
                 editable: loaded,
-            },
-        ]
+            });
+        }
+        lines.push(Line {
+            id: "links",
+            title: "Links".into(),
+            help: Some(LINKS_HELP.into()),
+            value: words(grafana).into_any_element(),
+            notice: saved(Kind::Links),
+            editable: loaded,
+        });
+        lines
     }
 
     fn sheet(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -491,13 +552,13 @@ impl GeneralPage {
                     .child(
                         Field::new(
                             "entry-field",
-                            "Match a manual entry to a bank row within (days)",
+                            "Match a manual transaction to a bank transaction within (days)",
                         )
                         .help(ENTRY_HELP)
                         .child(input(
                             0,
                             "entry-days",
-                            "Match a manual entry to a bank row within (days)",
+                            "Match a manual transaction to a bank transaction within (days)",
                         )),
                     ),
             ),
@@ -513,6 +574,20 @@ impl GeneralPage {
                         ATTENTION_DAYS.0, ATTENTION_DAYS.1
                     ))
                     .child(input(0, "attention-days", "Days")),
+                ),
+            ),
+            Kind::Schedules => (
+                "Scheduled transactions",
+                Sheet::new("general-sheet", "Scheduled transactions").child(
+                    Field::new(
+                        "schedules-field",
+                        "Create scheduled transactions for the next (days)",
+                    )
+                    .help(format!(
+                        "{SCHEDULES_HELP} From {} to {} days.",
+                        SCHEDULE_DAYS.0, SCHEDULE_DAYS.1
+                    ))
+                    .child(input(0, "schedule-days", "Days")),
                 ),
             ),
             Kind::Links => (
@@ -591,8 +666,8 @@ impl Page for GeneralPage {
         Some(ViewState::new(View(self.focused)))
     }
     fn restore_view(&mut self, view: ViewState, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(View(ix)) = view.take() {
-            self.focused = ix.min(KINDS.len() - 1);
+        if let Some(View(kind)) = view.take() {
+            self.focused = kind;
             cx.notify();
         }
     }
@@ -615,15 +690,14 @@ impl Render for GeneralPage {
         let on_change: settings::OnIndex =
             settings::with_ix(cx, |p: &mut Self, ix, w, cx| p.open(ix, w, cx));
         let on_focus: settings::OnIndex = settings::with_ix(cx, |p: &mut Self, ix, w, cx| {
-            p.focused = ix;
+            p.focus_line(ix, cx);
             w.focus(&p.focus, cx);
-            cx.notify();
         });
         let list = settings::lines(
             "general-lines",
             "General settings",
             self.lines(cx),
-            Some(self.focused),
+            Some(self.focused_ix()),
             &self.focus,
             on_change,
             on_focus,
@@ -631,23 +705,19 @@ impl Render for GeneralPage {
             cx,
         )
         .on_action(cx.listener(|p, _: &SelectNext, _, cx| {
-            p.focused = (p.focused + 1).min(KINDS.len() - 1);
-            cx.notify();
+            p.focus_line(p.focused_ix() + 1, cx);
         }))
         .on_action(cx.listener(|p, _: &SelectPrev, _, cx| {
-            p.focused = p.focused.saturating_sub(1);
-            cx.notify();
+            p.focus_line(p.focused_ix().saturating_sub(1), cx);
         }))
         .on_action(cx.listener(|p, _: &SelectFirst, _, cx| {
-            p.focused = 0;
-            cx.notify();
+            p.focus_line(0, cx);
         }))
         .on_action(cx.listener(|p, _: &SelectLast, _, cx| {
-            p.focused = KINDS.len() - 1;
-            cx.notify();
+            p.focus_line(usize::MAX, cx);
         }))
-        .on_action(cx.listener(|p, _: &OpenItem, w, cx| p.open(p.focused, w, cx)))
-        .on_action(cx.listener(|p, _: &EditItem, w, cx| p.open(p.focused, w, cx)));
+        .on_action(cx.listener(|p, _: &OpenItem, w, cx| p.open(p.focused_ix(), w, cx)))
+        .on_action(cx.listener(|p, _: &EditItem, w, cx| p.open(p.focused_ix(), w, cx)));
         div()
             .id("general")
             .relative()
@@ -677,6 +747,22 @@ mod tests {
         );
         assert!(whole_days("2.5", 0, 14, "").is_err());
         assert_eq!(whole_days("0", 0, 14, ""), Ok(0));
+    }
+
+    #[test]
+    fn scheduled_transactions_follow_needs_attention_where_the_server_has_them() {
+        let old = json!({"timezone": "UTC", "attention_uncategorized_days": 90});
+        assert!(!kinds(&old).contains(&Kind::Schedules));
+        assert_eq!(kinds(&Value::Null), kinds(&old));
+        let new = kinds(&json!({"schedule_materialize_days": 60}));
+        assert_eq!(new[2..4], [Kind::Attention, Kind::Schedules]);
+        for out in ["29", "366", "60.5", ""] {
+            assert_eq!(
+                whole_days(out, SCHEDULE_DAYS.0, SCHEDULE_DAYS.1, ""),
+                Err("Enter a whole number of days from 30 to 365.".into())
+            );
+        }
+        assert_eq!(whole_days("365", 30, 365, ""), Ok(365));
     }
 
     #[test]

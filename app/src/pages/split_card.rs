@@ -465,7 +465,7 @@ fn groups(card: &Card, currency: &str, ground: Rgb, cx: &App) -> Vec<gpui::Div> 
                     .text_xs()
                     .text_color(hsla(t.warning))
                     .child(div().size(px(6.)).rounded_full().bg(hsla(t.warning)))
-                    .child("Waiting for its bank row"),
+                    .child("Waiting for its bank transaction"),
             )
         })
     };

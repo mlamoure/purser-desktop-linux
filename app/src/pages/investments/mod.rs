@@ -53,6 +53,8 @@ struct Editor {
     /// The failed save's message, shown in the sheet.
     error: Option<String>,
 }
+/// A tab's answer, the ledger's today when it was read, and the path and query it was read by.
+type TabRead = (Value, String, String, Vec<(String, String)>);
 struct LotDestination {
     account_id: String,
     account_name: String,
@@ -128,6 +130,10 @@ pub struct InvestmentsPage {
     view: View,
     subscription: Option<live::Subscription>,
     generation: u64,
+    /// [`live::opened`] as the tab's read started, and the next try of one that could not reach
+    /// the server.
+    began: u64,
+    retry: Option<gpui::Task<()>>,
     grant: std::sync::Weak<crate::grant::Grant>,
     data: Option<Value>,
     error: Option<String>,
@@ -254,6 +260,10 @@ impl InvestmentsPage {
         })
         .detach();
         cx.subscribe(&live::hub(cx), |this, _, event: &LiveEvent, cx| {
+            // The cards read `live::waiting_words`.
+            if let LiveEvent::Failed { .. } = event {
+                cx.notify();
+            }
             if let LiveEvent::Answer {
                 id,
                 status: 200,
@@ -319,6 +329,8 @@ impl InvestmentsPage {
             view: Self::remembered(remembered.clone()),
             subscription: None,
             generation: 0,
+            began: 0,
+            retry: None,
             grant,
             data: None,
             error: None,
@@ -431,7 +443,21 @@ impl InvestmentsPage {
             self.data = Some(answer)
         }
     }
+    /// The server may be back: read the tab again. The message stays until the answer is here.
+    fn read_again(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            // A write is under way, and a new read would drop its answer.
+            self.retry = Some(live::once_back(cx, live::opened(cx), Self::read_again));
+            return;
+        }
+        self.perf.read_again();
+        let error = self.error.take();
+        self.load(cx);
+        self.error = error;
+    }
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.began = live::opened(cx);
+        self.retry = None;
         self.generation += 1;
         let generation = self.generation;
         self.page = 0;
@@ -513,28 +539,40 @@ impl InvestmentsPage {
                 if generation != this.generation {
                     return;
                 }
-                match answer {
-                    Ok((v, today, path, pairs)) => {
-                        this.today = today;
-                        let query = live::protocol::query(
-                            &pairs
-                                .iter()
-                                .map(|(k, v)| (k.as_str(), v.as_str()))
-                                .collect::<Vec<_>>(),
-                        );
-                        this.accept(v, cx);
-                        this.subscription = Some(live::subscribe(cx, "investments", &path, query));
-                    }
-                    Err(e) => {
-                        this.error = Some(e.to_string());
-                        this.state.update(cx, |s, cx| s.request_failed(&e, cx));
-                    }
-                }
-                cx.notify();
+                this.tab_landed(answer, cx);
             })
             .ok();
         })
         .detach();
+    }
+    /// The tab's read is done.
+    fn tab_landed(&mut self, answer: crate::net::NetResult<TabRead>, cx: &mut Context<Self>) {
+        match answer {
+            Ok((v, today, path, pairs)) => {
+                self.error = None;
+                self.today = today;
+                let query = live::protocol::query(
+                    &pairs
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect::<Vec<_>>(),
+                );
+                self.accept(v, cx);
+                self.subscription = Some(live::subscribe(cx, "investments", &path, query));
+            }
+            Err(e) => {
+                let lost = matches!(e, crate::net::NetError::Unreachable(_));
+                if lost {
+                    self.retry = Some(live::once_back(cx, self.began, Self::read_again));
+                }
+                // An outage that is over by now is read past, not told.
+                if !lost || !live::is_back(self.began, cx) {
+                    self.error = Some(crate::kit::notice::read_failure(&e));
+                }
+                self.state.update(cx, |s, cx| s.request_failed(&e, cx));
+            }
+        }
+        cx.notify();
     }
     fn edit(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
         // What if I sell, Classify and the target mix open their own sheets (`sell.rs`,

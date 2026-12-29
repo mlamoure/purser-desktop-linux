@@ -159,7 +159,9 @@ impl AccountsPage {
                 cx,
             )
         });
-        cx.subscribe_in(&page, window, move |this, _, f: &Finished, w, cx| {
+        cx.subscribe_in(&page, window, move |this, sheet, f: &Finished, w, cx| {
+            let focus = this.focus.clone();
+            sheet.update(cx, |s, cx| s.give_focus_back(&focus, w, cx));
             this.options = None;
             this.reload(cx);
             // Add asset opens the new asset, as the web does.
@@ -288,7 +290,7 @@ impl AccountsPage {
                             "accounts_failed",
                             serde_json::json!({"error": e.to_string()}),
                         );
-                        this.load = Load::Failed(e.to_string());
+                        this.load = Load::Failed(crate::kit::notice::read_failure(&e));
                         this.state.update(cx, |s, cx| s.request_failed(&e, cx));
                     }
                 }
@@ -404,7 +406,7 @@ impl AccountsPage {
                     return;
                 };
                 self.feeds = feeds;
-                if rows == self.rows {
+                if rows == self.rows && matches!(self.load, Load::Loaded) {
                     return;
                 }
                 let lit = self.set_rows(rows, !*first, cx);

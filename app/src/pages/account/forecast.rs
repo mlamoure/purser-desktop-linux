@@ -439,7 +439,7 @@ impl Render for Details {
             .gap_2()
             .text_sm();
         for (index, (title, _, lines, slot)) in events.into_iter().enumerate() {
-            let spoken = format!("{title}. {}", lines.join(". "));
+            let spoken = crate::kit::values::sentences(std::iter::once(&title).chain(&lines));
             list = list.child(
                 div()
                     .id(gpui::SharedString::from(format!("forecast-event-{index}")))

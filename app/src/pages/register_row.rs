@@ -370,7 +370,9 @@ pub fn decisions_as_glyphs(
         .map(|d| text_width(d.label(), gpui::rems(0.75), gpui::rems(0.), window, cx))
         .map(|w| f32::from(w.to_pixels(window.rem_size())))
         .sum();
-    decisions.len() == 2 && words > width
+    // A gap before each: the recommendation's words can give way to nothing, their gap stays.
+    let gaps = decisions.len() as f32 * f32::from(gpui::rems(0.25).to_pixels(window.rem_size()));
+    decisions.len() == 2 && words + gaps > width
 }
 
 /// A row's decisions beside its recommendation ("Match", "Not this one") in the Category cell:
@@ -408,8 +410,11 @@ pub fn decision_button(id: String, dec: crate::register::rows::Decision, glyph: 
     }
     let b = button(id, dec.label(), kind)
         .with_size(gpui_component::Size::XSmall)
+        // It gives nothing up to the words before it: a hair less than its label needs already
+        // cuts the label to "Mat…" (issue #112). One alone wider than its cell ends in an ellipsis.
         .min_w_0()
-        .flex_shrink(1.0);
+        .max_w_full()
+        .flex_shrink_0();
     match dec.hint() {
         Some(h) => b.tooltip(h),
         None => b,

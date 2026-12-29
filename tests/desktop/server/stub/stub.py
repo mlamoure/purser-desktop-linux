@@ -77,7 +77,7 @@ ACCESS = {}     # access token -> (grant id, expiry)
 CONTROL = {"swapped": False}
 # The live check's control key, written to /state for the checks (the app never sends it).
 CONTROL_KEY = secrets.token_urlsafe(24)
-LIVE = {"refuse": False, "writes": []}  # writes: the ids the live checks added, until cleanup
+LIVE = {"refuse": False, "away": False, "writes": []}  # writes: the ids the live checks added, until cleanup
 # The app's requests through the stub still running, and when the last one ended: the live
 # check times its writes only once the server is idle (#55). Purser serves every request from one
 # process, so a slow read the app made as a page opened (the transfer candidates take seconds on
@@ -286,6 +286,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.send(code, {"error": error, "error_description": desc})
 
     # ---- GET -----------------------------------------------------------------------------------
+
+    def parse_request(self):
+        ok = super().parse_request()
+        if ok and LIVE["away"] and not self.path.startswith("/_suite/"):
+            self.close_connection = True  # nobody there: the request gets no answer
+            return False
+        return ok
 
     def control_ok(self):
         if self.headers.get("X-Suite-Control") != CONTROL_KEY:
@@ -588,7 +595,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if body is not None:
             req.add_header("Content-Type", self.headers.get("Content-Type", "application/json"))
         # The server announces what a commit changed; a selection's total is a read sent as a POST.
-        if method != "GET" and not self.path.startswith("/transactions/selection/totals"):
+        # So is a reconcile's dry run.
+        read = self.path.startswith("/transactions/selection/totals") or (
+            self.path.endswith("/reconcile") and b'"dry_run":true' in (body or b"").replace(b" ", b""))
+        if method != "GET" and not read:
             threading.Timer(0.0, notify, ({"type": "changed", "bulk": True},)).start()
         started = time.time()
         with LOCK:
@@ -746,7 +756,8 @@ class LiveSocket:
         return bool(select.select([self.conn], [], [], timeout)[0])
 
     def recv(self):
-        """The next text message (None when the client closed)."""
+        """The next text message (None when the client closed, "" after a ping or a pong: `pump`
+        sends the answer before it waits for more)."""
         while True:
             b1, b2 = self.read_exact(2)
             op, masked, n = b1 & 0x0F, b2 & 0x80, b2 & 0x7F
@@ -760,7 +771,7 @@ class LiveSocket:
                 return None
             if op == 0x9:
                 self.frame(0xA, data)
-                continue
+                return ""
             if op == 0x1:
                 return data.decode()
 
@@ -795,6 +806,8 @@ class LiveSocket:
         """Send what is queued and return the next message: text, None when closed, "" on timeout."""
         deadline = time.time() + timeout if timeout else None
         while True:
+            while LIVE["away"] and not self.closing:
+                time.sleep(0.05)
             self.flush()
             if self.closing:
                 self.closed = True
@@ -804,7 +817,9 @@ class LiveSocket:
                     pass
                 return None
             if self.readable(0.05):
-                return self.recv()
+                text = self.recv()
+                if text != "":
+                    return text
             if deadline and time.time() > deadline:
                 return ""
 
@@ -1008,7 +1023,7 @@ def suite_schedule(body):
     """A schedule created on the server, not by the app (desktops the suite cannot type on)."""
     account = find_account(body.get("account", "Everyday Checking"))
     payload = {"account": account["path"], "payee": body["payee"], "amount": body.get("amount", "-45.00"),
-               "rrule": body.get("rrule", "FREQ=MONTHLY;BYMONTHDAY=28"), "propose": False}
+               "rrule": body["rrule"], "propose": False}
     status, _, raw = upstream("POST", "/schedules", payload)
     data = json.loads(raw or b"{}")
     log("suite_schedule", ok=status < 300, status=status)
@@ -1036,18 +1051,29 @@ def suite_schedule_change(body):
 
 
 def suite_schedules_cleanup(body):
-    """End the schedules the Bills check made (payee prefix) and void the occurrences it entered,
-    so the next desktop starts from the seeded rows."""
+    """End the schedules the Bills check made (payee prefix) and void their entered occurrences,
+    the ones Purser entered by itself too (#158), so the next desktop starts from the seeded rows."""
     prefix = body.get("prefix", "Suite Bills ")
     ended, voided, failed = 0, 0, []
-    status, _, raw = upstream("GET", "/schedules?status=active&status=paused")
+    status, _, raw = upstream("GET", "/schedules?status=active&status=paused&status=ended")
+    if status >= 300:
+        failed.append("the schedules")
+    entered = set(body.get("void", []))
     for s in (json.loads(raw or b"[]") if status < 300 else []):
-        if (s.get("payee") or "").startswith(prefix):
+        if not (s.get("payee") or "").startswith(prefix):
+            continue
+        if s.get("status") != "ended":
             st, _, _ = upstream("POST", f"/schedules/{s['id']}/end")
             ended += st < 300
             if st >= 300:
                 failed.append(s["id"])
-    for tid in body.get("void", []):
+        # Ending releases the planned occurrences and keeps the entered ones, which are pending.
+        st, _, raw = upstream("GET", f"/schedules/{s['id']}")
+        if st >= 300:
+            failed.append(s["id"])
+            continue
+        entered.update(i["transaction_id"] for i in json.loads(raw)["instances"] if i["status"] == "pending")
+    for tid in entered:
         st, _, _ = upstream("POST", f"/transactions/{tid}/void", {"note": "suite cleanup"})
         voided += st < 300
         if st >= 300:
@@ -1308,6 +1334,10 @@ def suite_live(body):
         if LIVE["refuse"]:
             for s in socks:
                 s.close(1001)
+    elif action == "away":
+        # The way to the server is gone: open sockets go silent without closing, and a new request
+        # gets no answer.
+        LIVE["away"] = bool(body.get("on"))
     elif action == "auth_required":
         # The token's hash replaced in place, as by a refresh elsewhere: the old token stops
         # working, the grant's refresh token still works.

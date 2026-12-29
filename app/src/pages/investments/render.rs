@@ -486,6 +486,13 @@ impl InvestmentsPage {
         out
     }
 
+    /// `words` while the page's own read is awaited; nothing once it failed (its notice says so).
+    pub(super) fn loading(&self, words: &'static str, cx: &App) -> Option<Div> {
+        self.error
+            .is_none()
+            .then(|| crate::pages::bills::widgets::note(words, cx))
+    }
+
     /// The result of the last action, or why it failed, where the person is looking.
     fn notices(&self) -> Vec<gpui::AnyElement> {
         use crate::kit::notice::Notice;

@@ -61,6 +61,7 @@ use gpui::{
     ScrollHandle, SharedString, Window, div, prelude::*, px,
 };
 use gpui_component::Selectable as _;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
@@ -166,6 +167,8 @@ pub struct OverviewPage {
     coming_sel: usize,
     recent_sel: usize,
     recent_bounds: ScrollHandle,
+    /// Recent transactions' width as last drawn, for [`Self::recent_stacked`].
+    recent_width: Rc<Cell<Option<gpui::Pixels>>>,
     live: HashMap<Read, live::Subscription>,
     glows: Glows,
     glow_timer: Option<gpui::Task<()>>,
@@ -245,6 +248,7 @@ impl OverviewPage {
             coming_sel: 0,
             recent_sel: 0,
             recent_bounds: ScrollHandle::new(),
+            recent_width: Rc::default(),
             live: HashMap::new(),
             glows: Glows::default(),
             glow_timer: None,
@@ -1198,7 +1202,6 @@ impl OverviewPage {
                         .rows(List::Coming)
                         .get(*i)
                         .and_then(|t| self.account_route(t)),
-                    // The line opens the account's forecast (checking opens at 30 days).
                     Coming::Forecast(i) => self.forecasts.get(*i).map(|f| Route::Account {
                         id: f.account.id.clone(),
                         name: f.account.name.clone(),
@@ -1222,7 +1225,7 @@ impl OverviewPage {
             return;
         }
         // A row opens its account's register at that row, selected and in view (O2); a forecast
-        // line opens the account.
+        // line opens the account at the 30 days it speaks of, as the web's `?forecast=30`.
         let row_id = match list {
             List::Coming => match self.coming_items().get(self.coming_sel) {
                 Some(Coming::Row(i)) => self.rows(List::Coming).get(*i).map(|t| t.id.clone()),
@@ -1241,7 +1244,9 @@ impl OverviewPage {
         );
         match (route, row_id) {
             (Some(route), Some(id)) => shell::open_transaction(route, &id, window, cx),
-            (Some(route), None) => shell::navigate(route, window, cx),
+            (Some(Route::Account { id, name }), None) => {
+                crate::pages::account::open_with_forecast(id, name, window, cx)
+            }
             _ => {}
         }
     }
@@ -1550,13 +1555,14 @@ const AMOUNT_W: f32 = 130.0;
 /// The Recent list's word columns (O4, §17.4 tables): payee and category grow together up to a
 /// maximum width each, so the category stays beside its payee and the rest of a wide window
 /// lies before the account; their words end in an ellipsis.
+const PAYEE_W: f32 = 180.0;
 const CATEGORY_W: f32 = 170.0;
 const ACCOUNT_W: f32 = 150.0;
 const PAYEE_MAX: f32 = 22.0;
 const CATEGORY_MAX: f32 = 18.0;
 
 fn payee_col<E: Styled>(d: E) -> E {
-    d.flex_1().min_w(px(180.0)).max_w(gpui::rems(PAYEE_MAX))
+    d.flex_1().min_w(px(PAYEE_W)).max_w(gpui::rems(PAYEE_MAX))
 }
 
 /// What is left of a wide row once payee and category have their maximum, before the account:
@@ -1588,6 +1594,18 @@ fn date_amount_widths(window: &Window, cx: &mut App) -> (gpui::Pixels, gpui::Pix
         cx,
     ));
     (date, amount)
+}
+
+/// The width Recent transactions' five columns need at least: with less, the category and the
+/// account go under the payee (issue #32, L111).
+fn recent_columns_width(
+    date: gpui::Pixels,
+    amount: gpui::Pixels,
+    rem: gpui::Pixels,
+) -> gpui::Pixels {
+    // The list's padding and a row's on both sides, and the five gaps between the row's cells.
+    let around = gpui::rems(2. * 0.25 + 2. * 0.5 + 5. * 0.75).to_pixels(rem);
+    date + amount + px(PAYEE_W + CATEGORY_W + ACCOUNT_W) + around
 }
 
 impl OverviewPage {
@@ -2274,8 +2292,15 @@ impl OverviewPage {
         let rows = &rows;
         let n = rows.len();
         let (date_w, amount_w) = date_amount_widths(window, cx);
+        let needed = recent_columns_width(date_w, amount_w, window.rem_size());
+        // The width of the last frame; the canvas under the rows draws again when this frame's
+        // calls for the other layout.
+        let stacked = self.recent_width.get().is_some_and(|w| w < needed);
+        let width = self.recent_width.clone();
+        let page = cx.entity().downgrade();
         let mut list = self
             .list_el(List::Recent, window, cx)
+            .relative()
             .track_scroll(&self.recent_bounds)
             .child(
                 div()
@@ -2285,10 +2310,15 @@ impl OverviewPage {
                     .text_xs()
                     .text_color(hsla(t.text_secondary))
                     .child(div().w(date_w).flex_shrink_0().child("Date"))
-                    .child(payee_col(div()).child("Payee"))
-                    .child(category_col(div()).child("Category"))
-                    .child(rest_col(div()))
-                    .child(div().w(px(ACCOUNT_W)).flex_shrink_0().child("Account"))
+                    .map(|d| {
+                        if stacked {
+                            return d.child(div().flex_1().min_w_0().child("Payee"));
+                        }
+                        d.child(payee_col(div()).child("Payee"))
+                            .child(category_col(div()).child("Category"))
+                            .child(rest_col(div()))
+                            .child(div().w(px(ACCOUNT_W)).flex_shrink_0().child("Account"))
+                    })
                     .child(
                         div()
                             .w(amount_w)
@@ -2352,178 +2382,243 @@ impl OverviewPage {
                 Some((text, None)) => Some(SharedString::from(text.to_string())),
                 _ => None,
             };
-            let cat_el = category_col(
-                div().id(SharedString::from(format!("overview-recent-category-{ix}"))),
-            )
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .when_some(tip, |d, tip| {
-                d.overflow_hidden().tooltip(move |w, cx| {
-                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+            let has_category = category.is_some() || tx.needs_review;
+            let cat_el = div()
+                .id(SharedString::from(format!("overview-recent-category-{ix}")))
+                .debug_selector(move || format!("overview-recent-category-{ix}"))
+                .map(|d| {
+                    if stacked {
+                        d.min_w_0()
+                    } else {
+                        category_col(d)
+                    }
                 })
-            })
-            .map(|d| match category.clone() {
-                Some((_, Some(_))) => d.children(split_cell),
-                Some((text, None)) => d.child(div().min_w_0().max_w_full().truncate().child(text)),
-                None if !tx.needs_review => d.child("—"),
-                None => d,
-            })
-            .when(tx.needs_review, |d| {
-                d.child(
-                    div()
-                        .px_1()
-                        .rounded_sm()
-                        .text_xs()
-                        .border_1()
-                        .border_color(hsla(t.warning))
-                        .text_color(hsla(t.warning))
-                        .child("Needs review"),
-                )
-            });
-            list = list.child(
-                self.row_el(
-                    List::Recent,
-                    ix,
-                    n,
-                    label,
-                    Some(&tx.id),
-                    now,
-                    reduced_motion,
-                    window,
-                    cx,
-                )
-                .child(
-                    div()
-                        .w(date_w)
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_color(hsla(t.text_secondary))
-                        .children(
-                            previous
-                                .date
-                                .as_deref()
-                                .map(|d| div().line_through().child(words::short_day(d))),
-                        )
-                        .child(words::short_day(&tx.date)),
-                )
-                .child(
-                    payee_col(div())
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .when_some(Self::schedule_mark(tx), |d, m| {
-                                    // Its explainer under the pointer and while the icon
-                                    // itself holds the focus (L61, S8).
-                                    let focus = self.schedule_focus.handle(&tx.id, cx);
-                                    d.child(crate::pages::register_row::schedule_icon(
-                                        format!("overview-recent-{ix}-schedule"),
-                                        &m,
-                                        Some(&focus),
-                                        window,
-                                        cx,
-                                    ))
-                                })
-                                // The agent's pin is its icon (O4), named for a screen reader.
-                                .when_some(pin, |d, thread| {
-                                    d.child(crate::pages::register_row::pin_icon(
-                                        format!("overview-pin-{ix}"),
-                                        &name,
-                                        thread,
-                                        cx,
-                                    ))
-                                })
-                                .children(previous.payee.clone().map(|p| {
-                                    div()
-                                        .line_through()
-                                        .text_color(hsla(t.text_secondary))
-                                        .child(p)
-                                }))
-                                .child(
-                                    div()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .child(name.clone()),
-                                )
-                                .when(by_agent, |d| {
-                                    d.child(
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .when_some(tip, |d, tip| {
+                    d.overflow_hidden().tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                    })
+                })
+                .map(|d| match category.clone() {
+                    Some((_, Some(_))) => d.children(split_cell),
+                    Some((text, None)) => {
+                        d.child(div().min_w_0().max_w_full().truncate().child(text))
+                    }
+                    None if !tx.needs_review => d.child("—"),
+                    None => d,
+                })
+                .when(tx.needs_review, |d| {
+                    d.child(
+                        div()
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .border_1()
+                            .border_color(hsla(t.warning))
+                            .text_color(hsla(t.warning))
+                            .child("Needs review"),
+                    )
+                });
+            let account: SharedString = self.account_name(tx).unwrap_or_else(|| "—".into()).into();
+            let account_el = div()
+                .id(SharedString::from(format!("overview-recent-account-{ix}")))
+                .debug_selector(move || format!("overview-recent-account-{ix}"))
+                .map(|d| {
+                    if stacked {
+                        d.min_w_0()
+                    } else {
+                        d.w(px(ACCOUNT_W)).flex_shrink_0()
+                    }
+                })
+                .truncate()
+                .text_color(hsla(t.text_secondary))
+                .tooltip({
+                    let account = account.clone();
+                    move |w, cx| gpui_component::tooltip::Tooltip::new(account.clone()).build(w, cx)
+                })
+                .child(account);
+            let (beside, below) = if stacked {
+                (None, Some((cat_el, account_el)))
+            } else {
+                (Some((cat_el, account_el)), None)
+            };
+            list =
+                list.child(
+                    self.row_el(
+                        List::Recent,
+                        ix,
+                        n,
+                        label,
+                        Some(&tx.id),
+                        now,
+                        reduced_motion,
+                        window,
+                        cx,
+                    )
+                    .child(
+                        div()
+                            .w(date_w)
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(hsla(t.text_secondary))
+                            .children(
+                                previous
+                                    .date
+                                    .as_deref()
+                                    .map(|d| div().line_through().child(words::short_day(d))),
+                            )
+                            .child(words::short_day(&tx.date)),
+                    )
+                    .child(
+                        div()
+                            .map(|d| {
+                                if stacked {
+                                    d.flex_1().min_w_0()
+                                } else {
+                                    payee_col(d)
+                                }
+                            })
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .when_some(Self::schedule_mark(tx), |d, m| {
+                                        // Its explainer under the pointer and while the icon
+                                        // itself holds the focus (L61, S8).
+                                        let focus = self.schedule_focus.handle(&tx.id, cx);
+                                        d.child(crate::pages::register_row::schedule_icon(
+                                            format!("overview-recent-{ix}-schedule"),
+                                            &m,
+                                            Some(&focus),
+                                            window,
+                                            cx,
+                                        ))
+                                    })
+                                    // The agent's pin is its icon (O4), named for a screen reader.
+                                    .when_some(pin, |d, thread| {
+                                        d.child(crate::pages::register_row::pin_icon(
+                                            format!("overview-pin-{ix}"),
+                                            &name,
+                                            thread,
+                                            cx,
+                                        ))
+                                    })
+                                    .children(previous.payee.clone().map(|p| {
                                         div()
-                                            .px_1()
-                                            .text_xs()
-                                            .rounded_sm()
-                                            .border_1()
-                                            .border_color(hsla(t.agent))
-                                            .text_color(hsla(t.agent))
-                                            .child(agent.clone()),
-                                    )
-                                })
-                                // Pending beside the payee, so the amounts stay in line (O4).
-                                .when(tx.status == "pending", |d| {
-                                    d.child(
-                                        div()
-                                            .px_1()
-                                            .rounded_sm()
-                                            .text_xs()
-                                            .border_1()
-                                            .border_color(hsla(t.border))
+                                            .line_through()
                                             .text_color(hsla(t.text_secondary))
-                                            .child("Pending"),
+                                            .child(p)
+                                    }))
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .child(name.clone()),
                                     )
-                                }),
-                        )
-                        .children(
-                            under.map(|u| {
+                                    .when(by_agent, |d| {
+                                        d.child(
+                                            div()
+                                                .px_1()
+                                                .text_xs()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(hsla(t.agent))
+                                                .text_color(hsla(t.agent))
+                                                .child(agent.clone()),
+                                        )
+                                    })
+                                    // Pending beside the payee, so the amounts stay in line (O4).
+                                    .when(tx.status == "pending", |d| {
+                                        d.child(
+                                            div()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .text_xs()
+                                                .border_1()
+                                                .border_color(hsla(t.border))
+                                                .text_color(hsla(t.text_secondary))
+                                                .child("Pending"),
+                                        )
+                                    }),
+                            )
+                            .children(under.map(|u| {
                                 div().text_xs().text_color(hsla(t.text_secondary)).child(u)
+                            }))
+                            .when_some(below, |d, (category, account)| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_x_1()
+                                        .text_xs()
+                                        .text_color(hsla(t.text_secondary))
+                                        .when(has_category, |d| {
+                                            // The dot stays with the category where the
+                                            // account goes on to the next line.
+                                            d.child(
+                                                div()
+                                                    .flex()
+                                                    .gap_1()
+                                                    .min_w_0()
+                                                    .child(category)
+                                                    .child("·"),
+                                            )
+                                        })
+                                        .child(account),
+                                )
                             }),
-                        ),
-                )
-                .child(cat_el)
-                .child(rest_col(div()))
-                .child({
-                    let account: SharedString =
-                        self.account_name(tx).unwrap_or_else(|| "—".into()).into();
-                    div()
-                        .id(SharedString::from(format!("overview-recent-account-{ix}")))
-                        .w(px(ACCOUNT_W))
-                        .flex_shrink_0()
-                        .truncate()
-                        .text_color(hsla(t.text_secondary))
-                        .tooltip({
-                            let account = account.clone();
-                            move |w, cx| {
-                                gpui_component::tooltip::Tooltip::new(account.clone()).build(w, cx)
-                            }
-                        })
-                        .child(account)
-                })
-                .child(
-                    div()
-                        .min_w(amount_w)
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .flex()
-                        .justify_end()
-                        .items_center()
-                        .gap_1()
-                        .children(previous.amount.as_ref().map(|a| {
-                            div()
-                                .line_through()
-                                .text_color(hsla(t.text_secondary))
-                                .child(a.display())
-                        }))
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .when(positive, |d| d.text_color(hsla(t.positive)))
-                                .child(amount),
-                        ),
-                ),
-            );
+                    )
+                    .when_some(beside, |d, (category, account)| {
+                        d.child(category).child(rest_col(div())).child(account)
+                    })
+                    .child(
+                        div()
+                            .debug_selector(move || format!("overview-recent-amount-{ix}"))
+                            .min_w(amount_w)
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .flex()
+                            .justify_end()
+                            .items_center()
+                            .gap_1()
+                            .children(previous.amount.as_ref().map(|a| {
+                                div()
+                                    .line_through()
+                                    .text_color(hsla(t.text_secondary))
+                                    .child(a.display())
+                            }))
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .when(positive, |d| d.text_color(hsla(t.positive)))
+                                    .child(amount),
+                            ),
+                    ),
+                );
         }
+        // Last, so that the rows keep their places under the head (`reveal_recent`).
+        let list = list.child(
+            gpui::canvas(
+                move |bounds, window, _| {
+                    width.set(Some(bounds.size.width));
+                    if (bounds.size.width < needed) != stacked {
+                        // A notify while the page draws is not heard: on the next frame.
+                        window.on_next_frame(move |_, cx| {
+                            page.update(cx, |_, cx| cx.notify()).ok();
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        );
         let state = match &self.recent {
             Load::Failed(e) => Some((format!("Could not load recent transactions: {e}"), true)),
             Load::Loading | Load::Idle if self.source.is_some() => {

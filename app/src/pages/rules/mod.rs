@@ -66,7 +66,7 @@ fn kind_help(kind: &str) -> &'static str {
     match kind {
         "transfer_link" => {
             "Pairs of transactions on two of your accounts that Purser links as \
-            one transfer, or a split's account line and the bank row that matches it. Made when \
+            one transfer, or a split's account line and the bank transaction that matches it. Made when \
             you tick \"Link these automatically from now on\" as you link two transactions."
         }
         "rename" => "Payees a rule renames as transactions arrive.",
@@ -951,8 +951,8 @@ impl RulesPage {
                 } else {
                     Method::POST
                 };
-                let done = if label == "Unmerge" {
-                    "Unmerged."
+                let done = if label == "Undo match" {
+                    "Match undone."
                 } else {
                     "Unlinked."
                 };
@@ -1352,7 +1352,7 @@ impl RulesPage {
             .enumerate()
             .map(|(i, l)| {
                 let split = l["kind"] == "split";
-                let label: &'static str = if split { "Unmerge" } else { "Unlink" };
+                let label: &'static str = if split { "Undo match" } else { "Unlink" };
                 let id = txt(l, if split { "merge_id" } else { "transaction_id" }).to_string();
                 let what = if split {
                     "Matched to a split entry"

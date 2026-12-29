@@ -18,6 +18,12 @@ pub const AUTH_INTERVAL: Duration = Duration::from_secs(2);
 pub const REAUTH_WINDOW: Duration = Duration::from_secs(30);
 /// The first `auth` frame must arrive within five seconds; `ready` should follow well inside this.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The server is asked for a sign of life (a WebSocket ping) once nothing has arrived for this
+/// long: the interval of the server's agent socket. Purser itself pings every 20 seconds, so a
+/// healthy socket is rarely this quiet.
+pub const PING_AFTER: Duration = Duration::from_secs(30);
+/// How long the server may take to show that sign, or to take a frame the app sends.
+pub const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 /// Polling fallback period (DESIGN.md §4), and the period for reads refused by the socket.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// An `id` is at most 64 characters.

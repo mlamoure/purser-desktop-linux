@@ -372,6 +372,7 @@ fn open_chart(cx: &mut TestAppContext, request: Request) -> Harness<'_> {
         let bindings = commands::key_bindings(cx);
         cx.bind_keys(bindings);
         cx.set_global(report::Report::new(Some(r)));
+        purser_desktop::live::init(cx);
         appearance::init(false, false, cx);
     });
     let slot: Rc<RefCell<Option<Entity<ChartView>>>> = Rc::default();

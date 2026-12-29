@@ -10,6 +10,9 @@
 //! reads live in one [`Store`] that every Settings page shares while one is open, so moving
 //! between sections reads nothing again.
 //!
+//! - An administrator on a device that signed in without the account's permissions reads that once,
+//!   at the top, with the way to sign in again, and the administrators' sections are left out
+//!   (L138).
 //! - A person who is not an administrator sees only what a member may open; sent to an
 //!   administrator's section (the palette), they read who manages it, and nothing of it is read.
 //! - "Finish setting up" leads the list only while setup's steps are open.
@@ -222,6 +225,15 @@ pub fn admin_only(section: &str) -> bool {
         || tab_of(section).is_some_and(|t| t.admin_only)
 }
 
+/// What the top of Settings says on a device whose sign-in may not use the person's role.
+pub const WITHOUT_ROLE: &str = "This device signed in without your account's permissions, so the \
+     administrators' settings are left out. Sign in again on this device and choose Allow.";
+
+/// What stands in place of an administrator's section on such a device, under [`WITHOUT_ROLE`].
+pub fn without_role_words(label: &str) -> String {
+    format!("{label} needs your account's permissions on this device.")
+}
+
 /// What a member reads in place of an administrator's section or tab.
 pub fn managed_words(label: &str) -> String {
     format!("{label} is managed by an administrator. Ask an admin of this Purser to change it.")
@@ -333,9 +345,14 @@ pub fn section_state(
         ),
         "users" => (
             None,
-            data.get("users")
-                .as_array()
-                .and_then(|u| quiet(plural(u.len() as i64, "user", "users"))),
+            data.get("users").as_array().and_then(|u| {
+                let disabled = u.iter().filter(|u| u["disabled_at"].is_string()).count();
+                let mut words = plural(u.len() as i64, "user", "users");
+                if disabled > 0 {
+                    words.push_str(&format!(" · {disabled} disabled"));
+                }
+                quiet(words)
+            }),
         ),
         "security/server" => {
             let v = &data.get("config")["values"];
@@ -460,11 +477,22 @@ impl Store {
         .detach();
     }
 
-    /// Whether the signed-in person is an administrator; false until `/auth/me` answers.
+    /// Whether the person may administer from this device; false until `/auth/me` answers.
     pub fn admin(&self) -> bool {
+        self.admin_role() && !self.without_role()
+    }
+
+    fn admin_role(&self) -> bool {
         list(&self.data.get("me")["scopes"])
             .iter()
             .any(|s| s == "admin")
+    }
+
+    /// Whether an administrator's sign-in on this device may not use the role, as the server
+    /// says up front (`role_access`, purser#1579). A server that does not send it (2026.12.9)
+    /// refuses each read instead, and the section it was for says so (L113).
+    fn without_role(&self) -> bool {
+        self.admin_role() && self.data.get("me")["role_access"] == false
     }
 
     /// Whether `/auth/me` has answered with who the person is (a failed read says nothing).
@@ -964,6 +992,7 @@ impl SettingsPage {
     fn body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
         let member = store.known() && !store.admin();
+        let without_role = store.without_role();
         let label = tab_of(&self.section)
             .map(|t| t.label)
             .or(section_of(&self.section).map(|s| s.label))
@@ -997,7 +1026,11 @@ impl SettingsPage {
                         .p_4()
                         .child(kit::layout::reading().child(kit::notice::Notice::info(
                             "settings-managed",
-                            managed_words(label),
+                            if without_role {
+                                without_role_words(label)
+                            } else {
+                                managed_words(label)
+                            },
                         ))),
                 )
                 .into_any_element();
@@ -1106,12 +1139,26 @@ impl Page for SettingsPage {
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = collapsed(window);
+        // Said once, over the list and the section alike.
+        let without_role = self.store.read(cx).without_role().then(|| {
+            div().flex_shrink_0().px_4().pt_4().child(
+                kit::notice::Notice::warning("settings-without-role", WITHOUT_ROLE)
+                    .action("Sign in again…", shell::sign_in_again),
+            )
+        });
+        let page = div()
+            .size_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .children(without_role);
         let root = div()
             .id("settings")
             .role(Role::Main)
             .aria_label("Settings")
             .relative()
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .min_w_0()
             .flex()
             // Measure the page as drawn: when its width crosses the split, draw again.
@@ -1146,7 +1193,7 @@ impl Render for SettingsPage {
                 .gap_3()
                 .child(header("", window))
                 .child(kit::layout::reading().child(self.list(true, window, cx)));
-            return root.child(overview);
+            return page.child(root.child(overview));
         }
         let column = (!narrow).then(|| {
             let t = crate::appearance::tokens(cx);
@@ -1170,7 +1217,7 @@ impl Render for SettingsPage {
                 )
                 .child(self.list(false, window, cx))
         });
-        root.children(column).child(self.body(window, cx))
+        page.child(root.children(column).child(self.body(window, cx)))
     }
 }
 
@@ -1459,6 +1506,14 @@ mod tests {
         assert_eq!(state("market-data").unwrap(), "1 of 2 prices stale");
         assert_eq!(state("agents").unwrap(), "1 token · never used");
         assert_eq!(state("users").unwrap(), "1 user");
+        let some = data(&[(
+            "users",
+            json!([{"disabled_at": null}, {"disabled_at": "2026-12-27T10:00:00Z"}]),
+        )]);
+        assert_eq!(
+            section_state("users", &some, None, 0).1.unwrap().text,
+            "2 users · 1 disabled"
+        );
         assert_eq!(state("general").unwrap(), "UTC");
         assert_eq!(
             state("security/server").unwrap(),
@@ -1475,6 +1530,14 @@ mod tests {
             "No symbols to price"
         );
         assert_eq!(section_state("rules", &empty, None, 0), (None, None));
+    }
+
+    #[test]
+    fn a_device_without_the_role_reads_what_a_section_needs() {
+        assert_eq!(
+            without_role_words("Users"),
+            "Users needs your account's permissions on this device."
+        );
     }
 
     #[test]

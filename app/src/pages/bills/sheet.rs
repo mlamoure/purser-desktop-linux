@@ -23,7 +23,6 @@ use crate::kit::payee_field::PayeeField;
 use crate::kit::sheet::{self, Sheet};
 use crate::kit::table::{Column, Row, Table, moved};
 use crate::kit::values;
-use crate::net::NetError;
 use crate::report;
 use crate::ui;
 use crate::ui::PressExt as _;
@@ -116,8 +115,6 @@ pub struct ScheduleSheet {
     /// The texts of "Contains any of".
     texts: Vec<Entity<InputState>>,
     preview: Option<Result<MatchPreview, String>>,
-    /// The server is of the release before the preview: there is none to show.
-    no_preview: bool,
     preview_task: Option<Task<()>>,
     /// What the preview was last asked, and its number: an answer to an older question is
     /// dropped.
@@ -258,7 +255,6 @@ impl ScheduleSheet {
             picker: None,
             texts: Vec::new(),
             preview: None,
-            no_preview: false,
             preview_task: None,
             preview_asked: None,
             preview_seq: 0,
@@ -520,7 +516,7 @@ impl ScheduleSheet {
     /// change the preview does not depend on (the category, a split line) asks nothing.
     fn load_preview(&mut self, debounce: bool, cx: &mut Context<Self>) {
         let body = self.form.preview_body(&self.accounts);
-        if self.no_preview || body == self.preview_asked {
+        if body == self.preview_asked {
             return;
         }
         self.preview_asked = body.clone();
@@ -548,16 +544,6 @@ impl ScheduleSheet {
                     cx,
                     move |this, r, cx| {
                         if this.preview_seq != seq {
-                            return;
-                        }
-                        // The route is new with the list of bank texts; before it, the path is a
-                        // schedule's, which takes no POST.
-                        if let Err(e) = &r
-                            && let Some(NetError::Status(405, _)) = e.net.as_deref()
-                        {
-                            this.no_preview = true;
-                            this.form.one_text = true;
-                            cx.notify();
                             return;
                         }
                         let r = match r {
@@ -1640,7 +1626,7 @@ impl Render for ScheduleSheet {
         let estimated = f.get("amount_type") == "estimated";
         let ends_on = f.get("ends") == "on";
         let payment = f.get("payment_amount");
-        let later = f.get("later_estimate");
+        let averages = f.averages_statements();
         let existing = f.existing.is_some();
         let auto_enter = f.get("auto_enter") == "true";
         let can_save = f.can_save() && !self.saving;
@@ -1706,7 +1692,7 @@ impl Render for ScheduleSheet {
                             None,
                             cx,
                         )))
-                        .when(later != "fixed", |d| {
+                        .when(averages, |d| {
                             d.child(half(field(
                                 "Statements to average",
                                 self.text("later_window", "Statements to average"),
@@ -1850,8 +1836,7 @@ impl Render for ScheduleSheet {
 
         let bank_text = self.bank_text(cx);
         let amount_match = self.amount_match(cx);
-        let preview = (!self.no_preview)
-            .then(|| self.preview_section(sheet_width >= px(VERDICT_COLUMN), window, cx));
+        let preview = self.preview_section(sheet_width >= px(VERDICT_COLUMN), window, cx);
         let matching = group(
             "bills-group-matching",
             form::HOW_MATCHED.0,
@@ -1877,7 +1862,7 @@ impl Render for ScheduleSheet {
             false,
             cx,
         ))
-        .children(preview);
+        .child(preview);
         let body = div()
             .flex()
             .flex_col()

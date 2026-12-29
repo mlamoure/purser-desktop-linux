@@ -533,7 +533,7 @@ mod tests {
         assert_eq!(label, "Groceries +2");
         assert_eq!(
             lines,
-            "Home -$20.00; Groceries -$70.00; To Savings -$10.00 (waiting for its bank row)"
+            "Home -$20.00; Groceries -$70.00; To Savings -$10.00 (waiting for its bank transaction)"
         );
     }
 

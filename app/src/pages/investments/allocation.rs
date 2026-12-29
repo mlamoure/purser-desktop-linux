@@ -427,7 +427,7 @@ impl InvestmentsPage {
         body = body.child(bar);
         let Some(d) = self.data.clone() else {
             return body
-                .child(note("Loading the asset mix…", cx))
+                .children(self.loading("Loading the asset mix…", cx))
                 .into_any_element();
         };
         if rows(&d["classes"]).is_empty() {
@@ -444,9 +444,14 @@ impl InvestmentsPage {
         let mut over_time = ui::surface(cx).child(card_heading("mix-over-time", "Mix over time"));
         over_time = match &self.alloc.plot {
             Some(plot) => over_time.child(plot.clone()),
-            None if self.alloc.history.is_null() => {
-                over_time.child(note("Loading the mix over time…", cx))
-            }
+            None if self.alloc.history.is_null() => over_time.child(note(
+                live::waiting_words(
+                    self.alloc.history_sub.as_ref(),
+                    "Loading the mix over time…",
+                    cx,
+                ),
+                cx,
+            )),
             None => over_time.child(note("No mix for this period.", cx)),
         };
         body.child(over_time).into_any_element()

@@ -31,8 +31,10 @@ impl ReadSource for Fixture {
             "/spending/summary" if query.contains("group_by=payee") => json!({
                 "grand_total": "200.00", "group_count": 2, "truncated": false,
                 "groups": [
-                    {"key": "Corner Grocer", "name": "Corner Grocer", "total": "150.00"},
-                    {"key": "(none)", "name": "(none)", "total": "50.00"}
+                    {"key": "Corner Grocer", "name": "Corner Grocer", "total": "150.00",
+                     "share_pct": 75, "previous": "170.00", "change": "-20.00"},
+                    {"key": "(none)", "name": "(none)", "total": "50.00",
+                     "share_pct": 25, "previous": "0", "change": "50.00"}
                 ]
             }),
             "/spending/summary" if query.contains("category=expenses.food") => json!({
@@ -220,7 +222,7 @@ fn pointer_only_walkthrough(cx: &mut TestAppContext) {
     app.click("where-table-row-0");
     assert_eq!(
         app.asked(),
-        "Spending: Corner Grocer, 75%, the same as November, $150.00"
+        "Spending: Corner Grocer, 75%, $20.00 less than November, $150.00"
     );
     // The period's segments: Last month.
     app.click("period-1");

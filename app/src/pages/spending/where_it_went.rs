@@ -4,9 +4,8 @@
 //! change are the server's. A category opens under its own row (the same summary read with the
 //! category's path, as the web's `SubCategories`), several at once; the parent's own spending
 //! is its own row, "Housing (not in a sub-category)", without a link (its path would list the
-//! whole subtree). By payee the rows are `GET /spending/summary?group_by=payee`, with the share
-//! of the grand total and the change from the period before worked out exactly from two server
-//! totals, as the web does.
+//! whole subtree). By payee the rows are `GET /spending/summary?group_by=payee`, each with
+//! the server's share and change too (purser#1691).
 //!
 //! This file is UI-free but for [`table`]: [`categories`] and [`payees`] turn the reads into
 //! [`Line`]s, which the unit tests check.
@@ -205,10 +204,10 @@ fn sub_categories(
     }
 }
 
-/// By payee: the summary's payees, largest first, their share of the grand total and their
-/// change from the previous period's list (zero when that list was complete and the payee was
-/// not in it; unknown when it was cut short).
-pub fn payees(data: &Value, before: &Value, previous_name: &str) -> Vec<Line> {
+/// By payee: the summary's payees, largest first, with the server's share of the grand total and
+/// change from the period before. A figure it does not send is left out: a change it does not
+/// know, and both from a server older than them (2026.12.9).
+pub fn payees(data: &Value, previous_name: &str) -> Vec<Line> {
     let rows = groups(data);
     let mut out = Vec::new();
     if rows.is_empty() {
@@ -229,17 +228,12 @@ pub fn payees(data: &Value, before: &Value, previous_name: &str) -> Vec<Line> {
             text(g, "name").to_string()
         };
         let total = text(g, "total");
-        let earlier = groups(before)
-            .iter()
-            .find(|x| text(x, "key") == key)
-            .map(|x| text(x, "total"))
-            .or_else(|| (!before.is_null() && before["truncated"] != true).then_some("0"));
         let mut line = Line::row(key.clone(), key.clone(), name, 0);
         line.total = Some(total.to_string());
-        line.share = values::share_of(total, grand);
-        line.change = earlier
-            .and_then(|e| values::difference(total, e))
-            .map(|d| values::change(&d, previous_name));
+        line.share = values::share_percent(g["share_pct"].as_i64(), total);
+        line.change = g["change"]
+            .as_str()
+            .map(|c| values::change(c, previous_name));
         line.link = (!none).then_some(("payee", key));
         out.push(line);
     }
@@ -346,13 +340,12 @@ mod tests {
     #[test]
     fn payees_with_shares_changes_and_what_was_left_out() {
         let data = json!({"grand_total":"200.00","group_count":4,"truncated":true,"groups":[
-            {"key":"Corner Grocer","name":"Corner Grocer","total":"150.00"},
-            {"key":"(none)","name":"(none)","total":"50.00"}
+            {"key":"Corner Grocer","name":"Corner Grocer","total":"150.00","share_pct":75,
+             "previous":"170.00","change":"-20.00"},
+            {"key":"(none)","name":"(none)","total":"0.40","share_pct":0,
+             "previous":null,"change":null}
         ]});
-        let before = json!({"truncated":false,"groups":[
-            {"key":"Corner Grocer","name":"Corner Grocer","total":"170.00"}
-        ]});
-        let lines = payees(&data, &before, "November");
+        let lines = payees(&data, "November");
         assert_eq!(lines[0].share.as_ref().unwrap().label, "75%");
         assert_eq!(
             lines[0].change.as_deref(),
@@ -360,18 +353,27 @@ mod tests {
         );
         assert_eq!(lines[0].link, Some(("payee", "Corner Grocer".into())));
         assert_eq!(lines[1].name, "No payee");
-        assert_eq!(
-            lines[1].change.as_deref(),
-            Some("$50.00 more than November")
-        );
+        assert_eq!(lines[1].share.as_ref().unwrap().label, "<1%");
+        // A change the server does not know (its earlier list was cut short) is not shown.
+        assert_eq!(lines[1].change, None);
         assert_eq!(lines[1].link, None);
         assert_eq!(
             lines[2].name,
             "The 2 largest payees are shown; 2 more are in the total."
         );
         assert_eq!(lines[3].kind, LineKind::Total);
-        // A cut-short earlier list leaves an unlisted payee's change unknown.
-        let lines = payees(&data, &json!({"truncated":true,"groups":[]}), "November");
-        assert_eq!(lines[0].change, None);
+    }
+
+    #[test]
+    fn a_server_without_payee_shares_still_lists_the_payees() {
+        // 2026.12.9 sends neither figure: the name, the amount and the link stand alone.
+        let data = json!({"grand_total":"200.00","group_count":1,"truncated":false,"groups":[
+            {"key":"Corner Grocer","name":"Corner Grocer","total":"200.00"}
+        ]});
+        let lines = payees(&data, "November");
+        assert_eq!((&lines[0].share, &lines[0].change), (&None, &None));
+        assert_eq!(lines[0].spoken(), "Corner Grocer, $200.00");
+        assert_eq!(lines[0].link, Some(("payee", "Corner Grocer".into())));
+        assert_eq!(lines[1].kind, LineKind::Total);
     }
 }

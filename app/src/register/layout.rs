@@ -1,5 +1,5 @@
 //! The account page's layout choices (issue #50, L55), the UI-free part: whether the balance
-//! chart shows, remembered between runs, and when a short window folds it so the register keeps
+//! chart shows and its forecast range (L135), remembered between runs, and when a short window folds it so the register keeps
 //! a useful height.
 //!
 //! The page has one scroll region, the register; everything above it (the header, the summary
@@ -8,7 +8,7 @@
 //! choice holds on every account page and across restarts; until they make one, a window too
 //! short for the chart and eight register rows folds it.
 
-use serde::Deserialize;
+use crate::charts::read::FORECAST_RANGES;
 use std::path::{Path, PathBuf};
 
 /// The register keeps at least this many rows in view: a short window folds the chart when
@@ -23,20 +23,55 @@ const COME_BACK: f32 = 0.5;
 /// `None` until they do (or when the file cannot be read): then the window decides, as
 /// [`too_short`] says.
 pub fn load_chart_choice(dir: &Path) -> Option<bool> {
-    #[derive(Deserialize)]
-    struct File {
-        show_chart: Option<bool>,
-    }
-    std::fs::read_to_string(path(dir))
-        .ok()
-        .and_then(|t| toml::from_str::<File>(&t).ok())
-        .and_then(|f| f.show_chart)
+    load(dir).get("show_chart")?.as_bool()
 }
 
-/// Remember the choice (written atomically). A failure keeps it for this run only.
+/// Remember the choice. A failure keeps it for this run only.
 pub fn save_chart_choice(dir: &Path, shown: bool) -> std::io::Result<()> {
-    let text = toml::to_string(&serde_json::json!({ "show_chart": shown }))
-        .map_err(std::io::Error::other)?;
+    save(dir, "show_chart", shown.into())
+}
+
+/// The forecast range last chosen (`Some(None)`: Off), for the accounts that open with a forecast
+/// (`cash_flow`) or for all others. `None` until the person chooses one, or for a value this app
+/// does not offer.
+pub fn load_forecast_choice(dir: &Path, cash_flow: bool) -> Option<Option<u32>> {
+    let table = load(dir);
+    let saved = table.get(forecast_key(cash_flow))?.as_str()?;
+    FORECAST_RANGES
+        .into_iter()
+        .find(|days| forecast_word(*days) == saved)
+}
+
+/// Remember a forecast range (`None`: Off) for one of the two kinds of account.
+pub fn save_forecast_choice(dir: &Path, cash_flow: bool, days: Option<u32>) -> std::io::Result<()> {
+    save(dir, forecast_key(cash_flow), forecast_word(days).into())
+}
+
+fn forecast_key(cash_flow: bool) -> &'static str {
+    if cash_flow {
+        "forecast_cash_flow"
+    } else {
+        "forecast_other"
+    }
+}
+
+fn forecast_word(days: Option<u32>) -> String {
+    days.map_or("off".into(), |d| d.to_string())
+}
+
+/// The file's choices; none when it is missing or cannot be read.
+fn load(dir: &Path) -> toml::Table {
+    std::fs::read_to_string(path(dir))
+        .ok()
+        .and_then(|t| toml::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Set one choice and keep the others (written atomically).
+fn save(dir: &Path, key: &str, value: toml::Value) -> std::io::Result<()> {
+    let mut table = load(dir);
+    table.insert(key.into(), value);
+    let text = toml::to_string(&table).map_err(std::io::Error::other)?;
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join("account-page.toml.tmp");
     std::fs::write(&tmp, text)?;
@@ -89,6 +124,37 @@ mod tests {
             None,
             "an unreadable file is no choice"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_forecast_range_is_remembered_per_kind_of_account_beside_the_chart() {
+        let dir = std::env::temp_dir().join(format!("purser-forecast-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(load_forecast_choice(&dir, true), None);
+        save_chart_choice(&dir, false).unwrap();
+        save_forecast_choice(&dir, true, Some(365)).unwrap();
+        assert_eq!(load_forecast_choice(&dir, true), Some(Some(365)));
+        assert_eq!(load_forecast_choice(&dir, false), None, "the other kind");
+        save_forecast_choice(&dir, false, None).unwrap();
+        assert_eq!(
+            load_forecast_choice(&dir, false),
+            Some(None),
+            "Off is a choice"
+        );
+        save_chart_choice(&dir, true).unwrap();
+        assert_eq!(load_chart_choice(&dir), Some(true));
+        assert_eq!(load_forecast_choice(&dir, true), Some(Some(365)));
+        // A range this app does not offer, or a value of another kind, is no choice, and spoils
+        // no other.
+        std::fs::write(
+            path(&dir),
+            "show_chart = false\nforecast_cash_flow = \"45\"\nforecast_other = 30\n",
+        )
+        .unwrap();
+        assert_eq!(load_forecast_choice(&dir, true), None);
+        assert_eq!(load_forecast_choice(&dir, false), None);
+        assert_eq!(load_chart_choice(&dir), Some(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

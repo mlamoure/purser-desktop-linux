@@ -153,6 +153,20 @@ impl Registry {
             .collect()
     }
 
+    /// The reads the app holds nothing for yet: a page waits for their first answer.
+    pub fn unanswered(&self) -> Vec<(String, String, Query)> {
+        self.to_poll(false)
+            .into_iter()
+            .filter(|(id, ..)| self.is_unanswered(id))
+            .collect()
+    }
+
+    pub fn is_unanswered(&self, id: &str) -> bool {
+        self.subs
+            .get(id)
+            .is_some_and(|s| !s.paused && s.etag.is_none() && s.polled.is_none())
+    }
+
     /// A polled answer: a note when the body differs from the last one polled.
     pub fn polled(&mut self, id: &str, status: u16, bytes: Vec<u8>) -> Option<Note> {
         let sub = self.subs.get_mut(id)?;

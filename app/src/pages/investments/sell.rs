@@ -651,7 +651,10 @@ impl InvestmentsPage {
                 }
             }
         } else {
-            sheet = sheet.child(note("Loading the holdings…", cx));
+            sheet = sheet.child(note(
+                live::waiting_words(s.holdings_sub.as_ref(), "Loading the holdings…", cx),
+                cx,
+            ));
         }
         let Some(s) = self.sell.as_mut() else {
             return div().into_any_element();

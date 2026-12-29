@@ -37,6 +37,10 @@ fn mixes_must_sum_to_one_hundred_and_keep_their_scope() {
     );
 }
 #[test]
+fn the_paid_out_column_is_titled_as_the_webs() {
+    assert_eq!(model::column_title("paid_out"), "Dividends paid");
+}
+#[test]
 fn sale_inputs_keep_quantities_as_strings_and_never_mix_methods() {
     let mut v = ["3.4567890123".into(), "fifo".into(), "".into()];
     assert_eq!(
@@ -169,6 +173,62 @@ fn sign_out_drops_sensitive_views_and_invalidates_in_flight_work(cx: &mut gpui::
         assert!(p.view.position.is_empty());
         assert!(p.generation > generation);
     });
+}
+
+/// Issue #173: each tab that reads once over REST reads again when the server is back.
+#[gpui::test]
+fn a_tab_that_lost_the_server_reads_again_when_it_is_back(cx: &mut gpui::TestAppContext) {
+    use crate::{config::Config, live::driver::State, net::NetError};
+    let state = cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::appearance::init(false, false, cx);
+        live::init(cx);
+        cx.new(|_| AppState::new(Config::default()))
+    });
+    let (page, vcx) =
+        cx.add_window_view(move |w, cx| InvestmentsPage::new(state, Route::Investments, w, cx));
+    let lost = || NetError::Unreachable("gone".into());
+    for tab in [Tab::Performance, Tab::Allocation, Tab::Tax, Tab::Realized] {
+        vcx.update(|_, cx| drop(live::stand_in(State::Open, cx)));
+        let asked = page.update(vcx, |p, cx| {
+            p.view.tab = tab;
+            p.load(cx);
+            p.generation
+        });
+        vcx.update(|_, cx| drop(live::stand_in(State::Reconnecting("lost".into()), cx)));
+        page.update(vcx, |p, cx| {
+            p.perf.read_again();
+            p.tab_landed(Err(lost()), cx)
+        });
+        vcx.run_until_parked();
+        page.read_with(vcx, |p, _| {
+            assert_eq!(p.generation, asked, "{tab:?}");
+            assert!(p.error.is_some());
+        });
+        vcx.update(|_, cx| drop(live::stand_in(State::Open, cx)));
+        vcx.run_until_parked();
+        page.update(vcx, |p, cx| {
+            assert_eq!(p.generation, asked + 1, "{tab:?} read again");
+            assert!(p.error.is_some(), "the words stay until the answer");
+            p.tab_landed(Ok((json!({}), String::new(), "/x".into(), vec![])), cx);
+            assert!(p.error.is_none() && p.data.is_some(), "{tab:?}");
+        });
+    }
+    // Not over a write under way, whose answer the new read would drop.
+    let asked = page.update(vcx, |p, cx| {
+        p.busy = true;
+        p.tab_landed(Err(lost()), cx);
+        p.generation
+    });
+    vcx.executor().advance_clock(live::protocol::POLL_INTERVAL);
+    vcx.run_until_parked();
+    page.update(vcx, |p, _| {
+        assert_eq!(p.generation, asked);
+        p.busy = false;
+    });
+    vcx.executor().advance_clock(live::protocol::POLL_INTERVAL);
+    vcx.run_until_parked();
+    page.read_with(vcx, |p, _| assert_eq!(p.generation, asked + 1));
 }
 
 mod position_edits {

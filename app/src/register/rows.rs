@@ -172,7 +172,7 @@ impl Decision {
 
     pub fn hint(self) -> Option<&'static str> {
         match self {
-            Decision::NotATransfer => Some("These two rows are never linked automatically"),
+            Decision::NotATransfer => Some("These two transactions are never linked automatically"),
             Decision::Accept => Some(
                 "The difference is right as it is: accept it, and it no longer needs review. To explain it instead, change its category or split it.",
             ),
@@ -201,6 +201,8 @@ pub enum Action {
     Enter,
     Override,
     MarkPaid,
+    /// The bank row that paid an entry, where Mark paid enters it instead (purser#1660).
+    FindPayment,
     Skip,
     Delete,
     ReverseValue,
@@ -228,10 +230,11 @@ impl Action {
             Action::Void => "Void…",
             Action::Restore => "Restore",
             Action::Unlink => "Unlink transfer",
-            Action::Unmerge => "Unmerge",
+            Action::Unmerge => "Undo match",
             Action::Enter => "Enter",
             Action::Override => "Override",
             Action::MarkPaid => "Mark paid",
+            Action::FindPayment => "Find payment",
             Action::Skip => "Skip",
             Action::ReverseValue => "Undo asset entry…",
             Action::Delete => "Delete",
@@ -259,6 +262,7 @@ impl Action {
             Action::Enter => "enter",
             Action::Override => "override",
             Action::MarkPaid => "paid",
+            Action::FindPayment => "find-payment",
             Action::Skip => "skip",
             Action::ReverseValue => "reverse-value",
             Action::Delete => "delete",
@@ -277,9 +281,11 @@ impl Action {
     pub fn confirm(self) -> Option<&'static str> {
         match self {
             Action::Unmerge => Some(
-                "Unmerge? The bank row gets its category back and the covered split entries will wait for bank rows again.",
+                "Undo match? The bank transaction gets its category back and the covered split entries will wait for bank transactions again.",
             ),
-            Action::Unlink => Some("Unlink this transfer? The original bank rows come back."),
+            Action::Unlink => {
+                Some("Unlink this transfer? The original bank transactions come back.")
+            }
             Action::Skip => Some("Skip this occurrence? It will not come back."),
             Action::ReverseValue => Some(
                 "Undo this entry? Purser records a reversal and keeps the original in history.",
@@ -319,8 +325,12 @@ pub struct Context<'a> {
     pub ai_configured: bool,
     /// A brokerage account whose holdings come from the feed ("Securities trade").
     pub brokerage_feed: bool,
-    /// The account has no bank feed (Mark paid posts the row as entered).
+    /// Nothing on the account waits for a bank row (no feed, or a loan or property): no words
+    /// about one.
     pub no_feed: bool,
+    /// The account is a loan or property with a feed (`AccountDetail::stays_pending`): an entry
+    /// there is never posted by hand, so the lender's own row can still match it (purser#1660).
+    pub stays_pending: bool,
 }
 
 /// A row as the register shows it.
@@ -612,14 +622,11 @@ pub fn signed(v: Option<&str>, currency: &str) -> String {
     }
 }
 
-/// Only a person's or agent's mark can be undone. Waiting entries clear at match time.
+/// Every row that is not cleared can be marked, a manual transaction still waiting for its bank
+/// row included; one the bank lists as pending clears when the bank posts it. Only a person's or
+/// agent's mark can be undone.
 pub fn clearing_action(t: &Tx) -> Option<Action> {
-    t.clearing_date.as_ref()?;
-    if t.voided()
-        || t.status != "posted"
-        || t.unmatched.is_some()
-        || t.waiting_for_bank == Some(true)
-    {
+    if t.voided() {
         return None;
     }
     match t.clearing_status.as_deref()? {
@@ -629,13 +636,28 @@ pub fn clearing_action(t: &Tx) -> Option<Action> {
     }
 }
 
-fn clearing_words(status: &str, date: &str, marked: bool) -> Option<String> {
+/// The clearing mark's words. `waits`: a manual transaction or a transfer still waits for its bank
+/// transaction, which marking it cleared does not end. On an account without a bank feed
+/// (`no_feed`) nothing waits, and the words name neither the bank nor the online sync.
+fn clearing_words(
+    status: &str,
+    date: &str,
+    marked: bool,
+    waits: bool,
+    no_feed: bool,
+) -> Option<String> {
     let day = format_date(Some(date));
     let day = day.split(',').next().unwrap_or(&day).to_string();
     Some(match status {
+        "cleared" if marked && waits && !no_feed => {
+            format!("Cleared: marked cleared on {day}, the online sync has not seen it yet")
+        }
         "cleared" if marked => format!("Cleared: marked cleared on {day}"),
+        // Posted by a feed the account no longer has.
+        "cleared" if no_feed => format!("Cleared: posted on {day}"),
         "cleared" => format!("Cleared: the bank posted it on {day}"),
         "pending" => format!("Pending at the bank since {day}: seen, not posted yet"),
+        "not_cleared" if no_feed => format!("Not cleared: in Purser since {day}"),
         "not_cleared" => {
             format!("Not cleared: in Purser since {day}, the online sync has not seen it yet")
         }
@@ -728,8 +750,8 @@ fn pair_preview(
     let mut facts = Vec::new();
     let mut words = vec![subject.clone()];
     if let Some(d) = date {
-        facts.push(("Its row", format_date(Some(d))));
-        words.push(format!("its row {}", format_date(Some(d))));
+        facts.push(("Its date", format_date(Some(d))));
+        words.push(format!("its date {}", format_date(Some(d))));
     }
     if let Some(text) = text.as_deref().filter(|t| !t.is_empty()) {
         facts.push(("Bank text", text.to_string()));
@@ -806,7 +828,7 @@ fn review_tag(reason: Option<&str>) -> Tag {
     let (label, what, action) = match reason {
         Some("uncategorized") => (
             "no category",
-            "A bank-sync row with no category.",
+            "A bank transaction with no category.",
             "Give it one and it no longer needs review.",
         ),
         Some("reconciliation_adjustment") => (
@@ -830,20 +852,20 @@ fn review_tag(reason: Option<&str>) -> Tag {
 fn split_entry_tag(state: &str) -> Option<Tag> {
     let (label, why) = match state {
         "waiting" => (
-            "waiting for its bank row",
-            "This split's line counts on this account now. When this account's own bank row arrives, Purser matches it to the entry when certain, or you merge the two.",
+            "waiting for its bank transaction",
+            "This split's line counts on this account now. When this account's own bank transaction arrives, Purser matches it to the entry when certain, or you match the two.",
         ),
         "kept" => (
             "kept",
-            "Kept as it is: the bank feed will not send a row for it. Unmerge in the split editor takes it back.",
+            "Kept as it is: the bank feed will not send a transaction for it. Undo Keep in the split editor takes it back.",
         ),
         "covered_by_starting_balance" => (
             "covered by the starting balance",
-            "Dated before the account's starting balance, which already counts it: no bank row will match it.",
+            "Dated before the account's starting balance, which already counts it: no bank transaction will match it.",
         ),
         "before_feed" => (
             "before the bank feed",
-            "Dated before this account's bank feed began: no bank row will come for it, and the balance true-up corrects the account.",
+            "Dated before this account's bank feed began: no bank transaction will come for it, and the balance true-up corrects the account.",
         ),
         "no_feed" => (
             "no bank feed",
@@ -923,7 +945,11 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
     } else if t.status == "expected" && !hand {
         tags.push(Tag::new(
             "Expected",
-            "Not in the balance until the bank's row matches it",
+            if cx.no_feed {
+                "Not in the balance yet"
+            } else {
+                "Not in the balance until the bank's transaction matches it"
+            },
         ));
     }
     // Who made a row, how its category was chosen and who linked a transfer are in its
@@ -945,9 +971,9 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
         })
     } else if let Some(record) = &t.merge {
         let mut description = if record["automatic"] == true {
-            "Purser matched this bank row automatically.".to_string()
+            "Purser matched this bank transaction automatically.".to_string()
         } else {
-            "This bank row matches the split entries it covers.".to_string()
+            "This bank transaction matches the split entries it covers.".to_string()
         };
         for c in record["covers"].as_array().into_iter().flatten() {
             let name = c["payee"]
@@ -962,7 +988,7 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
                 money(c["amount"].as_str(), cx.currency)
             ));
         }
-        Cell::Fixed(Tag::new("Merged", &description).named("Merge record"))
+        Cell::Fixed(Tag::new("Matched", &description).named("Matched"))
     } else if t.value_change {
         Cell::Fixed(if t.money_put_in {
             Tag::new(
@@ -994,7 +1020,7 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
         Cell::Fixed(
             Tag::new(
                 "Balance adjustment (invested cash)",
-                "Purser posted this after a sync so the account's cash plus its holdings equal the balance the broker reported (for example a buy the broker never sent as a row). It is neither spending nor income.",
+                "Purser posted this after a sync so the account's cash plus its holdings equal the balance the broker reported (for example a buy the broker never sent as a transaction). It is neither spending nor income.",
             )
             .named("Balance adjustment")
             .act("Turn the balance true-up off in the account's settings to stop future ones."),
@@ -1138,10 +1164,24 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
         actions.push(Action::Edit);
         edit_words = "Edit transaction…";
     }
-    if entered_flat && !voided && !actions.contains(&Action::Edit) {
+    // A pending manual transaction is edited in place whether or not a bank row will come for
+    // it; one that waits lists Edit beside Mark paid below.
+    if (entered_flat || (hand && !unscheduled)) && !voided && !actions.contains(&Action::Edit) {
         actions.push(Action::Edit);
     }
-    if t.status == "pending" && !waiting && (t.origin == "human" || t.origin == "agent") {
+    // On a loan or property with a feed Mark paid enters a planned bill, and the lender's row,
+    // where there is one, is found by its own item.
+    let enters_paid = cx.stays_pending && !t.is_transfer;
+    let find_row = if enters_paid {
+        Action::FindPayment
+    } else {
+        Action::MarkPaid
+    };
+    if t.status == "pending"
+        && !waiting
+        && !enters_paid
+        && (t.origin == "human" || t.origin == "agent")
+    {
         actions.push(Action::Post);
     }
     if can_split(t) {
@@ -1180,16 +1220,22 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
             Action::MarkPaid,
             Action::Skip,
         ]);
+        if enters_paid {
+            actions.insert(actions.len() - 1, Action::FindPayment);
+        }
     }
-    if entered_flat && waiting && !actions.contains(&Action::MarkPaid) {
-        actions.push(Action::MarkPaid);
+    if ((entered_flat && waiting)
+        || (enters_paid && t.status == "pending" && (entered_flat || hand)))
+        && !actions.contains(&find_row)
+    {
+        actions.push(find_row);
     }
     if unscheduled {
         if hand && !editable_transfer && !actions.contains(&Action::Edit) {
             actions.push(Action::Edit);
         }
-        if !actions.contains(&Action::MarkPaid) {
-            actions.push(Action::MarkPaid);
+        if !actions.contains(&find_row) {
+            actions.push(find_row);
         }
         actions.push(Action::Delete);
     }
@@ -1263,7 +1309,10 @@ pub fn view(t: &Tx, cx: &Context) -> RowView {
             .clearing_status
             .as_deref()
             .zip(t.clearing_date.as_deref())
-            .and_then(|(s, d)| clearing_words(s, d, t.clearing_marked).map(|w| (s.to_string(), w))),
+            .and_then(|(s, d)| {
+                clearing_words(s, d, t.clearing_marked, t.unmatched.is_some(), cx.no_feed)
+                    .map(|w| (s.to_string(), w))
+            }),
         actions,
         edit_words,
         dimmed: t.status == "void" || voided,
@@ -1322,7 +1371,77 @@ mod clearing_tests {
     use super::*;
 
     #[test]
-    fn only_posted_free_rows_and_personal_marks_are_buttons() {
+    fn a_pending_manual_transaction_is_edited_whether_or_not_it_waits() {
+        let mut t = Tx {
+            status: "pending".into(),
+            origin: "human".into(),
+            amount: Some("-55.00".into()),
+            ..Tx::default()
+        };
+        let actions = |t: &Tx| view(t, &Context::default()).actions;
+        // No feed: nothing to wait for (purser#1660).
+        for waits in [Some(false), None, Some(true)] {
+            t.waiting_for_bank = waits;
+            for lines in [0, 2] {
+                t.split_lines = lines;
+                let offered = actions(&t);
+                assert!(offered.contains(&Action::Edit), "{waits:?} {lines}");
+                assert!(!offered.contains(&Action::Memo), "Edit has the memo");
+            }
+        }
+        // A bank's own pending row is the bank's.
+        t.origin = "import".into();
+        t.waiting_for_bank = None;
+        assert!(!actions(&t).contains(&Action::Edit));
+    }
+
+    #[test]
+    fn an_entry_on_a_loan_with_a_feed_is_never_posted_and_finds_its_payment() {
+        let cx = Context {
+            no_feed: true,
+            stays_pending: true,
+            ..Context::default()
+        };
+        let mut t = Tx {
+            status: "pending".into(),
+            origin: "human".into(),
+            amount: Some("55.00".into()),
+            ..Tx::default()
+        };
+        for (origin, schedule, lines) in [
+            ("human", None, 0),
+            ("agent", None, 2),
+            ("rule", Some("s-1"), 0),
+        ] {
+            t.origin = origin.into();
+            t.schedule_id = schedule.map(String::from);
+            t.split_lines = lines;
+            let offered = view(&t, &cx).actions;
+            assert!(offered.contains(&Action::FindPayment), "{origin}");
+            assert!(!offered.contains(&Action::Post), "{origin}");
+            assert!(!offered.contains(&Action::MarkPaid), "{origin}");
+        }
+        // A planned bill is marked paid, which enters it, or matched to the lender's row.
+        t.status = "expected".into();
+        t.origin = "rule".into();
+        t.split_lines = 0;
+        let planned = view(&t, &cx).actions;
+        for action in [Action::MarkPaid, Action::FindPayment] {
+            assert!(planned.contains(&action), "{action:?}");
+        }
+        // Without a feed nothing changes.
+        let by_hand = Context {
+            stays_pending: false,
+            ..cx
+        };
+        assert!(
+            !view(&t, &by_hand).actions.contains(&Action::FindPayment)
+                && view(&t, &by_hand).actions.contains(&Action::MarkPaid)
+        );
+    }
+
+    #[test]
+    fn every_row_not_cleared_and_every_personal_mark_is_a_button() {
         let mut t = Tx {
             status: "posted".into(),
             clearing_date: Some("2026-12-12".into()),
@@ -1330,15 +1449,16 @@ mod clearing_tests {
             ..Tx::default()
         };
         assert_eq!(clearing_action(&t), Some(Action::SetCleared(true)));
-        t.unmatched = Some("manual".into());
-        assert_eq!(clearing_action(&t), None);
-        t.unmatched = None;
+        // A manual transaction waiting for its bank row too.
+        t.unmatched = Some("hand_entry".into());
         t.waiting_for_bank = Some(true);
-        assert_eq!(clearing_action(&t), None);
-        t.waiting_for_bank = None;
         t.status = "pending".into();
-        assert_eq!(clearing_action(&t), None);
-        t.status = "posted".into();
+        assert_eq!(clearing_action(&t), Some(Action::SetCleared(true)));
+        // Marked, it still waits for its bank row: only the clearing status says it is cleared.
+        t.clearing_status = Some("cleared".into());
+        t.clearing_marked = true;
+        assert_eq!(clearing_action(&t), Some(Action::SetCleared(false)));
+        t.clearing_marked = false;
         for state in ["pending", "cleared", "unknown"] {
             t.clearing_status = Some(state.into());
             assert_eq!(clearing_action(&t), None);
@@ -1347,16 +1467,81 @@ mod clearing_tests {
         t.clearing_marked = true;
         assert_eq!(clearing_action(&t), Some(Action::SetCleared(false)));
         assert!(
-            clearing_words("cleared", "2026-12-12", true)
+            clearing_words("cleared", "2026-12-12", true, false, false)
                 .unwrap()
-                .contains("marked cleared")
+                .ends_with("marked cleared on Dec 12")
+        );
+        assert_eq!(
+            clearing_words("cleared", "2026-12-12", true, true, false).unwrap(),
+            "Cleared: marked cleared on Dec 12, the online sync has not seen it yet"
         );
         assert!(
-            clearing_words("cleared", "2026-12-12", false)
+            clearing_words("cleared", "2026-12-12", false, false, false)
                 .unwrap()
                 .contains("bank posted")
         );
-        t.clearing_date = None;
+        t.clearing_status = Some("not_cleared".into());
+        t.void = Some(Default::default());
         assert_eq!(clearing_action(&t), None);
+    }
+
+    /// #1665: the words of the same row by whether its account has a bank feed.
+    #[test]
+    fn the_words_follow_the_rows_account() {
+        let day = "2026-12-12";
+        let words = |status: &str, marked: bool, no_feed: bool| {
+            let t = Tx {
+                status: "pending".into(),
+                origin: "human".into(),
+                clearing_status: Some(status.into()),
+                clearing_date: Some(day.into()),
+                clearing_marked: marked,
+                ..Tx::default()
+            };
+            let cx = Context {
+                currency: "USD",
+                no_feed,
+                ..Context::default()
+            };
+            view(&t, &cx).clearing.unwrap().1
+        };
+        assert_eq!(
+            words("not_cleared", false, false),
+            "Not cleared: in Purser since Dec 12, the online sync has not seen it yet"
+        );
+        assert_eq!(
+            words("not_cleared", false, true),
+            "Not cleared: in Purser since Dec 12"
+        );
+        assert_eq!(
+            words("cleared", true, true),
+            "Cleared: marked cleared on Dec 12"
+        );
+        // Nothing waits there, whatever the row says; no sentence names a bank or a sync.
+        for (status, marked, waits) in [
+            ("cleared", true, true),
+            ("cleared", false, false),
+            ("not_cleared", false, true),
+        ] {
+            let w = clearing_words(status, day, marked, waits, true).unwrap();
+            for word in ["bank", "sync", "waiting"] {
+                assert!(!w.contains(word), "{w}");
+            }
+        }
+        // What a file left uncleared, out of the balance.
+        let t = Tx {
+            status: "expected".into(),
+            origin: "import".into(),
+            ..Tx::default()
+        };
+        let why = |no_feed| {
+            let cx = Context {
+                no_feed,
+                ..Context::default()
+            };
+            view(&t, &cx).tags[0].why.to_string()
+        };
+        assert_eq!(why(true), "Not in the balance yet");
+        assert!(why(false).contains("bank's transaction"));
     }
 }

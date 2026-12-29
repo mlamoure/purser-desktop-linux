@@ -75,8 +75,9 @@ pub fn prepare(t: &Tx) -> Tx {
     t
 }
 
-/// What a result row shows: the register's row view, seen from the row's own account.
-pub fn row_view(t: &Tx, names: &Names, currency: &str) -> RowView {
+/// What a result row shows: the register's row view, seen from the row's own account (`no_feed`:
+/// nothing on that account waits for a bank row).
+pub fn row_view(t: &Tx, names: &Names, currency: &str, no_feed: bool) -> RowView {
     let account_path = t.account_path.clone().unwrap_or_default();
     rows::view(
         t,
@@ -84,6 +85,7 @@ pub fn row_view(t: &Tx, names: &Names, currency: &str) -> RowView {
             account_path: &account_path,
             currency,
             names: Some(names),
+            no_feed,
             ..rows::Context::default()
         },
     )
@@ -134,7 +136,7 @@ mod tests {
         };
         assert_eq!(prepare(&plain).amount.as_deref(), Some("250.00"));
         let names = Names::new([("assets.savings", "Rainy Day Savings")]);
-        let v = row_view(&prepare(&t), &names, "USD");
+        let v = row_view(&prepare(&t), &names, "USD", false);
         assert_eq!(v.name, "Transfer to Rainy Day Savings");
     }
 
@@ -154,7 +156,7 @@ mod tests {
             ("assets.checking", "Everyday Checking"),
             ("expenses.food.dining", "Dining"),
         ]);
-        let v = row_view(&t, &names, "USD");
+        let v = row_view(&t, &names, "USD", false);
         let said = spoken(&t, &v, &names);
         assert!(said.starts_with("Contoso Coffee"), "{said}");
         assert!(said.contains("in Everyday Checking"), "{said}");

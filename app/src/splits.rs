@@ -37,7 +37,7 @@ pub struct Change<'a> {
 
 /// What a screen reader hears of an account line still waiting for its bank row; the card shows
 /// "Waiting for its bank row" under the line.
-const WAITING: &str = "waiting for its bank row";
+const WAITING: &str = "waiting for its bank transaction";
 
 fn dec(s: &str) -> Option<Decimal> {
     Decimal::from_str(s.trim().trim_start_matches('+')).ok()
@@ -461,7 +461,7 @@ mod tests {
             c.spoken("USD"),
             "Split into 4 lines: Income plus $6,250.50: Salary plus $6,250.00, Refunds plus $0.50; \
              Expenses minus $812.40: Taxes minus $812.40; \
-             Transfers minus $500.00: To Rainy Day Savings minus $500.00, waiting for its bank row; \
+             Transfers minus $500.00: To Rainy Day Savings minus $500.00, waiting for its bank transaction; \
              Deposited to Everyday Checking plus $4,938.10"
         );
     }
@@ -568,7 +568,7 @@ mod tests {
         let (_, all) = summary(&lines, 2, Some("-100.00"), &names, "USD");
         assert_eq!(
             all,
-            "Groceries -$60.00; To Rainy Day Savings -$40.00 (waiting for its bank row)"
+            "Groceries -$60.00; To Rainy Day Savings -$40.00 (waiting for its bank transaction)"
         );
     }
 

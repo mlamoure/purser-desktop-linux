@@ -196,6 +196,8 @@ pub struct DateField {
     today: String,
     min: Option<String>,
     max: Option<String>,
+    /// The sentence for a day after `max`, where the form has its own.
+    late: Option<SharedString>,
     open: bool,
     error: Option<String>,
 }
@@ -244,6 +246,7 @@ impl DateField {
             today: today.to_string(),
             min: None,
             max: None,
+            late: None,
             open: false,
             error: None,
         };
@@ -276,6 +279,12 @@ impl DateField {
         });
     }
 
+    /// What the field says of a day after its latest one, in place of "Choose a date on or
+    /// before …": a form whose web page has its own sentence.
+    pub fn late_words(&mut self, words: impl Into<SharedString>) {
+        self.late = Some(words.into());
+    }
+
     /// The words the empty field shows: an example for a form's date (the default, "Dec 24,
     /// 2026"), what an empty filter means for a filter ("Start date", "Any date").
     pub fn placeholder(&mut self, words: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -300,7 +309,12 @@ impl DateField {
         let reference = self.value.as_deref().unwrap_or(&self.today);
         let day = parse(&text, reference, &self.today).ok_or_else(|| NOT_A_DATE.to_string())?;
         match out_of_bounds(&day, self.min.as_deref(), self.max.as_deref()) {
-            Some(e) => Err(e),
+            Some(e) => Err(match &self.late {
+                Some(late) if self.max.as_deref().is_some_and(|hi| day.as_str() > hi) => {
+                    late.to_string()
+                }
+                _ => e,
+            }),
             None => Ok(Some(day)),
         }
     }
