@@ -140,6 +140,23 @@ and sends nothing anywhere else: no telemetry, no crash reports. Your sign-in
 is kept in your desktop's keyring, such as GNOME Keyring or KWallet. Without
 one, you sign in each time you open the app.
 
+## Contributing
+
+Pull requests, bug reports and ideas are all welcome.
+
+Purser for Linux is developed in a private repository and published here one
+release at a time, so a pull request isn't merged with GitHub's button. It is
+reviewed, applied there, and closed here when the release that carries it is
+out. The release notes credit you.
+
+By opening a pull request you agree that:
+
+- the contribution is your own work, or you have the right to submit it;
+- you keep its copyright, and it is licensed under this app's licence, the
+  [PolyForm Noncommercial License 1.0.0](LICENSE);
+- Mike Lamoureux may also license it on other terms as part of Purser, for
+  example to give someone permission for commercial use.
+
 ## Help and licence
 
 The [apps guide](https://mlamoure.github.io/purser/how-to/clients/) has more on
@@ -151,11 +168,6 @@ announced too.
 with your desktop environment, your app and server versions, and the steps to
 reproduce it. For logs, press `Ctrl+K` and choose **Copy logs**. Remove
 financial details, connection links and credentials before you share anything.
-
-Bug reports and ideas help the most today. Code contributions will open once
-contribution terms are published. Until then, a pull request is read as a
-proposal: it isn't merged, but what it proposes may be built here, with credit
-to you in the release notes.
 
 [PolyForm Noncommercial 1.0.0](LICENSE): free for personal use.
 
